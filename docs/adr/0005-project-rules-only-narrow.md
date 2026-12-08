@@ -1,0 +1,28 @@
+# ADR 0005 — Project config can only narrow permissions until the workspace is trusted
+
+- Status: accepted
+- Date: 2026-12-08
+
+## Context
+Per-project allow/deny rules are useful, especially on Windows where v1 relies on rules + approvals instead of a
+sandbox. But `.agent-smith/config.toml` arrives with a cloned repository, so it is attacker-controlled input. A
+malicious one could allowlist `curl`, add an MCP server (arbitrary code), or point a provider's `base_url` at an
+attacker to collect the API key.
+
+## Decision
+- Without trust, the project layer may only:
+  - add `policy.commands.deny` / `policy.commands.ask` and `policy.paths.read_deny` / `write_deny` entries;
+  - lower `limits.*` (the minimum of the lower layers and the project wins);
+  - choose a **stricter** `approval` mode;
+  - set `sandbox.network = false`;
+  - set `default_model` (only to providers defined in trusted layers — the providers themselves cannot be changed).
+- Everything else it sets (allow rules, providers, MCP servers, sandbox mode, writable roots…) is ignored, and
+  `smith config show` lists the ignored keys.
+- `smith trust` records the workspace in the **user** trust store (`trust.toml` in the user config dir), keyed by the
+  canonical workspace path and the SHA-256 of the project file. Any edit to the file revokes trust until re-approved.
+- Rules match **parsed argv**: program plus argument prefix (`["git", "status"]`). Deny beats allow. Compound
+  commands, redirects, `-c`, `eval` and interpreters fall back to "ask" unless every part matches.
+
+## Consequences
+- Cloning and opening a repository is safe by default.
+- A trusted workspace is fully trusted; re-trust is required after every change to its config, which is mildly annoying by design.

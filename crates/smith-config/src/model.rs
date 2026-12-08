@@ -1,0 +1,398 @@
+//! The configuration schema. Every struct rejects unknown fields so typos are errors, not silent no-ops.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::secret::SecretRef;
+
+/// The config format version this build understands.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Effective agent-smith configuration (`config.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Config format version. Omit to mean the current version.
+    pub version: u32,
+    /// Model used when none is given, as `"<provider>/<model>"`, e.g. `"ollama/qwen3-coder"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// How much the agent may do without asking.
+    pub approval: ApprovalMode,
+    /// Model providers, keyed by a name you choose.
+    pub providers: BTreeMap<String, ProviderConfig>,
+    /// Hard limits per session. Enforced by the core, not the model.
+    pub limits: Limits,
+    /// Isolation for commands and MCP servers.
+    pub sandbox: SandboxConfig,
+    /// Allow / ask / deny rules.
+    pub policy: PolicyConfig,
+    /// MCP servers that provide extra tools, keyed by name (tools are exposed as `name__tool`).
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "ollama".to_owned(),
+            ProviderConfig {
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: Some("http://localhost:11434/v1".to_owned()),
+                api_key: None,
+                models: BTreeMap::new(),
+            },
+        );
+        Self {
+            version: CONFIG_VERSION,
+            default_model: None,
+            approval: ApprovalMode::default(),
+            providers,
+            limits: Limits::default(),
+            sandbox: SandboxConfig::default(),
+            policy: PolicyConfig::default(),
+            mcp_servers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Approval modes, ordered from strictest to most permissive.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalMode {
+    /// Only read-only tools; nothing is modified or executed.
+    ReadOnly,
+    /// Ask before every edit and every command not allowed by a rule.
+    #[default]
+    Ask,
+    /// Edit workspace files without asking; ask before commands.
+    AutoEdit,
+    /// Run without asking, inside the sandbox. Refused where no sandbox backend is active.
+    Auto,
+}
+
+impl ApprovalMode {
+    pub const ALL: [ApprovalMode; 4] = [
+        ApprovalMode::ReadOnly,
+        ApprovalMode::Ask,
+        ApprovalMode::AutoEdit,
+        ApprovalMode::Auto,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalMode::ReadOnly => "read-only",
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::AutoEdit => "auto-edit",
+            ApprovalMode::Auto => "auto",
+        }
+    }
+}
+
+impl fmt::Display for ApprovalMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ApprovalMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == s)
+            .ok_or_else(|| {
+                let names: Vec<_> = Self::ALL.iter().map(|m| m.as_str()).collect();
+                format!(
+                    "unknown approval mode {s:?}; expected one of: {}",
+                    names.join(", ")
+                )
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    Anthropic,
+    Openai,
+    /// Any server with an OpenAI-compatible API: Ollama, LM Studio, llama.cpp, vLLM, OpenRouter…
+    OpenaiCompatible,
+    Gemini,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub kind: ProviderKind,
+    /// API base URL. Required for `openai-compatible`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// API key reference. Literal keys are rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SecretRef>,
+    /// Per-model capabilities and prices, overriding built-in knowledge.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    /// Whether the model handles native tool calls well. `false` selects the fallback tool protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_usd_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_usd_per_mtok: Option<f64>,
+}
+
+/// Session limits. An untrusted project file may lower these, never raise them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Model round trips per user prompt.
+    pub max_turns: u64,
+    /// Tool calls per session.
+    pub max_tool_calls: u64,
+    /// Input + output tokens per session.
+    pub max_tokens: u64,
+    /// Spend per session, from the model price table.
+    pub max_cost_usd: f64,
+    /// Wall-clock time per user prompt.
+    pub max_duration_secs: u64,
+    /// Time per tool call before its process tree is killed.
+    pub tool_timeout_secs: u64,
+    /// Tool output beyond this is truncated before it reaches the model.
+    pub max_tool_output_bytes: u64,
+    /// Identical tool calls in a row before the stuck detector intervenes.
+    pub stuck_repeat_threshold: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_turns: 100,
+            max_tool_calls: 500,
+            max_tokens: 5_000_000,
+            max_cost_usd: 10.0,
+            max_duration_secs: 3600,
+            tool_timeout_secs: 300,
+            max_tool_output_bytes: 64 * 1024,
+            stuck_repeat_threshold: 3,
+        }
+    }
+}
+
+impl Limits {
+    /// Lowers each limit named in `keys` to `other`'s value if that is smaller. Returns unknown keys.
+    pub(crate) fn tighten_from<'a>(
+        &mut self,
+        other: &Limits,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<&'a str> {
+        fn lower<T: PartialOrd + Copy>(current: &mut T, proposed: T) {
+            if proposed < *current {
+                *current = proposed;
+            }
+        }
+        let mut unknown = Vec::new();
+        for key in keys {
+            match key {
+                "max_turns" => lower(&mut self.max_turns, other.max_turns),
+                "max_tool_calls" => lower(&mut self.max_tool_calls, other.max_tool_calls),
+                "max_tokens" => lower(&mut self.max_tokens, other.max_tokens),
+                "max_cost_usd" => lower(&mut self.max_cost_usd, other.max_cost_usd),
+                "max_duration_secs" => lower(&mut self.max_duration_secs, other.max_duration_secs),
+                "tool_timeout_secs" => lower(&mut self.tool_timeout_secs, other.tool_timeout_secs),
+                "max_tool_output_bytes" => {
+                    lower(&mut self.max_tool_output_bytes, other.max_tool_output_bytes)
+                }
+                "stuck_repeat_threshold" => lower(
+                    &mut self.stuck_repeat_threshold,
+                    other.stuck_repeat_threshold,
+                ),
+                _ => unknown.push(key),
+            }
+        }
+        unknown
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    /// The OS sandbox: Landlock + seccomp (Linux), Seatbelt (macOS). Windows v1 has none.
+    #[default]
+    Os,
+    /// Run commands and MCP servers in a container.
+    Container,
+    /// No sandbox. Every command must be approved.
+    None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub mode: SandboxMode,
+    /// Allow network access from sandboxed commands. Off by default (see THREAT_MODEL.md, "lethal trifecta").
+    pub network: bool,
+    /// Extra writable directories besides the workspace and a private temp dir.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub writable_roots: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyConfig {
+    pub commands: CommandRules,
+    pub paths: PathRules,
+}
+
+/// A command rule is a program followed by an argument prefix, matched against parsed argv:
+/// `["git", "status"]` matches `git status --short` but not `git push`. Deny beats ask beats allow.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommandRules {
+    /// Run without asking. On Windows v1 this also means *without a sandbox*.
+    pub allow: Vec<Vec<String>>,
+    /// Always ask, even in `auto` mode.
+    pub ask: Vec<Vec<String>>,
+    /// Never run.
+    pub deny: Vec<Vec<String>>,
+}
+
+/// Glob patterns for the built-in file tools and the sandbox. `~` is the home directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathRules {
+    pub read_deny: Vec<String>,
+    pub write_deny: Vec<String>,
+}
+
+impl Default for PathRules {
+    fn default() -> Self {
+        let read_deny = [
+            "~/.ssh/**",
+            "~/.gnupg/**",
+            "~/.aws/**",
+            "~/.azure/**",
+            "~/.config/gcloud/**",
+            "~/.kube/**",
+            "~/.docker/config.json",
+            "~/.config/gh/**",
+            "~/.git-credentials",
+            "~/.netrc",
+            "~/.npmrc",
+            "~/.pypirc",
+            "~/.cargo/credentials.toml",
+            "**/.env",
+            "**/.env.*",
+        ];
+        Self {
+            read_deny: read_deny.map(str::to_owned).to_vec(),
+            write_deny: vec![
+                "**/.git/hooks/**".to_owned(),
+                "**/.agent-smith/**".to_owned(),
+            ],
+        }
+    }
+}
+
+/// An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Environment for the server. Values may be `"${env:NAME}"` references.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Config {
+    /// Cross-field checks that serde can't express. Returns every problem found.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut problems = Vec::new();
+        if self.version != CONFIG_VERSION {
+            problems.push(format!(
+                "unsupported config version {} (this build supports {CONFIG_VERSION})",
+                self.version
+            ));
+        }
+        if let Some(model) = &self.default_model {
+            match model.split_once('/') {
+                Some((provider, name)) if !provider.is_empty() && !name.is_empty() => {
+                    if !self.providers.contains_key(provider) {
+                        problems.push(format!(
+                            "default_model {model:?} names provider {provider:?}, which is not configured"
+                        ));
+                    }
+                }
+                _ => problems.push(format!(
+                    "default_model {model:?} must look like \"<provider>/<model>\""
+                )),
+            }
+        }
+        for (name, p) in &self.providers {
+            if p.kind == ProviderKind::OpenaiCompatible && p.base_url.is_none() {
+                problems.push(format!(
+                    "providers.{name}: openai-compatible needs base_url"
+                ));
+            }
+        }
+        for (name, s) in &self.mcp_servers {
+            match (&s.command, &s.url) {
+                (Some(_), None) | (None, Some(_)) => {}
+                _ => problems.push(format!(
+                    "mcp_servers.{name}: set exactly one of `command` (stdio) or `url` (HTTP)"
+                )),
+            }
+        }
+        let rules = &self.policy.commands;
+        for (list, entries) in [
+            ("allow", &rules.allow),
+            ("ask", &rules.ask),
+            ("deny", &rules.deny),
+        ] {
+            for rule in entries {
+                if rule.first().is_none_or(|program| program.trim().is_empty()) {
+                    problems.push(format!(
+                        "policy.commands.{list}: rule {rule:?} must start with a program name"
+                    ));
+                }
+            }
+        }
+        if !self.limits.max_cost_usd.is_finite() || self.limits.max_cost_usd < 0.0 {
+            problems.push("limits.max_cost_usd must be a non-negative number".to_owned());
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems)
+        }
+    }
+}

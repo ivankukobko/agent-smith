@@ -1,0 +1,83 @@
+# Threat model
+
+"The agent cannot damage the machine or leak secrets even if the model tries" is not a property any agent can promise.
+This document states what agent-smith **does** guarantee, per platform and per mode, and what it does not.
+
+## Assets
+
+1. The user's files outside the workspace (home directory, other repos, system files).
+2. Secrets: provider API keys, SSH keys, cloud credentials (`~/.aws`, `~/.config/gcloud`, `~/.kube`),
+   `gh`/git credential helpers, `.env` files, OS keychains, browser profiles.
+3. The workspace itself (it can be damaged, but it must be recoverable).
+4. The machine's availability (CPU, memory, disk, processes).
+5. The user's money (API spend).
+
+## Adversaries
+
+| Adversary | How it acts |
+|---|---|
+| **Prompt injection** (the main one) | Instructions hidden in files, READMEs, issues, web pages, dependency source, tool output, MCP tool descriptions. The model obeys them. |
+| **Malicious repository** | A cloned repo ships `.agent-smith/config.toml`, `AGENTS.md`, git hooks, build scripts, test files designed to run when the agent "just runs the tests". |
+| **Malicious or compromised MCP server** | Arbitrary code running as the user; can also change its tool descriptions after approval ("rug pull") or shadow another server's tool names. |
+| **Confused or looping model** | No malice: deletes the wrong directory, runs `rm -rf` on a bad path, loops forever burning tokens. |
+| **Compromised dependency of agent-smith** | Supply chain. |
+
+Out of scope: a user who deliberately disables protections; root/admin compromise of the host; kernel sandbox escapes
+(we rely on the OS sandbox being correct); side channels.
+
+## The lethal trifecta
+
+Exfiltration needs three things at once: access to private data, exposure to untrusted content, and a channel to send
+data out. An agent working on real code always has the first two. agent-smith therefore **removes the third by
+default**: sandboxed commands have no network, the web-fetch tool (later) and network-capable MCP servers are behind
+policy, and secrets are kept out of the sandbox entirely.
+
+## Controls
+
+| Control | What it stops | Where |
+|---|---|---|
+| Single policy choke point (`authorize → Allow/Ask/Deny`) | Tools bypassing rules | all OSes |
+| Allow/deny/ask rules on **parsed argv**; deny beats allow; compound commands (`&&`, pipes, redirects, `-c`, `eval`, interpreters) → ask | Accidental auto-approval | all OSes |
+| **Project config can only narrow** until the workspace is trusted; trust pinned to the file hash | Malicious repo widening permissions, adding MCP servers, redirecting `base_url` to steal API keys | all OSes |
+| Secrets only as references (`${env:X}`, `keyring:x`); config with a literal `api_key` is rejected | Secrets in dotfiles, transcripts, screenshots | all OSes |
+| OS sandbox: write only to workspace + temp, deny reads of secret paths, **no network** | Damage outside workspace, exfiltration via commands | Linux (Landlock + seccomp), macOS (Seatbelt) |
+| Environment allowlist for child processes | Keys leaking via `env` | all OSes |
+| Capability-based file access (`cap-std` / `openat2 RESOLVE_BENEATH`) for built-in tools | `..`, symlink, junction and TOCTOU escapes | all OSes |
+| Workspace checkpoints before each edit, `/undo` | Damage inside the workspace | all OSes |
+| Resource limits, timeouts, process-tree kill | Fork bombs, runaway processes, hangs | cgroups/rlimits, Job objects |
+| Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |
+| MCP servers sandboxed like commands; tools namespaced `server__tool`; descriptions pinned by hash, re-approval on change | Malicious MCP servers, tool poisoning, shadowing | Linux, macOS |
+| Best-effort secret redaction on tool output and logs | Accidental secret exposure to the model/provider | all OSes |
+| Append-only audit log of every tool call and decision | Undetected misuse | all OSes |
+| cargo-deny / cargo-audit / pinned toolchain / signed, attested releases | Supply chain | build |
+
+## Guarantees by platform (target state)
+
+| | Linux | macOS | Windows v1 |
+|---|---|---|---|
+| Commands write only inside workspace | ✅ Landlock | ✅ Seatbelt | ❌ — relies on approvals |
+| Commands cannot read secret paths | ✅ | ✅ | ❌ |
+| Commands have no network by default | ✅ seccomp / netns | ✅ Seatbelt | ❌ |
+| Auto-approved commands are still sandboxed | ✅ | ✅ | ❌ **auto-approved = unsandboxed** |
+| Resource limits + process-tree kill | ✅ | ✅ (rlimits, process groups) | ✅ Job objects |
+| Built-in file tools confined to workspace | ✅ | ✅ | ✅ |
+| Strong mode via container / WSL backend | ✅ | ✅ | ✅ |
+
+On Windows v1 an allow rule means "run this **without asking and without a sandbox**". `smith doctor` and the
+approval UI must say that plainly. Keep Windows allowlists to read-only commands, or use the container/WSL backend.
+
+## What allow rules are not
+
+An allow rule decides **whether to ask**. It does not make a command safe: `cargo test`, `npm test`, `make`, `pytest`
+execute code from the repository (build scripts, test files, git hooks). On Linux/macOS that code still runs inside
+the sandbox; on Windows v1 it does not.
+
+## Known residual risks
+
+- Data the model reads **is sent to the model provider**. For remote providers that is by design; use a local model
+  for code that must not leave the machine.
+- Prompt injection can still make the agent do wrong things *inside the workspace*. Checkpoints make that recoverable,
+  not impossible.
+- Redaction is pattern-based and will miss secrets.
+- Seatbelt (`sandbox-exec`) is deprecated by Apple, though still functional and widely used.
+- A trusted workspace's config is fully trusted.

@@ -1,0 +1,76 @@
+#:schema ./config.schema.json
+# agent-smith user config. Copy to ~/.config/agent-smith/config.toml (Windows: %APPDATA%\agent-smith\config.toml).
+# Generate the schema for editor completion with: smith config schema > config.schema.json
+version = 1
+
+# "<provider>/<model>"
+default_model = "ollama/qwen3-coder"
+
+# read-only | ask | auto-edit | auto
+approval = "ask"
+
+# A local server. `ollama` is also built in with this base_url; it's repeated here as an example.
+[providers.ollama]
+kind = "openai-compatible"
+base_url = "http://localhost:11434/v1"
+
+[providers.ollama.models.qwen3-coder]
+context_window = 32768
+supports_tools = true
+
+[providers.lmstudio]
+kind = "openai-compatible"
+base_url = "http://localhost:1234/v1"
+
+# Remote providers. Keys are references only: "${env:NAME}" or "keyring:NAME". Literal keys are rejected.
+[providers.anthropic]
+kind = "anthropic"
+api_key = "${env:ANTHROPIC_API_KEY}"
+
+[providers.openai]
+kind = "openai"
+api_key = "${env:OPENAI_API_KEY}"
+
+[providers.openrouter]
+kind = "openai-compatible"
+base_url = "https://openrouter.ai/api/v1"
+api_key = "${env:OPENROUTER_API_KEY}"
+
+[limits]
+max_turns = 100
+max_tool_calls = 500
+max_tokens = 5_000_000
+max_cost_usd = 10.0
+max_duration_secs = 3600
+tool_timeout_secs = 300
+max_tool_output_bytes = 65536
+stuck_repeat_threshold = 3
+
+[sandbox]
+mode = "os"        # os | container | none
+network = false    # sandboxed commands get no network unless you turn this on
+
+# Rules match parsed argv: program + argument prefix. deny > ask > allow.
+# Lists from every layer are combined; built-in read_deny entries protect ~/.ssh, ~/.aws, .env files, etc.
+[policy.commands]
+allow = [
+  ["git", "status"],
+  ["git", "diff"],
+  ["git", "log"],
+  ["ls"],
+  ["cargo", "check"],
+]
+ask = [["git", "commit"]]
+deny = [["git", "push", "--force"], ["sudo"]]
+
+[policy.paths]
+read_deny = ["~/Documents/private/**"]
+
+# MCP servers run sandboxed; their tools appear as "<name>__<tool>".
+[mcp_servers.filesystem-docs]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "./docs"]
+
+[mcp_servers.remote-example]
+url = "https://mcp.example.com/mcp"
+enabled = false

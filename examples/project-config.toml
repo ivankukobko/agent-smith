@@ -1,0 +1,24 @@
+# .agent-smith/config.toml — checked into a repository.
+#
+# Until a user runs `smith trust` in this workspace, only the narrowing parts below take effect:
+# deny/ask rules, *_deny paths, lower limits, a stricter approval mode, network = false, default_model.
+# Everything else (allow rules, providers, MCP servers, sandbox mode) is ignored and reported by `smith config show`.
+version = 1
+
+approval = "ask"
+
+[limits]
+max_cost_usd = 2.0
+tool_timeout_secs = 120
+
+[sandbox]
+network = false
+
+[policy.commands]
+deny = [["git", "push"], ["curl"], ["wget"], ["rm", "-rf"]]
+ask = [["cargo", "publish"]]
+# Needs trust: on Windows v1 these run without asking AND without a sandbox.
+allow = [["cargo", "check"], ["cargo", "test"]]
+
+[policy.paths]
+write_deny = ["**/.env*", "secrets/**", "migrations/**"]

@@ -1,0 +1,485 @@
+//! Discovering, layering and validating config files.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use toml::{Table, Value};
+
+use crate::ConfigError;
+use crate::model::{ApprovalMode, CONFIG_VERSION, Config};
+use crate::trust::{TRUST_FILE, TrustStore, sha256_hex};
+
+/// Per-workspace directory name.
+pub const PROJECT_DIR: &str = ".agent-smith";
+/// Config file name in every layer.
+pub const CONFIG_FILE: &str = "config.toml";
+
+/// Environment variables read as the `env` layer.
+pub const ENV_MODEL: &str = "AGENT_SMITH_MODEL";
+pub const ENV_APPROVAL: &str = "AGENT_SMITH_APPROVAL";
+/// Overrides the user config directory.
+pub const ENV_CONFIG_DIR: &str = "AGENT_SMITH_CONFIG_DIR";
+
+/// Values given on the command line (highest precedence).
+#[derive(Debug, Clone, Default)]
+pub struct CliOverrides {
+    pub model: Option<String>,
+    pub approval: Option<ApprovalMode>,
+}
+
+/// Everything `load` needs, injected so tests never depend on the real machine.
+#[derive(Debug, Clone)]
+pub struct LoadOptions {
+    /// Where to start looking for `.agent-smith/config.toml`.
+    pub cwd: PathBuf,
+    pub system_file: Option<PathBuf>,
+    /// User config directory (holds `config.toml` and `trust.toml`).
+    pub user_dir: Option<PathBuf>,
+    /// Values of `AGENT_SMITH_*` variables.
+    pub env: BTreeMap<String, String>,
+    pub cli: CliOverrides,
+}
+
+impl LoadOptions {
+    /// Options for the real process: real environment and platform default locations.
+    pub fn from_process(cwd: PathBuf, cli: CliOverrides) -> Self {
+        let get = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let env = [ENV_MODEL, ENV_APPROVAL]
+            .into_iter()
+            .filter_map(|name| get(name).map(|v| (name.to_owned(), v)))
+            .collect();
+        Self {
+            cwd,
+            system_file: default_system_file(get),
+            user_dir: default_user_dir(get),
+            env,
+            cli,
+        }
+    }
+}
+
+/// `$AGENT_SMITH_CONFIG_DIR`, else `%APPDATA%\agent-smith` on Windows, else
+/// `$XDG_CONFIG_HOME/agent-smith`, else `~/.config/agent-smith` (also on macOS, like most CLI tools).
+pub fn default_user_dir(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(dir) = get(ENV_CONFIG_DIR) {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(windows) {
+        return get("APPDATA").map(|d| PathBuf::from(d).join("agent-smith"));
+    }
+    get("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|d| d.join("agent-smith"))
+}
+
+/// `%ProgramData%\agent-smith\config.toml` on Windows, `/etc/agent-smith/config.toml` elsewhere.
+pub fn default_system_file(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        get("ProgramData").map(|d| PathBuf::from(d).join("agent-smith").join(CONFIG_FILE))
+    } else {
+        Some(PathBuf::from("/etc/agent-smith").join(CONFIG_FILE))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    Defaults,
+    System,
+    User,
+    Project,
+    Env,
+    Flags,
+}
+
+impl LayerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LayerKind::Defaults => "defaults",
+            LayerKind::System => "system",
+            LayerKind::User => "user",
+            LayerKind::Project => "project",
+            LayerKind::Env => "env",
+            LayerKind::Flags => "flags",
+        }
+    }
+}
+
+/// One layer that contributed to the effective config.
+#[derive(Debug, Clone)]
+pub struct Layer {
+    pub kind: LayerKind,
+    pub source: Option<PathBuf>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectInfo {
+    /// Canonical workspace root (the directory holding `.agent-smith/`).
+    pub root: PathBuf,
+    pub file: PathBuf,
+    pub sha256: String,
+    pub trusted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub layers: Vec<Layer>,
+    pub project: Option<ProjectInfo>,
+    /// Keys an untrusted project file tried to set and that were ignored.
+    pub ignored_project_keys: Vec<String>,
+    pub user_dir: Option<PathBuf>,
+}
+
+impl LoadedConfig {
+    pub fn trust_file(&self) -> Option<PathBuf> {
+        self.user_dir.as_ref().map(|d| d.join(TRUST_FILE))
+    }
+}
+
+/// Finds the nearest ancestor of `cwd` (inclusive) that has `.agent-smith/config.toml`.
+pub fn find_project(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    let start = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    start.ancestors().find_map(|dir| {
+        let file = dir.join(PROJECT_DIR).join(CONFIG_FILE);
+        file.is_file().then(|| (dir.to_owned(), file))
+    })
+}
+
+struct FileLayer {
+    path: PathBuf,
+    text: String,
+    table: Table,
+}
+
+/// Reads and syntax-checks one file. `Ok(None)` if absent.
+fn read_layer(path: &Path) -> Result<Option<FileLayer>, ConfigError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    };
+    let table: Table = toml::from_str(&text).map_err(|e| ConfigError::Parse {
+        path: path.to_owned(),
+        message: e.to_string(),
+    })?;
+    if let Some(found) = table.get("version").and_then(Value::as_integer)
+        && found > i64::from(CONFIG_VERSION)
+    {
+        return Err(ConfigError::TooNew {
+            path: path.to_owned(),
+            found,
+            supported: CONFIG_VERSION,
+        });
+    }
+    Ok(Some(FileLayer {
+        path: path.to_owned(),
+        text,
+        table,
+    }))
+}
+
+impl FileLayer {
+    /// Applies this layer on top of `base` and type-checks the result, so a layer may override part of a
+    /// table defined below it (e.g. only `providers.ollama.base_url`) while errors still name this file.
+    fn apply(&self, base: &Table) -> Result<(Table, Config), ConfigError> {
+        let mut merged = base.clone();
+        merge(&mut merged, self.table.clone(), false);
+        let typed = Value::Table(merged.clone())
+            .try_into()
+            .map_err(|e: toml::de::Error| ConfigError::Parse {
+                path: self.path.clone(),
+                message: e.to_string(),
+            })?;
+        Ok((merged, typed))
+    }
+}
+
+/// Recursive merge: tables merge, `policy.*` arrays concatenate (without duplicates), everything else is replaced.
+fn merge(base: &mut Table, overlay: Table, in_policy: bool) {
+    for (key, value) in overlay {
+        let in_policy = in_policy || key == "policy";
+        match (base.get_mut(&key), value) {
+            (Some(Value::Table(b)), Value::Table(o)) => merge(b, o, in_policy),
+            (Some(Value::Array(b)), Value::Array(o)) if in_policy => {
+                for item in o {
+                    if !b.contains(&item) {
+                        b.push(item);
+                    }
+                }
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+fn extend_unique<T: PartialEq + Clone>(dst: &mut Vec<T>, src: &[T]) {
+    for item in src {
+        if !dst.contains(item) {
+            dst.push(item.clone());
+        }
+    }
+}
+
+/// Applies an untrusted project layer: only changes that make the agent *more* restricted survive.
+/// Returns the dotted keys that were ignored.
+fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<String> {
+    let mut ignored = Vec::new();
+    let sub = |key: &str| raw.get(key).and_then(Value::as_table);
+    for key in raw.keys() {
+        match key.as_str() {
+            "version" => {}
+            "default_model" => config.default_model.clone_from(&project.default_model),
+            "approval" => {
+                if project.approval <= config.approval {
+                    config.approval = project.approval;
+                } else {
+                    ignored.push(format!(
+                        "approval = \"{}\" (less strict than \"{}\")",
+                        project.approval, config.approval
+                    ));
+                }
+            }
+            "limits" => {
+                let keys = sub("limits")
+                    .into_iter()
+                    .flat_map(|t| t.keys().map(String::as_str));
+                for unknown in config.limits.tighten_from(&project.limits, keys) {
+                    ignored.push(format!("limits.{unknown}"));
+                }
+            }
+            "sandbox" => {
+                for sk in sub("sandbox").into_iter().flat_map(Table::keys) {
+                    if sk == "network" && !project.sandbox.network {
+                        config.sandbox.network = false;
+                    } else {
+                        ignored.push(format!("sandbox.{sk}"));
+                    }
+                }
+            }
+            "policy" => {
+                let policy = sub("policy");
+                let section =
+                    |name: &str| policy.and_then(|p| p.get(name)).and_then(Value::as_table);
+                for pk in policy.into_iter().flat_map(Table::keys) {
+                    if pk != "commands" && pk != "paths" {
+                        ignored.push(format!("policy.{pk}"));
+                    }
+                }
+                for ck in section("commands").into_iter().flat_map(Table::keys) {
+                    let rules = &project.policy.commands;
+                    match ck.as_str() {
+                        "deny" => extend_unique(&mut config.policy.commands.deny, &rules.deny),
+                        "ask" => extend_unique(&mut config.policy.commands.ask, &rules.ask),
+                        _ => ignored.push(format!("policy.commands.{ck}")),
+                    }
+                }
+                for pk in section("paths").into_iter().flat_map(Table::keys) {
+                    let rules = &project.policy.paths;
+                    match pk.as_str() {
+                        "read_deny" => {
+                            extend_unique(&mut config.policy.paths.read_deny, &rules.read_deny)
+                        }
+                        "write_deny" => {
+                            extend_unique(&mut config.policy.paths.write_deny, &rules.write_deny)
+                        }
+                        _ => ignored.push(format!("policy.paths.{pk}")),
+                    }
+                }
+            }
+            other => ignored.push(other.to_owned()),
+        }
+    }
+    ignored
+}
+
+/// Builds the effective config: defaults → system → user → project → env → flags.
+pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
+    let internal = |e: toml::ser::Error| ConfigError::Invalid {
+        path: None,
+        problems: vec![e.to_string()],
+    };
+    let mut merged = Table::try_from(Config::default()).map_err(internal)?;
+    let mut layers = vec![Layer {
+        kind: LayerKind::Defaults,
+        source: None,
+        note: None,
+    }];
+
+    let user_file = opts.user_dir.as_ref().map(|d| d.join(CONFIG_FILE));
+    for (kind, path) in [
+        (LayerKind::System, &opts.system_file),
+        (LayerKind::User, &user_file),
+    ] {
+        let Some(path) = path else { continue };
+        if let Some(layer) = read_layer(path)? {
+            merged = layer.apply(&merged)?.0;
+            layers.push(Layer {
+                kind,
+                source: Some(path.clone()),
+                note: None,
+            });
+        }
+    }
+
+    let mut project_info = None;
+    let mut untrusted = None;
+    if let Some((root, file)) = find_project(&opts.cwd)
+        && let Some(layer) = read_layer(&file)?
+    {
+        let sha256 = sha256_hex(layer.text.as_bytes());
+        let trusted = match &opts.user_dir {
+            Some(dir) => TrustStore::load(&dir.join(TRUST_FILE))?.is_trusted(&root, &sha256),
+            None => false,
+        };
+        let note = if trusted {
+            "trusted"
+        } else {
+            "untrusted, can only narrow; `smith trust` to apply all"
+        };
+        layers.push(Layer {
+            kind: LayerKind::Project,
+            source: Some(file.clone()),
+            note: Some(note.to_owned()),
+        });
+        let (with_project, typed) = layer.apply(&merged)?;
+        if trusted {
+            merged = with_project;
+        } else {
+            // `typed` holds the project's value for every key the project sets; apply_untrusted only
+            // looks at those keys.
+            untrusted = Some((layer.table, typed));
+        }
+        project_info = Some(ProjectInfo {
+            root,
+            file,
+            sha256,
+            trusted,
+        });
+    }
+
+    let mut config: Config = Value::Table(merged)
+        .try_into()
+        .map_err(|e: toml::de::Error| ConfigError::Invalid {
+            path: None,
+            problems: vec![e.to_string()],
+        })?;
+
+    let ignored_project_keys = match &untrusted {
+        Some((raw, typed)) => apply_untrusted(&mut config, raw, typed),
+        None => Vec::new(),
+    };
+
+    let mut problems = Vec::new();
+    let mut apply_overrides =
+        |kind, model: Option<&String>, approval: Option<Result<ApprovalMode, String>>| {
+            if model.is_none() && approval.is_none() {
+                return;
+            }
+            if let Some(model) = model {
+                config.default_model = Some(model.clone());
+            }
+            match approval {
+                Some(Ok(mode)) => config.approval = mode,
+                Some(Err(e)) => problems.push(format!("{}: {e}", LayerKind::as_str(kind))),
+                None => {}
+            }
+            layers.push(Layer {
+                kind,
+                source: None,
+                note: None,
+            });
+        };
+    apply_overrides(
+        LayerKind::Env,
+        opts.env.get(ENV_MODEL),
+        opts.env.get(ENV_APPROVAL).map(|s| s.parse()),
+    );
+    apply_overrides(
+        LayerKind::Flags,
+        opts.cli.model.as_ref(),
+        opts.cli.approval.map(Ok),
+    );
+
+    if let Err(more) = config.validate() {
+        problems.extend(more);
+    }
+    if !problems.is_empty() {
+        return Err(ConfigError::Invalid {
+            path: None,
+            problems,
+        });
+    }
+
+    Ok(LoadedConfig {
+        config,
+        layers,
+        project: project_info,
+        ignored_project_keys,
+        user_dir: opts.user_dir.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(s: &str) -> Table {
+        toml::from_str(s).expect("valid toml")
+    }
+
+    #[test]
+    fn merge_replaces_scalars_merges_tables_concatenates_policy_arrays() {
+        let mut base =
+            table("a = 1\nlist = [1]\n[t]\nx = 1\ny = 1\n[policy.commands]\ndeny = [[\"rm\"]]");
+        merge(
+            &mut base,
+            table(
+                "a = 2\nlist = [2]\n[t]\ny = 2\n[policy.commands]\ndeny = [[\"rm\"], [\"curl\"]]",
+            ),
+            false,
+        );
+        assert_eq!(
+            base,
+            table(
+                "a = 2\nlist = [2]\n[t]\nx = 1\ny = 2\n[policy.commands]\ndeny = [[\"rm\"], [\"curl\"]]"
+            )
+        );
+    }
+
+    #[test]
+    fn user_dir_resolution() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert_eq!(
+            default_user_dir(env(&[(ENV_CONFIG_DIR, "/custom"), ("HOME", "/h")])),
+            Some(PathBuf::from("/custom"))
+        );
+        if !cfg!(windows) {
+            assert_eq!(
+                default_user_dir(env(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")])),
+                Some(PathBuf::from("/x/agent-smith"))
+            );
+            assert_eq!(
+                default_user_dir(env(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/h")])),
+                Some(PathBuf::from("/h/.config/agent-smith"))
+            );
+        }
+    }
+}

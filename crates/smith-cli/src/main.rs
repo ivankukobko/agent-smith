@@ -1,0 +1,229 @@
+//! `smith` — the agent-smith command line. Phase 0: configuration and workspace trust only.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustStore};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "smith",
+    version,
+    about = "A terminal coding agent for local and remote models"
+)]
+struct Cli {
+    /// Model to use, as "<provider>/<model>" (overrides config and AGENT_SMITH_MODEL).
+    #[arg(long, global = true)]
+    model: Option<String>,
+
+    /// Approval mode: read-only | ask | auto-edit | auto (overrides config and AGENT_SMITH_APPROVAL).
+    #[arg(long, global = true, value_parser = parse_approval)]
+    approval: Option<ApprovalMode>,
+
+    /// Run as if started in this directory.
+    #[arg(short = 'C', long = "cwd", global = true, value_name = "DIR")]
+    cwd: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Inspect configuration.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Trust (or with --revoke, untrust) this workspace's .agent-smith/config.toml.
+    Trust {
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Run one task non-interactively (Phase 1).
+    Exec { prompt: Vec<String> },
+    /// Serve the Agent Client Protocol over stdio for editors (Phase 2).
+    Acp,
+    /// Diagnose config, keys, sandbox support and MCP servers (Phase 1+).
+    Doctor,
+    /// Manage MCP servers (Phase 4).
+    Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print the effective config, where each layer came from, and ignored project keys.
+    Show,
+    /// Print the JSON Schema for config.toml.
+    Schema,
+    /// Print the config file locations.
+    Paths,
+}
+
+fn parse_approval(s: &str) -> Result<ApprovalMode, String> {
+    s.parse()
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let cwd = match cli.cwd {
+        Some(dir) => dir,
+        None => std::env::current_dir().context("cannot determine current directory")?,
+    };
+    let opts = LoadOptions::from_process(
+        cwd,
+        CliOverrides {
+            model: cli.model,
+            approval: cli.approval,
+        },
+    );
+    let mut out = io::stdout().lock();
+
+    match cli.command {
+        Some(Command::Config(ConfigCommand::Schema)) => {
+            // Doesn't need a valid config, so it works even when the current one is broken.
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&smith_config::json_schema())?
+            )?;
+        }
+        Some(Command::Config(ConfigCommand::Paths)) => {
+            let show = |p: Option<PathBuf>| {
+                p.map_or_else(|| "(none)".to_owned(), |p| p.display().to_string())
+            };
+            writeln!(out, "system:  {}", show(opts.system_file.clone()))?;
+            writeln!(
+                out,
+                "user:    {}",
+                show(
+                    opts.user_dir
+                        .as_ref()
+                        .map(|d| d.join(smith_config::CONFIG_FILE))
+                )
+            )?;
+            writeln!(
+                out,
+                "trust:   {}",
+                show(
+                    opts.user_dir
+                        .as_ref()
+                        .map(|d| d.join(smith_config::TRUST_FILE))
+                )
+            )?;
+            let project = smith_config::find_project(&opts.cwd).map(|(_, file)| file);
+            writeln!(out, "project: {}", show(project))?;
+        }
+        Some(Command::Config(ConfigCommand::Show)) => {
+            let loaded = smith_config::load(&opts)?;
+            show_config(&mut out, &loaded)?;
+        }
+        Some(Command::Trust { revoke }) => trust(&mut out, &opts, revoke)?,
+        Some(Command::Exec { .. }) => return not_yet("exec", 1),
+        Some(Command::Acp) => return not_yet("acp", 2),
+        Some(Command::Doctor) => return not_yet("doctor", 1),
+        Some(Command::Mcp) => return not_yet("mcp", 4),
+        None => return not_yet("the interactive TUI", 5),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn not_yet(what: &str, phase: u8) -> Result<ExitCode> {
+    writeln!(
+        io::stderr(),
+        "smith: {what} is not implemented yet (roadmap phase {phase}; see docs/ARCHITECTURE.md)"
+    )?;
+    Ok(ExitCode::from(2))
+}
+
+fn show_config(out: &mut impl Write, loaded: &LoadedConfig) -> Result<()> {
+    writeln!(out, "# Layers (lowest precedence first):")?;
+    for layer in &loaded.layers {
+        let source = layer
+            .source
+            .as_ref()
+            .map(|p| format!(" {}", p.display()))
+            .unwrap_or_default();
+        let note = layer
+            .note
+            .as_ref()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        writeln!(out, "#   {}{source}{note}", layer.kind.as_str())?;
+    }
+    if !loaded.ignored_project_keys.is_empty() {
+        writeln!(
+            out,
+            "#\n# Ignored from the untrusted project config (run `smith trust` to apply):"
+        )?;
+        for key in &loaded.ignored_project_keys {
+            writeln!(out, "#   {key}")?;
+        }
+    }
+    writeln!(out, "\n{}", toml::to_string(&loaded.config)?)?;
+    Ok(())
+}
+
+fn trust(out: &mut impl Write, opts: &LoadOptions, revoke: bool) -> Result<()> {
+    let Some(user_dir) = &opts.user_dir else {
+        bail!("no user config directory (set HOME, APPDATA or AGENT_SMITH_CONFIG_DIR)");
+    };
+    let Some((root, file)) = smith_config::find_project(&opts.cwd) else {
+        bail!(
+            "no .agent-smith/config.toml in {} or its parents",
+            opts.cwd.display()
+        );
+    };
+    let store_path = user_dir.join(smith_config::TRUST_FILE);
+    let mut store = TrustStore::load(&store_path)?;
+    if revoke {
+        let removed = store.revoke(&root);
+        store.save(&store_path)?;
+        let verb = if removed {
+            "Revoked trust for"
+        } else {
+            "Was not trusted:"
+        };
+        writeln!(out, "{verb} {}", root.display())?;
+        return Ok(());
+    }
+    // Load first: a broken config is never recorded as trusted, and we pin exactly the bytes we validated.
+    let loaded = smith_config::load(opts)?;
+    let Some(project) = loaded.project.filter(|p| p.root == root) else {
+        bail!("{} changed while loading; try again", file.display());
+    };
+    if project.trusted {
+        writeln!(out, "{} is already trusted.", root.display())?;
+        return Ok(());
+    }
+    store.trust(&root, &project.sha256);
+    store.save(&store_path)?;
+    writeln!(
+        out,
+        "Trusted {} (pinned to the current contents of {}).",
+        root.display(),
+        file.display()
+    )?;
+    if !loaded.ignored_project_keys.is_empty() {
+        writeln!(out, "These project settings now apply:")?;
+        for key in &loaded.ignored_project_keys {
+            writeln!(out, "  {key}")?;
+        }
+    }
+    writeln!(
+        out,
+        "Any change to that file revokes trust until you run `smith trust` again."
+    )?;
+    Ok(())
+}
