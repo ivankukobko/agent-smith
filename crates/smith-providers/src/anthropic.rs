@@ -204,6 +204,11 @@ impl Decoder for AnthropicDecoder {
                             entry.2.push_str(part);
                         }
                     }
+                    Some("thinking_delta") => {
+                        if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                            out.push_back(Ok(StreamEvent::ReasoningDelta(t.to_owned())));
+                        }
+                    }
                     _ => {}
                 }
             }

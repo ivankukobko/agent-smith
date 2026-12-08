@@ -63,7 +63,11 @@ Rules that hold the shape together:
   threat model, ADRs, config + schema + trust. *(done)*
 - **Phase 1 — walking skeleton:** OpenAI-compatible + Anthropic providers, agent loop, read-only tools,
   `smith exec "task" --json`, limits (turns/tool calls/tokens/cost/time), mock provider + replay tests. *(done)*
-  Known gaps, carried forward: reasoning/thinking blocks aren't requested or round-tripped; `keyring:` references
+  Verified live against Ollama (`qwen3.5:9b-mlx`), which surfaced two fixes: reasoning streamed in
+  `delta.reasoning` / `reasoning_content` is now decoded (shown to frontends, not sent back), and a response with
+  neither an answer nor a tool call gets one "answer now" nudge before the prompt ends.
+  Known gaps, carried forward: reasoning isn't round-tripped to the model (Anthropic extended thinking isn't
+  requested); no context-window tracking or compaction yet (a server with a small context silently truncates); `keyring:` references
   don't resolve yet; cost is tracked only for models with prices in config (no built-in price table); the replay
   fixtures are hand-written from the documented wire formats, not yet recorded from live APIs; no OpenAI
   Responses API (Chat Completions only).

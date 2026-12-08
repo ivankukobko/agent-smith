@@ -43,6 +43,10 @@ pub struct SessionConfig {
     pub price: Option<Price>,
 }
 
+/// Sent once per prompt when the model stops without answering or calling a tool.
+const NO_ANSWER_NUDGE: &str = "[agent-smith: your last response contained no answer and no tool call. \
+Answer the user's question now, based on what you have found so far.]";
+
 /// Events in the tool output shown to frontends are cut to this many characters (the model gets the full text).
 const EVENT_OUTPUT_CHARS: usize = 2000;
 
@@ -123,6 +127,7 @@ impl Session {
         let mut turns = 0u64;
         let mut calls_this_prompt = 0u64;
         let mut last_text = String::new();
+        let mut nudged_for_answer = false;
 
         let stop = 'run: loop {
             if let Some(limit) = self.exhausted(&limits, turns) {
@@ -146,6 +151,7 @@ impl Session {
             let mut step_usage = Usage::default();
             let mut finish = None;
             let mut timed_out = false;
+            let mut reasoning_chars = 0usize;
             loop {
                 match tokio::time::timeout_at(deadline, stream.next()).await {
                     Err(_) => {
@@ -164,6 +170,10 @@ impl Session {
                         StreamEvent::TextDelta(delta) => {
                             text.push_str(&delta);
                             on_event(AgentEvent::TextDelta { text: delta });
+                        }
+                        StreamEvent::ReasoningDelta(delta) => {
+                            reasoning_chars += delta.chars().count();
+                            on_event(AgentEvent::ReasoningDelta { text: delta });
                         }
                         StreamEvent::ToolCall { id, name, input } => calls.push((id, name, input)),
                         StreamEvent::Usage(u) => step_usage.add(u),
@@ -210,6 +220,35 @@ impl Session {
                 });
             }
             last_text = text;
+
+            if calls.is_empty() && last_text.trim().is_empty() {
+                // Local models in particular sometimes stop after thinking, or when their context fills up.
+                let why = match &finish {
+                    Some(FinishReason::MaxTokens) => {
+                        "it hit a token limit (often the server's context window)".to_owned()
+                    }
+                    Some(other) => format!("finish reason: {other:?}"),
+                    None => "the stream ended without a finish reason".to_owned(),
+                };
+                let thought = if reasoning_chars > 0 {
+                    format!(" after {reasoning_chars} characters of reasoning")
+                } else {
+                    String::new()
+                };
+                let message = format!("the model returned no answer{thought} ({why})");
+                if nudged_for_answer {
+                    on_event(AgentEvent::Notice {
+                        message: format!("{message}; giving up"),
+                    });
+                    break StopReason::EndTurn;
+                }
+                nudged_for_answer = true;
+                on_event(AgentEvent::Notice {
+                    message: format!("{message}; asking it to answer"),
+                });
+                self.push_user_text(NO_ANSWER_NUDGE);
+                continue;
+            }
 
             if calls.is_empty() {
                 if finish == Some(FinishReason::MaxTokens) {
@@ -306,6 +345,21 @@ impl Session {
             cost_usd: self.cost_usd(),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
+    }
+
+    /// Adds text to the conversation as the user, merging into a trailing user message (tool results) so roles
+    /// keep alternating, as Anthropic requires.
+    fn push_user_text(&mut self, text: &str) {
+        let block = ContentBlock::Text {
+            text: text.to_owned(),
+        };
+        match self.messages.last_mut() {
+            Some(last) if last.role == Role::User => last.content.push(block),
+            _ => self.messages.push(Message {
+                role: Role::User,
+                content: vec![block],
+            }),
+        }
     }
 
     /// The first exhausted limit checked before each model request, if any.

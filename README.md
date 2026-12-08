@@ -29,6 +29,10 @@ smith --model ollama/qwen3-coder exec "where is the config loaded, and what are 
 echo "list the public API of crates/smith-config" | smith exec --json   # JSON lines: events, then a result
 ```
 
+Local models need room: Ollama loads models with a small context window by default (4096 tokens), and an agent
+fills that in a few tool calls. Start Ollama with a bigger one, e.g. `OLLAMA_CONTEXT_LENGTH=32768 ollama serve`
+(or set it in the Ollama app's settings).
+
 `smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
 `3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C).
 Tools that would need approval are refused in `exec` (there is nobody to ask).

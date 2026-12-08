@@ -352,3 +352,27 @@ fn build_requires_keys_for_hosted_providers() {
     let err = build_provider("x", &cfg, HttpOptions::default(), missing).expect_err("unresolved");
     assert!(err.to_string().contains("K is not set"), "{err}");
 }
+
+#[tokio::test]
+async fn openai_reasoning_fields_are_decoded() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"Think\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"ing\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"4\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let server = FakeServer::start(vec![Reply::sse(sse)])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::OpenaiCompatible, &server.url, false);
+    let events = ok(collect(p.stream(request())).await);
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::ReasoningDelta("Think".into()),
+            StreamEvent::ReasoningDelta("ing".into()),
+            StreamEvent::TextDelta("4".into()),
+            StreamEvent::Finish(FinishReason::EndTurn),
+        ]
+    );
+}

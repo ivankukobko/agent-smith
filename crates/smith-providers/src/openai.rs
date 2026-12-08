@@ -225,6 +225,13 @@ impl Decoder for OpenAiDecoder {
             {
                 out.push_back(Ok(StreamEvent::TextDelta(text.to_owned())));
             }
+            let reasoning = ["reasoning", "reasoning_content"]
+                .iter()
+                .find_map(|k| delta.get(*k).and_then(Value::as_str))
+                .filter(|r| !r.is_empty());
+            if let Some(r) = reasoning {
+                out.push_back(Ok(StreamEvent::ReasoningDelta(r.to_owned())));
+            }
             for (pos, call) in delta
                 .get("tool_calls")
                 .and_then(Value::as_array)

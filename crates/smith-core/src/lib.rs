@@ -51,6 +51,10 @@ pub enum AgentEvent {
     TextDelta {
         text: String,
     },
+    /// The model's thinking, when the provider streams it. Not part of the answer or the history.
+    ReasoningDelta {
+        text: String,
+    },
     ToolCall {
         id: String,
         name: String,

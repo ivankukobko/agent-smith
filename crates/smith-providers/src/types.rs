@@ -106,6 +106,9 @@ pub enum FinishReason {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     TextDelta(String),
+    /// The model's visible thinking (Ollama `reasoning`, vLLM `reasoning_content`, Anthropic thinking).
+    /// Shown to frontends; not sent back to the model.
+    ReasoningDelta(String),
     ToolCall {
         id: String,
         name: String,

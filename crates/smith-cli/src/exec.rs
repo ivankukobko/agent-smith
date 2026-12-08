@@ -77,6 +77,7 @@ pub(crate) fn run(opts: &LoadOptions, prompt: Vec<String>, json: bool) -> Result
     let mut printer = Printer {
         json,
         wrote_text: false,
+        thinking: false,
     };
     if !json {
         printer.status(&format!(
@@ -151,6 +152,8 @@ fn split_model(config: &Config) -> Result<(&str, &str)> {
 struct Printer {
     json: bool,
     wrote_text: bool,
+    /// Whether "thinking…" was already shown for this turn.
+    thinking: bool,
 }
 
 impl Printer {
@@ -193,9 +196,14 @@ impl Printer {
                 self.status(&format!("  ✗ {first}"));
             }
             AgentEvent::Notice { message } => self.status(&format!("! {message}")),
-            AgentEvent::TurnStarted { .. }
-            | AgentEvent::ToolResult { .. }
-            | AgentEvent::Usage { .. } => {}
+            AgentEvent::ReasoningDelta { .. } => {
+                if !self.thinking {
+                    self.thinking = true;
+                    self.status("thinking…");
+                }
+            }
+            AgentEvent::TurnStarted { .. } => self.thinking = false,
+            AgentEvent::ToolResult { .. } | AgentEvent::Usage { .. } => {}
         }
     }
 

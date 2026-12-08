@@ -492,3 +492,62 @@ fn workspace_root_prefers_project_then_git() {
     fs::write(root.join("a/b/.agent-smith/config.toml"), "").expect("write");
     assert_eq!(smith_core::find_workspace_root(&deep), root.join("a/b"));
 }
+
+fn reasoning_only() -> Step {
+    Step::Events(vec![
+        smith_providers::StreamEvent::ReasoningDelta("hmm".into()),
+        smith_providers::StreamEvent::Finish(smith_providers::FinishReason::EndTurn),
+    ])
+}
+
+#[tokio::test]
+async fn empty_answer_is_nudged_once() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c", "glob", json!({"pattern": "*.md"})),
+        reasoning_only(),
+        Step::text("README.md is the only markdown file."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, events) = run(&mut s, "go").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    assert_eq!(report.text, "README.md is the only markdown file.");
+    assert_eq!(report.turns, 3);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ReasoningDelta { text } if text == "hmm"))
+    );
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { message }
+        if message.contains("no answer after 3 characters of reasoning") && message.contains("asking it to answer"))));
+    // The nudge is merged into the tool-result message so roles keep alternating.
+    let third = &p.requests()[2].messages;
+    assert_eq!(third.len(), 3);
+    assert_eq!(third[2].role, Role::User);
+    assert!(
+        matches!(&third[2].content[..], [ContentBlock::ToolResult { .. }, ContentBlock::Text { text }] if text.contains("no answer and no tool call"))
+    );
+}
+
+#[tokio::test]
+async fn repeated_empty_answers_give_up() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        reasoning_only(),
+        reasoning_only(),
+        Step::text("unused"),
+    ]));
+    let mut s = session(&fx, p, Limits::default());
+    let (report, events) = run(&mut s, "go").await;
+    assert_eq!(
+        (report.stop, report.turns, report.text.as_str()),
+        (StopReason::EndTurn, 2, "")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Notice { message } if message.ends_with("giving up")))
+    );
+    // First prompt message and the nudge were merged into one user message.
+    assert_eq!(s.messages().len(), 1);
+}
