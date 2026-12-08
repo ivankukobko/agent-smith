@@ -1,0 +1,430 @@
+//! One conversation with a model, and the loop that runs a prompt to completion.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use serde_json::Value;
+use smith_config::Limits;
+use smith_policy::{Decision, Policy};
+use smith_providers::{
+    ChatRequest, ContentBlock, FinishReason, LlmProvider, Message, Role, StreamEvent, ToolDef,
+    Usage,
+};
+use smith_tools::{Tool, Workspace};
+use tokio::time::Instant;
+
+use crate::stuck::{StuckDetector, Verdict};
+use crate::{AgentEvent, ApprovalRequest, Approver, CoreError, StopReason, TurnReport};
+
+/// Price per million tokens, for cost limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Price {
+    pub input_usd_per_mtok: f64,
+    pub output_usd_per_mtok: f64,
+}
+
+impl Price {
+    fn cost(&self, usage: Usage) -> f64 {
+        (usage.input_tokens as f64 * self.input_usd_per_mtok
+            + usage.output_tokens as f64 * self.output_usd_per_mtok)
+            / 1_000_000.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// Model name as the provider knows it.
+    pub model: String,
+    pub system_prompt: String,
+    pub limits: Limits,
+    pub max_output_tokens: u32,
+    /// Unknown price (e.g. local models) means cost is not tracked and `max_cost_usd` is not enforced.
+    pub price: Option<Price>,
+}
+
+/// Events in the tool output shown to frontends are cut to this many characters (the model gets the full text).
+const EVENT_OUTPUT_CHARS: usize = 2000;
+
+#[derive(Debug)]
+pub struct Session {
+    provider: Arc<dyn LlmProvider>,
+    tools: Vec<Arc<dyn Tool>>,
+    workspace: Arc<Workspace>,
+    policy: Arc<Policy>,
+    approver: Arc<dyn Approver>,
+    config: SessionConfig,
+    messages: Vec<Message>,
+    usage: Usage,
+    tool_calls: u64,
+}
+
+impl Session {
+    pub fn new(
+        provider: Arc<dyn LlmProvider>,
+        tools: Vec<Arc<dyn Tool>>,
+        workspace: Arc<Workspace>,
+        policy: Arc<Policy>,
+        approver: Arc<dyn Approver>,
+        config: SessionConfig,
+    ) -> Self {
+        Self {
+            provider,
+            tools,
+            workspace,
+            policy,
+            approver,
+            config,
+            messages: Vec::new(),
+            usage: Usage::default(),
+            tool_calls: 0,
+        }
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// Session totals.
+    pub fn usage(&self) -> Usage {
+        self.usage
+    }
+
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.config.price.map(|p| p.cost(self.usage))
+    }
+
+    fn tool_defs(&self) -> Vec<ToolDef> {
+        self.tools
+            .iter()
+            .map(|t| ToolDef {
+                name: t.name().to_owned(),
+                description: t.description().to_owned(),
+                input_schema: t.input_schema(),
+            })
+            .collect()
+    }
+
+    /// Runs one user prompt until the model answers without tool calls, a limit is hit, or the stuck detector
+    /// gives up. Dropping the future cancels it.
+    pub async fn run(
+        &mut self,
+        prompt: &str,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<TurnReport, CoreError> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(self.config.limits.max_duration_secs);
+        let history_len = self.messages.len();
+        self.messages.push(Message::user_text(prompt));
+
+        let limits = self.config.limits.clone();
+        let tool_defs = self.tool_defs();
+        let mut stuck = StuckDetector::new(limits.stuck_repeat_threshold);
+        let mut turns = 0u64;
+        let mut calls_this_prompt = 0u64;
+        let mut last_text = String::new();
+
+        let stop = 'run: loop {
+            if let Some(limit) = self.exhausted(&limits, turns) {
+                break StopReason::LimitReached {
+                    limit: limit.into(),
+                };
+            }
+            turns += 1;
+            on_event(AgentEvent::TurnStarted { turn: turns });
+
+            let request = ChatRequest {
+                model: self.config.model.clone(),
+                system: self.config.system_prompt.clone(),
+                messages: self.messages.clone(),
+                tools: tool_defs.clone(),
+                max_output_tokens: self.config.max_output_tokens,
+            };
+            let mut stream = self.provider.stream(request);
+            let mut text = String::new();
+            let mut calls: Vec<(String, String, Value)> = Vec::new();
+            let mut step_usage = Usage::default();
+            let mut finish = None;
+            let mut timed_out = false;
+            loop {
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Err(_) => {
+                        timed_out = true;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Err(e))) => {
+                        // Leave history as it was before a failed first request, so the prompt can be retried.
+                        if turns == 1 {
+                            self.messages.truncate(history_len);
+                        }
+                        return Err(e.into());
+                    }
+                    Ok(Some(Ok(event))) => match event {
+                        StreamEvent::TextDelta(delta) => {
+                            text.push_str(&delta);
+                            on_event(AgentEvent::TextDelta { text: delta });
+                        }
+                        StreamEvent::ToolCall { id, name, input } => calls.push((id, name, input)),
+                        StreamEvent::Usage(u) => step_usage.add(u),
+                        StreamEvent::Finish(reason) => finish = Some(reason),
+                    },
+                }
+            }
+            drop(stream);
+            self.usage.add(step_usage);
+            on_event(AgentEvent::Usage {
+                usage: self.usage,
+                cost_usd: self.cost_usd(),
+            });
+
+            if timed_out {
+                // Keep whatever text arrived; drop half-received tool calls (they never ran).
+                if !text.is_empty() {
+                    self.messages.push(Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text { text: text.clone() }],
+                    });
+                    last_text = text;
+                }
+                break StopReason::LimitReached {
+                    limit: "max_duration_secs".into(),
+                };
+            }
+
+            let mut content = Vec::new();
+            if !text.is_empty() {
+                content.push(ContentBlock::Text { text: text.clone() });
+            }
+            for (id, name, input) in &calls {
+                content.push(ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                });
+            }
+            if !content.is_empty() {
+                self.messages.push(Message {
+                    role: Role::Assistant,
+                    content,
+                });
+            }
+            last_text = text;
+
+            if calls.is_empty() {
+                if finish == Some(FinishReason::MaxTokens) {
+                    on_event(AgentEvent::Notice {
+                        message: format!(
+                            "the answer was cut off at {} output tokens",
+                            self.config.max_output_tokens
+                        ),
+                    });
+                }
+                break StopReason::EndTurn;
+            }
+
+            let mut results = Vec::with_capacity(calls.len());
+            let mut stop_after = None;
+            for (id, name, input) in calls {
+                let (output, is_error) = if let Some(reason) = &stop_after {
+                    (format!("not run: {reason}"), true)
+                } else if self.tool_calls >= limits.max_tool_calls {
+                    stop_after = Some(StopReason::LimitReached {
+                        limit: "max_tool_calls".into(),
+                    });
+                    (
+                        "not run: the session's max_tool_calls limit was reached".to_owned(),
+                        true,
+                    )
+                } else {
+                    self.tool_calls += 1;
+                    calls_this_prompt += 1;
+                    on_event(AgentEvent::ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    });
+                    let (mut output, is_error) =
+                        self.execute(&name, input.clone(), deadline, &limits).await;
+                    match stuck.observe(&name, &input) {
+                        Verdict::Ok => {}
+                        Verdict::Nudge(n) => {
+                            let message = format!(
+                                "{name} was called {n} times in a row with identical arguments"
+                            );
+                            on_event(AgentEvent::Notice {
+                                message: message.clone(),
+                            });
+                            output.push_str(&format!(
+                                "\n\n[agent-smith: {message}. The result will not change. Try a different approach, \
+                                 or answer with what you have.]"
+                            ));
+                        }
+                        Verdict::GiveUp(n) => {
+                            stop_after = Some(StopReason::Stuck {
+                                detail: format!(
+                                    "{name} was called {n} times in a row with identical arguments"
+                                ),
+                            });
+                        }
+                    }
+                    on_event(AgentEvent::ToolResult {
+                        id: id.clone(),
+                        name: name.clone(),
+                        is_error,
+                        output: clip_chars(&output, EVENT_OUTPUT_CHARS),
+                    });
+                    (output, is_error)
+                };
+                results.push(ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: output,
+                    is_error,
+                });
+            }
+            // Every tool call gets a result, even when stopping, so the history stays valid for the next prompt.
+            self.messages.push(Message {
+                role: Role::User,
+                content: results,
+            });
+            if let Some(stop) = stop_after {
+                break 'run stop;
+            }
+            if Instant::now() >= deadline {
+                break StopReason::LimitReached {
+                    limit: "max_duration_secs".into(),
+                };
+            }
+        };
+
+        Ok(TurnReport {
+            stop,
+            text: last_text,
+            turns,
+            tool_calls: calls_this_prompt,
+            usage: self.usage,
+            cost_usd: self.cost_usd(),
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+
+    /// The first exhausted limit checked before each model request, if any.
+    fn exhausted(&self, limits: &Limits, turns: u64) -> Option<&'static str> {
+        if turns >= limits.max_turns {
+            return Some("max_turns");
+        }
+        if self.usage.total() >= limits.max_tokens {
+            return Some("max_tokens");
+        }
+        if self.cost_usd().is_some_and(|c| c >= limits.max_cost_usd) {
+            return Some("max_cost_usd");
+        }
+        None
+    }
+
+    /// Runs one tool call through policy, approval, timeout and output truncation.
+    async fn execute(
+        &self,
+        name: &str,
+        input: Value,
+        deadline: Instant,
+        limits: &Limits,
+    ) -> (String, bool) {
+        let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
+            let names: Vec<_> = self.tools.iter().map(|t| t.name()).collect();
+            return (
+                format!(
+                    "unknown tool {name:?}; available tools: {}",
+                    names.join(", ")
+                ),
+                true,
+            );
+        };
+        let verdict = self.policy.authorize_tool(tool.kind());
+        match verdict.decision {
+            Decision::Allow => {}
+            Decision::Deny => return (format!("denied by policy: {}", verdict.reason), true),
+            Decision::Ask => {
+                let request = ApprovalRequest {
+                    tool: name.to_owned(),
+                    input: input.clone(),
+                    reason: verdict.reason.clone(),
+                };
+                if !self.approver.approve(request).await {
+                    return (format!("not approved ({})", verdict.reason), true);
+                }
+            }
+        }
+        let budget = Duration::from_secs(limits.tool_timeout_secs)
+            .min(deadline.saturating_duration_since(Instant::now()));
+        match tokio::time::timeout(budget, tool.call(self.workspace.clone(), input)).await {
+            Err(_) => (format!("timed out after {}s", budget.as_secs()), true),
+            Ok(Ok(output)) => (truncate_middle(output, limits.max_tool_output_bytes), false),
+            Ok(Err(e)) => (e.to_string(), true),
+        }
+    }
+}
+
+/// Keeps the head and tail of an oversized tool output, marking what was cut.
+pub(crate) fn truncate_middle(s: String, max_bytes: u64) -> String {
+    let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    if s.len() <= max {
+        return s;
+    }
+    let floor = |mut i: usize| {
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+    let head_end = floor(max * 2 / 3);
+    let tail_start = floor(s.len() - (max - max * 2 / 3));
+    let tail_start = tail_start.max(head_end);
+    format!(
+        "{}\n[... {} bytes omitted (max_tool_output_bytes = {max}) ...]\n{}",
+        &s[..head_end],
+        tail_start - head_end,
+        &s[tail_start..]
+    )
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_middle_keeps_head_and_tail() {
+        assert_eq!(truncate_middle("short".into(), 10), "short");
+        let s: String = (0..100)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let t = truncate_middle(s.clone(), 30);
+        assert!(t.starts_with(&s[..20]), "{t}");
+        assert!(t.ends_with(&s[90..]), "{t}");
+        assert!(t.contains("[... 70 bytes omitted"), "{t}");
+        let multibyte = "é".repeat(50);
+        let t = truncate_middle(multibyte, 31);
+        assert!(t.contains("omitted"));
+    }
+
+    #[test]
+    fn price_cost() {
+        let p = Price {
+            input_usd_per_mtok: 3.0,
+            output_usd_per_mtok: 15.0,
+        };
+        let u = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            cached_input_tokens: 0,
+        };
+        assert!((p.cost(u) - 4.5).abs() < 1e-9);
+    }
+}

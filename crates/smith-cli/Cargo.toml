@@ -15,10 +15,17 @@ anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 smith-config.workspace = true
+smith-core.workspace = true
+smith-policy.workspace = true
+smith-providers.workspace = true
+smith-tools.workspace = true
+tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+smith-testkit.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

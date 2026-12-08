@@ -1,0 +1,284 @@
+//! OpenAI Chat Completions wire format: OpenAI, Gemini's compatible endpoint, Ollama, LM Studio, llama.cpp, vLLM…
+
+use std::collections::{BTreeMap, VecDeque};
+
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use serde_json::{Value, json};
+use smith_config::Secret;
+
+use crate::http::{Decoder, Http};
+use crate::sse::SseEvent;
+use crate::{
+    ChatRequest, ContentBlock, EventStream, FinishReason, LlmProvider, ProviderError, Role,
+    StreamEvent, Usage,
+};
+
+/// OpenAI proper names the output limit `max_completion_tokens`; compatible servers expect `max_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiFlavor {
+    OpenAi,
+    Compatible,
+}
+
+#[derive(Debug)]
+pub struct OpenAiProvider {
+    name: String,
+    base_url: String,
+    api_key: Option<Secret>,
+    flavor: OpenAiFlavor,
+    http: Http,
+}
+
+impl OpenAiProvider {
+    pub(crate) fn new(
+        name: &str,
+        base_url: String,
+        api_key: Option<Secret>,
+        flavor: OpenAiFlavor,
+        http: Http,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            base_url,
+            api_key,
+            flavor,
+            http,
+        }
+    }
+}
+
+impl LlmProvider for OpenAiProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stream(&self, request: ChatRequest) -> EventStream {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        if let Some(key) = &self.api_key {
+            match HeaderValue::from_str(&format!("Bearer {}", key.expose())) {
+                Ok(mut v) => {
+                    v.set_sensitive(true);
+                    headers.insert(AUTHORIZATION, v);
+                }
+                Err(_) => {
+                    let err = ProviderError::Config(format!(
+                        "providers.{}: API key is not a valid header value",
+                        self.name
+                    ));
+                    return Box::pin(futures_util::stream::iter([Err(err)]));
+                }
+            }
+        }
+        let url = format!("{}/chat/completions", self.base_url);
+        self.http.stream(
+            url,
+            headers,
+            request_body(&request, self.flavor),
+            OpenAiDecoder::default(),
+        )
+    }
+}
+
+/// Builds the JSON body. Public within the crate for tests.
+pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
+    let mut messages = Vec::new();
+    if !req.system.is_empty() {
+        messages.push(json!({"role": "system", "content": req.system}));
+    }
+    for msg in &req.messages {
+        match msg.role {
+            Role::User => {
+                // Tool results become `tool` messages; any text follows as a user message.
+                for block in &msg.content {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = block
+                    {
+                        let content = if *is_error {
+                            format!("Error: {content}")
+                        } else {
+                            content.clone()
+                        };
+                        messages.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
+                    }
+                }
+                let text = msg.text();
+                if !text.is_empty() {
+                    messages.push(json!({"role": "user", "content": text}));
+                }
+            }
+            Role::Assistant => {
+                let calls: Vec<Value> = msg
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse { id, name, input } => Some(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": input.to_string()},
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                let text = msg.text();
+                let mut m = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { Value::String(text) }});
+                if !calls.is_empty() {
+                    m["tool_calls"] = Value::Array(calls);
+                }
+                messages.push(m);
+            }
+        }
+    }
+    let limit_key = match flavor {
+        OpenAiFlavor::OpenAi => "max_completion_tokens",
+        OpenAiFlavor::Compatible => "max_tokens",
+    };
+    let mut body = json!({
+        "model": req.model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        limit_key: req.max_output_tokens,
+    });
+    if !req.tools.is_empty() {
+        body["tools"] = req
+            .tools
+            .iter()
+            .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}}))
+            .collect();
+    }
+    body
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct OpenAiDecoder {
+    /// Tool calls by stream index: (id, name, accumulated argument JSON).
+    calls: BTreeMap<u64, (String, String, String)>,
+    finish: Option<FinishReason>,
+    flushed: bool,
+}
+
+impl OpenAiDecoder {
+    fn flush(&mut self, out: &mut VecDeque<Result<StreamEvent, ProviderError>>) {
+        if self.flushed {
+            return;
+        }
+        self.flushed = true;
+        let had_calls = !self.calls.is_empty();
+        for (index, (id, name, args)) in std::mem::take(&mut self.calls) {
+            let id = if id.is_empty() {
+                format!("call_{index}")
+            } else {
+                id
+            };
+            let input = if args.trim().is_empty() {
+                json!({})
+            } else {
+                // Malformed arguments are passed through as a string; the tool reports the error to the model.
+                serde_json::from_str(&args).unwrap_or(Value::String(args))
+            };
+            out.push_back(Ok(StreamEvent::ToolCall { id, name, input }));
+        }
+        let finish = self.finish.take().unwrap_or(if had_calls {
+            FinishReason::ToolUse
+        } else {
+            FinishReason::EndTurn
+        });
+        out.push_back(Ok(StreamEvent::Finish(finish)));
+    }
+}
+
+impl Decoder for OpenAiDecoder {
+    fn on_event(
+        &mut self,
+        event: SseEvent,
+        out: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+    ) {
+        if event.data.trim() == "[DONE]" {
+            self.flush(out);
+            return;
+        }
+        let v: Value = match serde_json::from_str(&event.data) {
+            Ok(v) => v,
+            Err(e) => {
+                out.push_back(Err(ProviderError::Protocol(format!(
+                    "invalid JSON chunk: {e}"
+                ))));
+                return;
+            }
+        };
+        if let Some(err) = v.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| err.to_string(), str::to_owned);
+            out.push_back(Err(ProviderError::Api(msg)));
+            return;
+        }
+        if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
+            let delta = &choice["delta"];
+            if let Some(text) = delta.get("content").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                out.push_back(Ok(StreamEvent::TextDelta(text.to_owned())));
+            }
+            for (pos, call) in delta
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let index = call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pos as u64);
+                let entry = self.calls.entry(index).or_default();
+                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    id.clone_into(&mut entry.0);
+                }
+                let function = &call["function"];
+                if let Some(name) = function.get("name").and_then(Value::as_str)
+                    && entry.1.is_empty()
+                {
+                    name.clone_into(&mut entry.1);
+                }
+                if let Some(args) = function.get("arguments") {
+                    match args {
+                        Value::String(s) => entry.2.push_str(s),
+                        // Some servers send arguments as an object rather than a JSON string.
+                        other if !other.is_null() => entry.2.push_str(&other.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                self.finish = Some(match reason {
+                    "stop" => FinishReason::EndTurn,
+                    "tool_calls" | "function_call" => FinishReason::ToolUse,
+                    "length" => FinishReason::MaxTokens,
+                    other => FinishReason::Other(other.to_owned()),
+                });
+            }
+        }
+        if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
+            let n = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+            out.push_back(Ok(StreamEvent::Usage(Usage {
+                input_tokens: n("prompt_tokens"),
+                output_tokens: n("completion_tokens"),
+                cached_input_tokens: usage
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            })));
+        }
+    }
+
+    fn finish(&mut self, out: &mut VecDeque<Result<StreamEvent, ProviderError>>) {
+        // Servers that omit `[DONE]` still end cleanly.
+        self.flush(out);
+    }
+}

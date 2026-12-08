@@ -1,4 +1,4 @@
-//! `smith` — the agent-smith command line. Phase 0: configuration and workspace trust only.
+//! `smith` — the agent-smith command line.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -7,6 +7,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustStore};
+
+mod exec;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,8 +43,15 @@ enum Command {
         #[arg(long)]
         revoke: bool,
     },
-    /// Run one task non-interactively (Phase 1).
-    Exec { prompt: Vec<String> },
+    /// Run one task non-interactively and exit. Reads the prompt from stdin if none is given.
+    ///
+    /// Exit codes: 0 finished, 1 error, 3 limit reached, 4 stuck, 130 cancelled.
+    Exec {
+        /// Print JSON lines (one event per line, then a final `result`) instead of text.
+        #[arg(long)]
+        json: bool,
+        prompt: Vec<String>,
+    },
     /// Serve the Agent Client Protocol over stdio for editors (Phase 2).
     Acp,
     /// Diagnose config, keys, sandbox support and MCP servers (Phase 1+).
@@ -88,6 +97,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             approval: cli.approval,
         },
     );
+    if let Some(Command::Exec { json, prompt }) = cli.command {
+        return exec::run(&opts, prompt, json);
+    }
     let mut out = io::stdout().lock();
 
     match cli.command {
@@ -130,7 +142,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             show_config(&mut out, &loaded)?;
         }
         Some(Command::Trust { revoke }) => trust(&mut out, &opts, revoke)?,
-        Some(Command::Exec { .. }) => return not_yet("exec", 1),
+        Some(Command::Exec { .. }) => unreachable!("handled above"),
         Some(Command::Acp) => return not_yet("acp", 2),
         Some(Command::Doctor) => return not_yet("doctor", 1),
         Some(Command::Mcp) => return not_yet("mcp", 4),

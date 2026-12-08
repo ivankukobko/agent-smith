@@ -1,13 +1,135 @@
-//! LLM provider adapters (Phase 1).
+//! LLM provider adapters.
 //!
-//! Planned: an `LlmProvider` trait with streaming, tool calls and reasoning blocks; adapters for Anthropic
-//! Messages, OpenAI Responses + Chat Completions, Gemini, and any OpenAI-compatible server (Ollama, LM Studio,
-//! llama.cpp, vLLM, OpenRouter). See `docs/adr/0006-connect-only-local-models.md`.
+//! Every provider turns a [`ChatRequest`] into a stream of [`StreamEvent`]s. Two wire formats cover everything in
+//! Phase 1: Anthropic Messages, and OpenAI Chat Completions — which also serves OpenAI itself, Gemini (its
+//! OpenAI-compatible endpoint) and local servers (Ollama, LM Studio, llama.cpp, vLLM). See ADR 0006.
 
-/// Token usage reported by a provider for one request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cached_input_tokens: u64,
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::stream::BoxStream;
+use smith_config::{ProviderConfig, ProviderKind, Secret, SecretError, SecretRef};
+
+mod anthropic;
+mod http;
+pub mod mock;
+mod openai;
+mod sse;
+mod types;
+
+pub use anthropic::AnthropicProvider;
+pub use openai::{OpenAiFlavor, OpenAiProvider};
+pub use sse::{SseEvent, SseParser};
+pub use types::{
+    ChatRequest, ContentBlock, FinishReason, Message, Role, StreamEvent, ToolDef, Usage,
+};
+
+pub type EventStream = BoxStream<'static, Result<StreamEvent, ProviderError>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProviderError {
+    #[error("HTTP {status} from {url}: {body}")]
+    Http {
+        url: String,
+        status: u16,
+        body: String,
+    },
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("no data from the model for {0:?}")]
+    IdleTimeout(Duration),
+    #[error("unexpected response: {0}")]
+    Protocol(String),
+    #[error("provider reported an error: {0}")]
+    Api(String),
+    #[error("{0}")]
+    Config(String),
+}
+
+pub trait LlmProvider: Send + Sync + std::fmt::Debug {
+    /// The configured provider name (e.g. `ollama`).
+    fn name(&self) -> &str;
+    fn stream(&self, request: ChatRequest) -> EventStream;
+}
+
+/// Connection settings shared by HTTP providers.
+#[derive(Debug, Clone)]
+pub struct HttpOptions {
+    pub connect_timeout: Duration,
+    /// Longest gap between bytes of a response, including time to first token. Local models need a lot.
+    pub idle_timeout: Duration,
+    /// Retries for 408/429/5xx/529 and connection errors before the stream starts.
+    pub max_retries: u32,
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(300),
+            max_retries: 3,
+        }
+    }
+}
+
+const OPENAI_URL: &str = "https://api.openai.com/v1";
+const ANTHROPIC_URL: &str = "https://api.anthropic.com";
+const GEMINI_OPENAI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+
+/// Builds a provider from config. `resolve` turns secret references into values (injected for tests).
+pub fn build_provider(
+    name: &str,
+    config: &ProviderConfig,
+    options: HttpOptions,
+    resolve: impl Fn(&SecretRef) -> Result<Secret, SecretError>,
+) -> Result<Arc<dyn LlmProvider>, ProviderError> {
+    let key = |required: bool| -> Result<Option<Secret>, ProviderError> {
+        match &config.api_key {
+            Some(r) => resolve(r)
+                .map(Some)
+                .map_err(|e| ProviderError::Config(format!("providers.{name}.api_key: {e}"))),
+            None if required => Err(ProviderError::Config(format!(
+                "providers.{name} needs api_key (e.g. \"${{env:...}}\")"
+            ))),
+            None => Ok(None),
+        }
+    };
+    let base = |default: Option<&str>| -> Result<String, ProviderError> {
+        config
+            .base_url
+            .as_deref()
+            .or(default)
+            .map(|u| u.trim_end_matches('/').to_owned())
+            .ok_or_else(|| ProviderError::Config(format!("providers.{name} needs base_url")))
+    };
+    let http = http::Http::new(options)?;
+    Ok(match config.kind {
+        ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(
+            name,
+            base(Some(ANTHROPIC_URL))?,
+            key(true)?,
+            http,
+        )),
+        ProviderKind::Openai => Arc::new(OpenAiProvider::new(
+            name,
+            base(Some(OPENAI_URL))?,
+            key(true)?,
+            OpenAiFlavor::OpenAi,
+            http,
+        )),
+        ProviderKind::Gemini => Arc::new(OpenAiProvider::new(
+            name,
+            base(Some(GEMINI_OPENAI_URL))?,
+            key(true)?,
+            OpenAiFlavor::Compatible,
+            http,
+        )),
+        ProviderKind::OpenaiCompatible => Arc::new(OpenAiProvider::new(
+            name,
+            base(None)?,
+            key(false)?,
+            OpenAiFlavor::Compatible,
+            http,
+        )),
+    })
 }

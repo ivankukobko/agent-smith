@@ -1,2 +1,84 @@
-//! Built-in tools: read / glob / grep (Phase 1), edit / write / shell (Phase 3).
-//! File access is capability-based (`cap-std`), never path-string checks.
+//! Built-in tools. Phase 1 ships the read-only set: `read_file`, `glob`, `grep`.
+//! Edit, write and shell arrive in Phase 3, behind the sandbox.
+
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use smith_policy::ToolKind;
+
+mod read;
+mod search;
+mod workspace;
+
+pub use read::ReadFile;
+pub use search::{GlobTool, GrepTool};
+pub use workspace::{MAX_FILE_BYTES, Workspace};
+
+/// Errors are returned to the model as the tool result, so their text should help it recover.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ToolError {
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("denied: {0}")]
+    Denied(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("i/o error: {0}")]
+    Io(String),
+}
+
+pub type ToolResult = Result<String, ToolError>;
+
+pub trait Tool: Send + Sync + Debug {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str;
+    /// JSON Schema of the input object.
+    fn input_schema(&self) -> Value;
+    fn kind(&self) -> ToolKind;
+    fn call(&self, workspace: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult>;
+}
+
+/// The Phase 1 tool set. Every tool here is [`ToolKind::Read`].
+pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
+    vec![Arc::new(ReadFile), Arc::new(GlobTool), Arc::new(GrepTool)]
+}
+
+/// Schema for an args struct, without the `$schema`/`title` keys providers don't want.
+pub(crate) fn schema_of<T: JsonSchema>() -> Value {
+    let mut v = serde_json::to_value(schemars::schema_for!(T)).unwrap_or_default();
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("$schema");
+        obj.remove("title");
+    }
+    v
+}
+
+pub(crate) fn parse_args<T: DeserializeOwned>(input: Value) -> Result<T, ToolError> {
+    serde_json::from_value(input).map_err(|e| ToolError::InvalidInput(e.to_string()))
+}
+
+/// Runs blocking file work off the async runtime.
+pub(crate) fn blocking<F>(f: F) -> BoxFuture<'static, ToolResult>
+where
+    F: FnOnce() -> ToolResult + Send + 'static,
+{
+    Box::pin(async move {
+        tokio::task::spawn_blocking(f)
+            .await
+            .unwrap_or_else(|e| Err(ToolError::Io(format!("tool task failed: {e}"))))
+    })
+}
+
+/// Shortens a single line for listings.
+pub(crate) fn clip_line(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        return line.to_owned();
+    }
+    let mut s: String = line.chars().take(max_chars).collect();
+    s.push('…');
+    s
+}

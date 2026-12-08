@@ -13,8 +13,25 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 - **Limits.** Turns, tool calls, tokens, cost, wall-clock time, per-tool timeouts, output caps, stuck detection.
 - **One static binary**, no runtime dependencies.
 
-> **Status: Phase 0 (foundations).** Only configuration loading works today:
-> `smith config show`, `smith config schema`, `smith trust`. See the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> **Status: Phase 1 (walking skeleton).** `smith exec` answers questions about a codebase using read-only tools
+> (`read_file`, `glob`, `grep`) with any OpenAI-compatible or Anthropic model, under enforced limits.
+> Editing, shell commands, ACP, MCP and the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Quick start
+
+With [Ollama](https://ollama.com) running locally (the `ollama` provider is built in):
+
+```bash
+smith --model ollama/qwen3-coder exec "where is the config loaded, and what are the layers?"
+```
+
+```bash
+echo "list the public API of crates/smith-config" | smith exec --json   # JSON lines: events, then a result
+```
+
+`smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
+`3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C).
+Tools that would need approval are refused in `exec` (there is nobody to ask).
 
 ## Configuration
 
@@ -61,10 +78,13 @@ docker run --rm -v "$PWD":/work -v agent-smith-cargo:/usr/local/cargo/registry -
 ```
 
 ```bash
-docker compose up -d ollama   # local model server for integration tests (later phases)
+docker compose up -d ollama   # local model server for live smoke tests
 ```
 
 On macOS, Docker has no Metal GPU access, so Ollama in the container is CPU-only. For real use, run Ollama natively.
+
+Tests need no network or API keys: the agent loop runs against a scripted model (`smith_providers::mock`), and the
+provider adapters against a fake HTTP server (`smith-testkit`) replaying SSE in each API's wire format.
 
 ## License
 

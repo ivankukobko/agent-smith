@@ -1,0 +1,354 @@
+//! Provider adapters against a fake HTTP server replaying SSE in the documented wire formats.
+
+use futures_util::StreamExt;
+use serde_json::json;
+use smith_config::{ProviderConfig, ProviderKind, Secret, SecretError, SecretRef};
+use smith_providers::{
+    ChatRequest, ContentBlock, EventStream, FinishReason, HttpOptions, LlmProvider, Message,
+    ProviderError, Role, StreamEvent, ToolDef, Usage, build_provider,
+};
+use smith_testkit::{FakeServer, Reply};
+
+fn key(_: &SecretRef) -> Result<Secret, SecretError> {
+    "${env:K}"
+        .parse::<SecretRef>()?
+        .resolve_with(|_| Some("test-key".into()))
+}
+
+fn provider(kind: ProviderKind, url: &str, with_key: bool) -> std::sync::Arc<dyn LlmProvider> {
+    let cfg = ProviderConfig {
+        kind,
+        base_url: Some(url.to_owned()),
+        api_key: with_key.then(|| SecretRef::Env("K".into())),
+        models: Default::default(),
+    };
+    let opts = HttpOptions {
+        max_retries: 2,
+        ..HttpOptions::default()
+    };
+    build_provider("p", &cfg, opts, key).expect("provider")
+}
+
+fn request() -> ChatRequest {
+    ChatRequest {
+        model: "m1".into(),
+        system: "be brief".into(),
+        messages: vec![
+            Message::user_text("hi"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "let me look".into(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        input: json!({"path": "a"}),
+                    },
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "c1".into(),
+                    content: "nope".into(),
+                    is_error: true,
+                }],
+            },
+        ],
+        tools: vec![ToolDef {
+            name: "read_file".into(),
+            description: "Read".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }],
+        max_output_tokens: 1000,
+    }
+}
+
+async fn collect(s: EventStream) -> Vec<Result<StreamEvent, ProviderError>> {
+    s.collect().await
+}
+
+fn ok(events: Vec<Result<StreamEvent, ProviderError>>) -> Vec<StreamEvent> {
+    events.into_iter().map(|e| e.expect("no error")).collect()
+}
+
+const OPENAI_SSE: &str = concat!(
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"\"}}]}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"pattern\\\":\"}}]}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"fn main\\\"}\"}}]}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":100}}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+#[tokio::test]
+async fn openai_compatible_streams_text_tool_calls_and_usage() {
+    let server = FakeServer::start(vec![Reply::sse(OPENAI_SSE)])
+        .await
+        .expect("server");
+    let p = provider(
+        ProviderKind::OpenaiCompatible,
+        &format!("{}/v1/", server.url),
+        false,
+    );
+    let events = ok(collect(p.stream(request())).await);
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::TextDelta("Hel".into()),
+            StreamEvent::TextDelta("lo".into()),
+            StreamEvent::Usage(Usage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cached_input_tokens: 100
+            }),
+            StreamEvent::ToolCall {
+                id: "call_1".into(),
+                name: "grep".into(),
+                input: json!({"pattern": "fn main"})
+            },
+            StreamEvent::Finish(FinishReason::ToolUse),
+        ]
+    );
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    let r = &reqs[0];
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/chat/completions")
+    );
+    assert_eq!(r.header("authorization"), None, "no key configured");
+    let body = r.json();
+    assert_eq!(body["model"], "m1");
+    assert_eq!(body["max_tokens"], 1000);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+    let msgs = body["messages"].as_array().expect("messages");
+    assert_eq!(msgs[0], json!({"role": "system", "content": "be brief"}));
+    assert_eq!(msgs[1], json!({"role": "user", "content": "hi"}));
+    assert_eq!(msgs[2]["content"], "let me look");
+    assert_eq!(
+        msgs[2]["tool_calls"][0]["function"]["arguments"],
+        "{\"path\":\"a\"}"
+    );
+    assert_eq!(
+        msgs[3],
+        json!({"role": "tool", "tool_call_id": "c1", "content": "Error: nope"})
+    );
+}
+
+#[tokio::test]
+async fn openai_proper_sends_key_and_max_completion_tokens() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let server = FakeServer::start(vec![Reply::sse(sse)])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::Openai, &server.url, true);
+    let events = ok(collect(p.stream(request())).await);
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::TextDelta("ok".into()),
+            StreamEvent::Finish(FinishReason::EndTurn)
+        ]
+    );
+    let r = &server.requests()[0];
+    assert_eq!(r.header("authorization"), Some("Bearer test-key"));
+    let body = r.json();
+    assert_eq!(body["max_completion_tokens"], 1000);
+    assert!(body.get("max_tokens").is_none());
+}
+
+#[tokio::test]
+async fn openai_missing_done_and_bad_arguments_still_finish() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"glob\",\"arguments\":\"{oops\"}}]}}]}\n\n";
+    let server = FakeServer::start(vec![Reply::sse(sse)])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::OpenaiCompatible, &server.url, false);
+    let events = ok(collect(p.stream(request())).await);
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::ToolCall {
+                id: "call_0".into(),
+                name: "glob".into(),
+                input: json!("{oops")
+            },
+            StreamEvent::Finish(FinishReason::ToolUse),
+        ]
+    );
+}
+
+const ANTHROPIC_SSE: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Looking\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"src/main.rs\\\"}\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+#[tokio::test]
+async fn anthropic_streams_and_builds_cached_request() {
+    let server = FakeServer::start(vec![Reply::sse(ANTHROPIC_SSE)])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::Anthropic, &server.url, true);
+    let events = ok(collect(p.stream(request())).await);
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::Usage(Usage {
+                input_tokens: 125,
+                output_tokens: 0,
+                cached_input_tokens: 100
+            }),
+            StreamEvent::TextDelta("Looking".into()),
+            StreamEvent::ToolCall {
+                id: "toolu_1".into(),
+                name: "read_file".into(),
+                input: json!({"path": "src/main.rs"})
+            },
+            StreamEvent::Usage(Usage {
+                input_tokens: 0,
+                output_tokens: 42,
+                cached_input_tokens: 0
+            }),
+            StreamEvent::Finish(FinishReason::ToolUse),
+        ]
+    );
+    let r = &server.requests()[0];
+    assert_eq!(r.path, "/v1/messages");
+    assert_eq!(r.header("x-api-key"), Some("test-key"));
+    assert_eq!(r.header("anthropic-version"), Some("2023-06-01"));
+    let body = r.json();
+    assert_eq!(body["max_tokens"], 1000);
+    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(body["messages"][1]["content"][1]["type"], "tool_use");
+    assert_eq!(
+        body["messages"][2]["content"][0],
+        json!({"type": "tool_result", "tool_use_id": "c1", "content": "nope", "is_error": true})
+    );
+}
+
+#[tokio::test]
+async fn anthropic_error_event_and_truncated_stream() {
+    let err_sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    let cut_sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
+    let server = FakeServer::start(vec![Reply::sse(err_sse), Reply::sse(cut_sse)])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::Anthropic, &server.url, true);
+    let events = collect(p.stream(request())).await;
+    assert_eq!(
+        events.last(),
+        Some(&Err(ProviderError::Api("Overloaded".into())))
+    );
+    let events = collect(p.stream(request())).await;
+    assert!(
+        matches!(events.last(), Some(Err(ProviderError::Protocol(_)))),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn retries_429_then_succeeds_and_reports_4xx() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+    let server = FakeServer::start(vec![
+        Reply::status(429, "{\"error\":\"slow down\"}").header("retry-after", "0"),
+        Reply::sse(sse),
+        Reply::status(400, "{\"error\":{\"message\":\"bad model\"}}"),
+    ])
+    .await
+    .expect("server");
+    let p = provider(ProviderKind::OpenaiCompatible, &server.url, false);
+    let events = ok(collect(p.stream(request())).await);
+    assert_eq!(events[0], StreamEvent::TextDelta("ok".into()));
+    assert_eq!(server.requests().len(), 2);
+
+    let events = collect(p.stream(request())).await;
+    match &events[..] {
+        [
+            Err(ProviderError::Http {
+                status: 400, body, ..
+            }),
+        ] => assert!(body.contains("bad model")),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn connection_refused_is_a_network_error() {
+    let url = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        format!("http://{}", l.local_addr().expect("addr"))
+    };
+    let cfg = ProviderConfig {
+        kind: ProviderKind::OpenaiCompatible,
+        base_url: Some(url),
+        api_key: None,
+        models: Default::default(),
+    };
+    let opts = HttpOptions {
+        max_retries: 0,
+        ..HttpOptions::default()
+    };
+    let p = build_provider("p", &cfg, opts, key).expect("provider");
+    let events = collect(p.stream(request())).await;
+    assert!(
+        matches!(&events[..], [Err(ProviderError::Network(_))]),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn build_requires_keys_for_hosted_providers() {
+    for kind in [
+        ProviderKind::Anthropic,
+        ProviderKind::Openai,
+        ProviderKind::Gemini,
+    ] {
+        let cfg = ProviderConfig {
+            kind,
+            base_url: None,
+            api_key: None,
+            models: Default::default(),
+        };
+        let err = build_provider("x", &cfg, HttpOptions::default(), key).expect_err("needs key");
+        assert!(
+            err.to_string().contains("providers.x needs api_key"),
+            "{err}"
+        );
+    }
+    let cfg = ProviderConfig {
+        kind: ProviderKind::OpenaiCompatible,
+        base_url: None,
+        api_key: None,
+        models: Default::default(),
+    };
+    assert!(
+        build_provider("x", &cfg, HttpOptions::default(), key).is_err(),
+        "base_url required"
+    );
+    let missing = |_: &SecretRef| Err(SecretError::EnvMissing("K".into()));
+    let cfg = ProviderConfig {
+        kind: ProviderKind::Anthropic,
+        base_url: None,
+        api_key: Some(SecretRef::Env("K".into())),
+        models: Default::default(),
+    };
+    let err = build_provider("x", &cfg, HttpOptions::default(), missing).expect_err("unresolved");
+    assert!(err.to_string().contains("K is not set"), "{err}");
+}

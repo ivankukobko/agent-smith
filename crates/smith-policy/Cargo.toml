@@ -6,5 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+globset.workspace = true
+serde.workspace = true
+smith-config.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true

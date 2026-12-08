@@ -1,0 +1,494 @@
+//! The agent loop against a scripted model: no network, fully deterministic.
+
+use std::fs;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+use smith_config::{ApprovalMode, Config, Limits};
+use smith_core::{
+    AgentEvent, ApprovalRequest, Approver, DenyApprovals, Price, Session, SessionConfig, StopReason,
+};
+use smith_policy::{Policy, ToolKind};
+use smith_providers::mock::{ScriptedProvider, Step};
+use smith_providers::{ContentBlock, ProviderError, Role};
+use smith_tools::{Tool, ToolResult, Workspace};
+
+struct Fx {
+    _tmp: tempfile::TempDir,
+    ws: Arc<Workspace>,
+    policy: Arc<Policy>,
+}
+
+fn fixture(approval: ApprovalMode) -> Fx {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).expect("mkdir");
+    fs::write(root.join("README.md"), "# Demo\nThe answer is 42.\n").expect("write");
+    fs::write(root.join(".env"), "API_KEY=hunter2\n").expect("write");
+    fs::write(root.join("big.txt"), "x".repeat(10_000)).expect("write");
+    let cfg = Config {
+        approval,
+        ..Config::default()
+    };
+    let policy = Policy::new(&cfg, None).expect("policy");
+    let ws = Workspace::open(&root, policy.paths().clone()).expect("workspace");
+    Fx {
+        _tmp: tmp,
+        ws: Arc::new(ws),
+        policy: Arc::new(policy),
+    }
+}
+
+fn session_with(
+    fx: &Fx,
+    provider: Arc<ScriptedProvider>,
+    limits: Limits,
+    extra: Vec<Arc<dyn Tool>>,
+    approver: Arc<dyn Approver>,
+    price: Option<Price>,
+) -> Session {
+    let mut tools = smith_tools::read_only_tools();
+    tools.extend(extra);
+    let cfg = SessionConfig {
+        model: "m".into(),
+        system_prompt: "sys".into(),
+        limits,
+        max_output_tokens: 1000,
+        price,
+    };
+    Session::new(
+        provider,
+        tools,
+        fx.ws.clone(),
+        fx.policy.clone(),
+        approver,
+        cfg,
+    )
+}
+
+fn session(fx: &Fx, provider: Arc<ScriptedProvider>, limits: Limits) -> Session {
+    session_with(fx, provider, limits, vec![], Arc::new(DenyApprovals), None)
+}
+
+async fn run(s: &mut Session, prompt: &str) -> (smith_core::TurnReport, Vec<AgentEvent>) {
+    let mut events = Vec::new();
+    let report = s.run(prompt, &mut |e| events.push(e)).await.expect("run");
+    (report, events)
+}
+
+fn last_results(s: &Session) -> Vec<(String, bool)> {
+    let last = s.messages().last().expect("messages");
+    assert_eq!(last.role, Role::User);
+    last.content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reads_a_file_then_answers() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c1", "read_file", json!({"path": "README.md"})),
+        Step::text("It is 42."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, events) = run(&mut s, "what is the answer?").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    assert_eq!(report.text, "It is 42.");
+    assert_eq!((report.turns, report.tool_calls), (2, 1));
+    assert_eq!(report.usage.total(), 30);
+    assert_eq!(report.cost_usd, None);
+
+    let reqs = p.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].system, "sys");
+    assert_eq!(
+        reqs[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read_file", "glob", "grep"]
+    );
+    let second = &reqs[1].messages;
+    assert_eq!(
+        second.len(),
+        3,
+        "user, assistant tool_use, user tool_result"
+    );
+    match &second[2].content[0] {
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => {
+            assert_eq!(tool_use_id, "c1");
+            assert!(content.contains("The answer is 42."));
+            assert!(!is_error);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(&events[0], AgentEvent::TurnStarted { turn: 1 }));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolCall { name, .. } if name == "read_file"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "It is 42."))
+    );
+}
+
+#[tokio::test]
+async fn unknown_tools_and_denied_paths_become_error_results() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tools(&[
+            ("c1", "rm_rf", json!({})),
+            ("c2", "read_file", json!({"path": ".env"})),
+        ]),
+        Step::text("ok"),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, _) = run(&mut s, "go").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    let results = match &p.requests()[1].messages[2].content[..] {
+        [
+            ContentBlock::ToolResult {
+                content: a,
+                is_error: true,
+                ..
+            },
+            ContentBlock::ToolResult {
+                content: b,
+                is_error: true,
+                ..
+            },
+        ] => (a.clone(), b.clone()),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(
+        results.0.contains("unknown tool \"rm_rf\""),
+        "{}",
+        results.0
+    );
+    assert!(
+        results.1.contains("read_deny") && !results.1.contains("hunter2"),
+        "{}",
+        results.1
+    );
+}
+
+#[tokio::test]
+async fn max_turns_stops_with_valid_history() {
+    let fx = fixture(ApprovalMode::Ask);
+    let call = || Step::tool("c", "glob", json!({"pattern": "*.md"}));
+    let p = Arc::new(ScriptedProvider::new([call(), call(), call()]));
+    let mut s = session(
+        &fx,
+        p,
+        Limits {
+            max_turns: 2,
+            ..Limits::default()
+        },
+    );
+    let (report, _) = run(&mut s, "go").await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "max_turns".into()
+        }
+    );
+    assert_eq!(report.turns, 2);
+    assert_eq!(last_results(&s).len(), 1);
+}
+
+#[tokio::test]
+async fn max_tool_calls_answers_every_call() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([Step::tools(&[
+        ("c1", "glob", json!({"pattern": "*.md"})),
+        ("c2", "glob", json!({"pattern": "*.txt"})),
+    ])]));
+    let mut s = session(
+        &fx,
+        p,
+        Limits {
+            max_tool_calls: 1,
+            ..Limits::default()
+        },
+    );
+    let (report, _) = run(&mut s, "go").await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "max_tool_calls".into()
+        }
+    );
+    let results = last_results(&s);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0], ("README.md".to_owned(), false));
+    assert!(results[1].1 && results[1].0.contains("max_tool_calls"));
+}
+
+#[tokio::test]
+async fn token_and_cost_limits() {
+    let fx = fixture(ApprovalMode::Ask);
+    let call = |i: &str| Step::tool(i, "glob", json!({"pattern": i}));
+    let p = Arc::new(ScriptedProvider::new([call("a"), call("b"), call("c")]));
+    let mut s = session(
+        &fx,
+        p,
+        Limits {
+            max_tokens: 20,
+            ..Limits::default()
+        },
+    );
+    let (report, _) = run(&mut s, "go").await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "max_tokens".into()
+        }
+    );
+    assert_eq!(report.turns, 2, "15 tokens after one turn, 30 after two");
+
+    let p = Arc::new(ScriptedProvider::new([call("a"), call("b")]));
+    let price = Some(Price {
+        input_usd_per_mtok: 10.0,
+        output_usd_per_mtok: 10.0,
+    });
+    let limits = Limits {
+        max_cost_usd: 0.0001,
+        ..Limits::default()
+    };
+    let mut s = session_with(&fx, p, limits, vec![], Arc::new(DenyApprovals), price);
+    let (report, _) = run(&mut s, "go").await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "max_cost_usd".into()
+        }
+    );
+    assert_eq!(report.turns, 1);
+    assert!((report.cost_usd.expect("priced") - 0.00015).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn stuck_detector_nudges_then_stops() {
+    let fx = fixture(ApprovalMode::Ask);
+    let same = || Step::tool("c", "read_file", json!({"path": "README.md"}));
+    let p = Arc::new(ScriptedProvider::new([
+        same(),
+        same(),
+        same(),
+        same(),
+        Step::text("never"),
+    ]));
+    let mut s = session(
+        &fx,
+        p.clone(),
+        Limits {
+            stuck_repeat_threshold: 2,
+            ..Limits::default()
+        },
+    );
+    let (report, events) = run(&mut s, "go").await;
+    assert_eq!(report.turns, 4);
+    match &report.stop {
+        StopReason::Stuck { detail } => {
+            assert!(detail.contains("read_file was called 4 times"), "{detail}")
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Notice { message } if message.contains("2 times")))
+    );
+    let nudged = match &p.requests()[2].messages[4].content[0] {
+        ContentBlock::ToolResult { content, .. } => content.clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(
+        nudged.contains("[agent-smith:") && nudged.contains("Try a different approach"),
+        "{nudged}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn duration_limit_stops_a_hung_model() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([Step::Hang]));
+    let mut s = session(
+        &fx,
+        p,
+        Limits {
+            max_duration_secs: 5,
+            ..Limits::default()
+        },
+    );
+    let (report, _) = run(&mut s, "go").await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "max_duration_secs".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn failed_first_request_rolls_back_history() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::Fail(ProviderError::Network("down".into())),
+        Step::text("hi"),
+    ]));
+    let mut s = session(&fx, p, Limits::default());
+    let err = s.run("go", &mut |_| {}).await.expect_err("provider error");
+    assert!(err.to_string().contains("down"));
+    assert!(s.messages().is_empty());
+    let (report, _) = run(&mut s, "go again").await;
+    assert_eq!(report.text, "hi");
+    assert_eq!(s.messages().len(), 2);
+}
+
+#[tokio::test]
+async fn oversized_output_is_truncated() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c", "read_file", json!({"path": "big.txt"})),
+        Step::text("ok"),
+    ]));
+    let mut s = session(
+        &fx,
+        p,
+        Limits {
+            max_tool_output_bytes: 500,
+            ..Limits::default()
+        },
+    );
+    run(&mut s, "go").await;
+    let (content, is_error) = &s.messages()[2]
+        .content
+        .iter()
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("result");
+    assert!(!is_error);
+    assert!(
+        content.len() < 700 && content.contains("bytes omitted"),
+        "{}",
+        content.len()
+    );
+}
+
+/// A stand-in for Phase 3's shell tool, to exercise the approval path.
+#[derive(Debug)]
+struct FakeExec;
+
+impl Tool for FakeExec {
+    fn name(&self) -> &'static str {
+        "exec"
+    }
+    fn description(&self) -> &'static str {
+        "runs things"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Execute
+    }
+    fn call(&self, _: Arc<Workspace>, _: Value) -> BoxFuture<'static, ToolResult> {
+        Box::pin(async { Ok("ran".to_owned()) })
+    }
+}
+
+#[derive(Debug)]
+struct ApproveAll;
+
+impl Approver for ApproveAll {
+    fn approve(&self, _: ApprovalRequest) -> BoxFuture<'static, bool> {
+        Box::pin(async { true })
+    }
+}
+
+#[tokio::test]
+async fn execute_tools_go_through_policy_and_approval() {
+    let cases: [(ApprovalMode, Arc<dyn Approver>, &str); 4] = [
+        (
+            ApprovalMode::ReadOnly,
+            Arc::new(ApproveAll),
+            "denied by policy: approval mode is read-only",
+        ),
+        (
+            ApprovalMode::Ask,
+            Arc::new(DenyApprovals),
+            "not approved (commands need approval in ask mode)",
+        ),
+        (ApprovalMode::Ask, Arc::new(ApproveAll), "ran"),
+        (ApprovalMode::Auto, Arc::new(DenyApprovals), "ran"),
+    ];
+    for (mode, approver, expected) in cases {
+        let fx = fixture(mode);
+        let p = Arc::new(ScriptedProvider::new([
+            Step::tool("c", "exec", json!({})),
+            Step::text("ok"),
+        ]));
+        let mut s = session_with(
+            &fx,
+            p,
+            Limits::default(),
+            vec![Arc::new(FakeExec)],
+            approver,
+            None,
+        );
+        run(&mut s, "go").await;
+        let content = s.messages()[2].content.iter().find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        assert_eq!(content.as_deref(), Some(expected), "{mode}");
+    }
+}
+
+#[test]
+fn system_prompt_includes_agents_md() {
+    let fx = fixture(ApprovalMode::Ask);
+    fs::write(
+        fx.ws.root().join("AGENTS.md"),
+        "Run `make check` before finishing.",
+    )
+    .expect("write");
+    let prompt = smith_core::system_prompt(&fx.ws, ApprovalMode::Ask, &["read_file", "grep"]);
+    assert!(prompt.contains("Available tools: read_file, grep"));
+    assert!(prompt.contains("<agents_md>\nRun `make check` before finishing.\n</agents_md>"));
+}
+
+#[test]
+fn workspace_root_prefers_project_then_git() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canon");
+    let deep = root.join("a/b/c");
+    fs::create_dir_all(&deep).expect("mkdir");
+    assert_eq!(smith_core::find_workspace_root(&deep), deep);
+    fs::create_dir_all(root.join("a/.git")).expect("mkdir");
+    assert_eq!(smith_core::find_workspace_root(&deep), root.join("a"));
+    fs::create_dir_all(root.join("a/b/.agent-smith")).expect("mkdir");
+    fs::write(root.join("a/b/.agent-smith/config.toml"), "").expect("write");
+    assert_eq!(smith_core::find_workspace_root(&deep), root.join("a/b"));
+}

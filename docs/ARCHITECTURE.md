@@ -46,11 +46,12 @@ Rules that hold the shape together:
 | Crate             | Responsibility                                                                     | Phase |
 |-------------------|------------------------------------------------------------------------------------|-------|
 | `smith-config`    | TOML loading, layering, validation, JSON Schema, secret refs, workspace trust      | 0 ✅  |
-| `smith-cli`       | the `smith` binary: `config`, `trust`, later `exec`, `acp`, `doctor`, `mcp`, TUI    | 0 ✅  |
-| `smith-providers` | `LlmProvider` trait; Anthropic, OpenAI (Responses + Chat), Gemini, OpenAI-compatible; capability registry | 1 |
-| `smith-core`      | agent loop (state machine), sessions, context management, limits, stuck detection   | 1 |
-| `smith-tools`     | read / glob / grep (Phase 1); edit / write / shell (Phase 3); `cap-std` based       | 1, 3 |
-| `smith-policy`    | allow/deny/ask rule engine over parsed argv and paths; approval modes               | 1, 3 |
+| `smith-cli`       | the `smith` binary: `config`, `trust`, `exec`; later `acp`, `doctor`, `mcp`, TUI      | 0–1 ✅ |
+| `smith-providers` | `LlmProvider` trait (streaming); Anthropic Messages, OpenAI Chat Completions (OpenAI, Gemini, Ollama, LM Studio, llama.cpp, vLLM); scripted mock | 1 ✅ |
+| `smith-core`      | agent loop, sessions, limits, stuck detection, system prompt + `AGENTS.md`          | 1 ✅ |
+| `smith-tools`     | `read_file` / `glob` / `grep` via `cap-std` (Phase 1); edit / write / shell (Phase 3) | 1 ✅, 3 |
+| `smith-policy`    | approval modes × tool kinds, argv allow/ask/deny rules, path deny globs             | 1 ✅, 3 |
+| `smith-testkit`   | fake HTTP/SSE server for provider tests (dev only)                                  | 1 ✅ |
 | `smith-acp`       | ACP agent adapter (`agent-client-protocol` crate)                                  | 2 |
 | `smith-sandbox`   | per-OS backends + container backend; env scrubbing; resource limits; process-tree kill | 3 |
 | `smith-mcp`       | MCP client (`rmcp`): stdio + streamable HTTP, sandboxed servers, tool pinning       | 4 |
@@ -61,7 +62,11 @@ Rules that hold the shape together:
 - **Phase 0 — foundations:** workspace, CI on Linux/macOS/Windows, cargo-deny, dev container, Ollama compose,
   threat model, ADRs, config + schema + trust. *(done)*
 - **Phase 1 — walking skeleton:** OpenAI-compatible + Anthropic providers, agent loop, read-only tools,
-  `smith exec "task" --json`, limits (turns/tool calls/tokens/cost/time), mock provider + record/replay tests.
+  `smith exec "task" --json`, limits (turns/tool calls/tokens/cost/time), mock provider + replay tests. *(done)*
+  Known gaps, carried forward: reasoning/thinking blocks aren't requested or round-tripped; `keyring:` references
+  don't resolve yet; cost is tracked only for models with prices in config (no built-in price table); the replay
+  fixtures are hand-written from the documented wire formats, not yet recorded from live APIs; no OpenAI
+  Responses API (Chat Completions only).
 - **Phase 2 — ACP:** `smith acp`, permission requests over ACP, client-provided MCP servers; verified in Zed and Neovim.
 - **Phase 3 — acting safely:** edit/write/shell inside the Linux and macOS sandboxes, network off by default, env scrubbing,
   checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals + Job objects.
@@ -70,13 +75,16 @@ Rules that hold the shape together:
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 
-## Limits (Phase 1+)
+## Limits
 
-Configured in `[limits]`. Enforced by the core, not the model:
+Configured in `[limits]`. Enforced by the core, not the model. `max_turns` and `max_duration_secs` apply per prompt;
+the rest per session. Every tool call always gets a result (a "not run: …" error when a limit stops the batch), so
+the conversation stays valid. Implemented today: all eight limits, and stuck detection for identical repeated tool
+calls (a nudge at `stuck_repeat_threshold`, a stop at twice that).
 `max_turns`, `max_tool_calls`, `max_tokens` (session total), `max_cost_usd`, `max_duration_secs`,
 `tool_timeout_secs`, `max_tool_output_bytes`, `stuck_repeat_threshold`.
 
-Stuck detection signals: identical tool call + args hash repeated N times; A→B→A→B edit oscillation; identical error
+Planned stuck-detection signals: identical tool call + args hash repeated N times *(done)*; A→B→A→B edit oscillation; identical error
 output repeated; no workspace change across K turns; repeated assistant text; a command blocked on stdin
 (mitigated up front with `CI=1`, `GIT_EDITOR=true`, `PAGER=cat`, closed stdin).
 Escalation: nudge the model → ask the user → abort with a recorded reason.

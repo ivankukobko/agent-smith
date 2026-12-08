@@ -1,16 +1,128 @@
-//! Agent loop, sessions, context management, limits and stuck detection (Phase 1).
+//! Agent loop, sessions, limits and stuck detection.
 //!
-//! The core never touches a terminal; every frontend reaches it through ACP (see `docs/adr/0001-headless-core-acp.md`).
+//! The core never touches a terminal; frontends observe it through [`AgentEvent`]s (and, from Phase 2, ACP).
 
-/// Why a session stopped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+use std::path::{Path, PathBuf};
+
+use futures_util::future::BoxFuture;
+use serde::Serialize;
+use serde_json::Value;
+
+mod prompt;
+mod session;
+mod stuck;
+
+pub use prompt::{AGENTS_MD_MAX_BYTES, system_prompt};
+pub use session::{Price, Session, SessionConfig};
+pub use smith_providers::Usage;
+
+/// Why a prompt stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
 pub enum StopReason {
-    /// The model finished its turn.
+    /// The model finished its answer.
     EndTurn,
     /// The user or client cancelled.
     Cancelled,
-    /// A configured limit was hit (name of the limit).
-    LimitReached(&'static str),
-    /// The stuck detector gave up (human-readable reason).
-    Stuck(String),
+    /// A configured limit was hit.
+    LimitReached { limit: String },
+    /// The stuck detector gave up.
+    Stuck { detail: String },
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StopReason::EndTurn => f.write_str("finished"),
+            StopReason::Cancelled => f.write_str("cancelled"),
+            StopReason::LimitReached { limit } => write!(f, "limit {limit} reached"),
+            StopReason::Stuck { detail } => write!(f, "stuck: {detail}"),
+        }
+    }
+}
+
+/// Progress events for a frontend.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    TurnStarted {
+        turn: u64,
+    },
+    TextDelta {
+        text: String,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        is_error: bool,
+        output: String,
+    },
+    Usage {
+        usage: Usage,
+        cost_usd: Option<f64>,
+    },
+    Notice {
+        message: String,
+    },
+}
+
+/// Summary of one prompt.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TurnReport {
+    pub stop: StopReason,
+    /// The model's final answer (text of its last response).
+    pub text: String,
+    pub turns: u64,
+    /// Tool calls in this prompt.
+    pub tool_calls: u64,
+    /// Session totals.
+    pub usage: Usage,
+    pub cost_usd: Option<f64>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    #[error(transparent)]
+    Provider(#[from] smith_providers::ProviderError),
+}
+
+/// A request to approve one tool call.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRequest {
+    pub tool: String,
+    pub input: Value,
+    pub reason: String,
+}
+
+/// Decides "ask" verdicts. ACP clients and the TUI will prompt the user; `smith exec` refuses.
+pub trait Approver: Send + Sync + std::fmt::Debug {
+    fn approve(&self, request: ApprovalRequest) -> BoxFuture<'static, bool>;
+}
+
+/// Refuses everything that needs approval (non-interactive mode).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DenyApprovals;
+
+impl Approver for DenyApprovals {
+    fn approve(&self, _request: ApprovalRequest) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
+    }
+}
+
+/// The directory the agent works in: the nearest ancestor of `cwd` with `.agent-smith/config.toml`, else the
+/// nearest with `.git`, else `cwd` itself.
+pub fn find_workspace_root(cwd: &Path) -> PathBuf {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    if let Some((root, _)) = smith_config::find_project(&cwd) {
+        return root;
+    }
+    cwd.ancestors()
+        .find(|d| d.join(".git").exists())
+        .map_or_else(|| cwd.clone(), Path::to_path_buf)
 }

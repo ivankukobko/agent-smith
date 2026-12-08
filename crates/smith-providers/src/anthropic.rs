@@ -1,0 +1,260 @@
+//! Anthropic Messages API, with prompt caching on the system prompt and tool definitions.
+
+use std::collections::{HashMap, VecDeque};
+
+use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
+use serde_json::{Value, json};
+use smith_config::Secret;
+
+use crate::http::{Decoder, Http};
+use crate::sse::SseEvent;
+use crate::{
+    ChatRequest, ContentBlock, EventStream, FinishReason, LlmProvider, ProviderError, Role,
+    StreamEvent, Usage,
+};
+
+const API_VERSION: &str = "2023-06-01";
+
+#[derive(Debug)]
+pub struct AnthropicProvider {
+    name: String,
+    base_url: String,
+    api_key: Option<Secret>,
+    http: Http,
+}
+
+impl AnthropicProvider {
+    pub(crate) fn new(name: &str, base_url: String, api_key: Option<Secret>, http: Http) -> Self {
+        Self {
+            name: name.to_owned(),
+            base_url,
+            api_key,
+            http,
+        }
+    }
+}
+
+impl LlmProvider for AnthropicProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stream(&self, request: ChatRequest) -> EventStream {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static(API_VERSION),
+        );
+        if let Some(key) = &self.api_key {
+            match HeaderValue::from_str(key.expose()) {
+                Ok(mut v) => {
+                    v.set_sensitive(true);
+                    headers.insert(HeaderName::from_static("x-api-key"), v);
+                }
+                Err(_) => {
+                    let err = ProviderError::Config(format!(
+                        "providers.{}: API key is not a valid header value",
+                        self.name
+                    ));
+                    return Box::pin(futures_util::stream::iter([Err(err)]));
+                }
+            }
+        }
+        let url = format!("{}/v1/messages", self.base_url);
+        self.http.stream(
+            url,
+            headers,
+            request_body(&request),
+            AnthropicDecoder::default(),
+        )
+    }
+}
+
+pub(crate) fn request_body(req: &ChatRequest) -> Value {
+    let messages: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|m| {
+            let content: Vec<Value> = m
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } if text.is_empty() => None,
+                    ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+                    ContentBlock::ToolUse { id, name, input } => {
+                        Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+                    }
+                    ContentBlock::ToolResult { tool_use_id, content, is_error } => Some(json!({
+                        "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error,
+                    })),
+                })
+                .collect();
+            let role = match m.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+            };
+            json!({"role": role, "content": content})
+        })
+        .collect();
+    let mut body = json!({
+        "model": req.model,
+        "max_tokens": req.max_output_tokens,
+        "stream": true,
+        "messages": messages,
+    });
+    let cache = json!({"type": "ephemeral"});
+    if !req.system.is_empty() {
+        body["system"] = json!([{"type": "text", "text": req.system, "cache_control": cache}]);
+    }
+    if !req.tools.is_empty() {
+        let mut tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}))
+            .collect();
+        // A cache breakpoint on the last tool caches all tool definitions.
+        if let Some(last) = tools.last_mut() {
+            last["cache_control"] = cache;
+        }
+        body["tools"] = Value::Array(tools);
+    }
+    body
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AnthropicDecoder {
+    /// In-progress tool_use blocks by index: (id, name, accumulated JSON).
+    tools: HashMap<u64, (String, String, String)>,
+    finish: Option<FinishReason>,
+    stopped: bool,
+}
+
+impl Decoder for AnthropicDecoder {
+    fn on_event(
+        &mut self,
+        event: SseEvent,
+        out: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+    ) {
+        let v: Value = match serde_json::from_str(&event.data) {
+            Ok(v) => v,
+            Err(e) => {
+                out.push_back(Err(ProviderError::Protocol(format!(
+                    "invalid JSON event: {e}"
+                ))));
+                return;
+            }
+        };
+        let kind = event
+            .event
+            .as_deref()
+            .or_else(|| v.get("type").and_then(Value::as_str))
+            .unwrap_or("");
+        let index = v.get("index").and_then(Value::as_u64).unwrap_or(0);
+        match kind {
+            "message_start" => {
+                let u = &v["message"]["usage"];
+                let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                let cached = n("cache_read_input_tokens");
+                out.push_back(Ok(StreamEvent::Usage(Usage {
+                    input_tokens: n("input_tokens") + n("cache_creation_input_tokens") + cached,
+                    output_tokens: 0,
+                    cached_input_tokens: cached,
+                })));
+            }
+            "content_block_start" => {
+                let block = &v["content_block"];
+                match block.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        let s = |k: &str| {
+                            block
+                                .get(k)
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned()
+                        };
+                        self.tools
+                            .insert(index, (s("id"), s("name"), String::new()));
+                    }
+                    Some("text") => {
+                        if let Some(text) = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                        {
+                            out.push_back(Ok(StreamEvent::TextDelta(text.to_owned())));
+                        }
+                    }
+                    _ => {} // thinking blocks etc. are not used yet
+                }
+            }
+            "content_block_delta" => {
+                let delta = &v["delta"];
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            out.push_back(Ok(StreamEvent::TextDelta(text.to_owned())));
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let (Some(entry), Some(part)) = (
+                            self.tools.get_mut(&index),
+                            delta.get("partial_json").and_then(Value::as_str),
+                        ) {
+                            entry.2.push_str(part);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let Some((id, name, json)) = self.tools.remove(&index) {
+                    let input = if json.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&json).unwrap_or(Value::String(json))
+                    };
+                    out.push_back(Ok(StreamEvent::ToolCall { id, name, input }));
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = v.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.finish = Some(match reason {
+                        "end_turn" | "stop_sequence" => FinishReason::EndTurn,
+                        "tool_use" => FinishReason::ToolUse,
+                        "max_tokens" => FinishReason::MaxTokens,
+                        other => FinishReason::Other(other.to_owned()),
+                    });
+                }
+                if let Some(output) = v.pointer("/usage/output_tokens").and_then(Value::as_u64) {
+                    out.push_back(Ok(StreamEvent::Usage(Usage {
+                        output_tokens: output,
+                        ..Usage::default()
+                    })));
+                }
+            }
+            "message_stop" => {
+                self.stopped = true;
+                out.push_back(Ok(StreamEvent::Finish(
+                    self.finish.take().unwrap_or(FinishReason::EndTurn),
+                )));
+            }
+            "error" => {
+                let msg = v
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                out.push_back(Err(ProviderError::Api(msg.to_owned())));
+            }
+            _ => {} // ping and future event types
+        }
+    }
+
+    fn finish(&mut self, out: &mut VecDeque<Result<StreamEvent, ProviderError>>) {
+        if !self.stopped {
+            out.push_back(Err(ProviderError::Protocol(
+                "stream ended before message_stop".into(),
+            )));
+        }
+    }
+}

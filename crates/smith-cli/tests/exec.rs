@@ -1,0 +1,199 @@
+//! `smith exec` end to end: the real binary against a fake OpenAI-compatible server.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use smith_testkit::{FakeServer, Reply};
+
+const TOOL_CALL: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\n",
+    "data: [DONE]\n\n",
+);
+const ANSWER: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"The answer \"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"is 42.\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":5}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+struct Fx {
+    _tmp: tempfile::TempDir,
+    work: PathBuf,
+    user: PathBuf,
+}
+
+fn fixture(server_url: &str, extra_config: &str) -> Fx {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(work.join("README.md"), "The answer is 42.\n").expect("write");
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "default_model = \"fake/test-model\"\n{extra_config}\n[providers.fake]\nkind = \"openai-compatible\"\nbase_url = \"{server_url}/v1\"\n\
+             [providers.fake.models.test-model]\ninput_usd_per_mtok = 1.0\noutput_usd_per_mtok = 2.0\n"
+        ),
+    )
+    .expect("write");
+    Fx {
+        _tmp: tmp,
+        work,
+        user,
+    }
+}
+
+async fn smith(cwd: &Path, user: &Path, args: &[&str]) -> Output {
+    let (cwd, user) = (cwd.to_owned(), user.to_owned());
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_smith"))
+            .args(&args)
+            .current_dir(cwd)
+            .env("AGENT_SMITH_CONFIG_DIR", user)
+            .env_remove("AGENT_SMITH_MODEL")
+            .env_remove("AGENT_SMITH_APPROVAL")
+            .output()
+            .expect("run smith")
+    })
+    .await
+    .expect("join")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_json_runs_a_tool_and_answers() {
+    let server = FakeServer::start(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    let out = smith(
+        &fx.work,
+        &fx.user,
+        &["exec", "--json", "what", "is", "the", "answer?"],
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json line"))
+        .collect();
+    let types: Vec<&str> = lines
+        .iter()
+        .map(|l| l["type"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "turn_started",
+            "usage",
+            "tool_call",
+            "tool_result",
+            "turn_started",
+            "text_delta",
+            "text_delta",
+            "usage",
+            "result"
+        ]
+    );
+    assert_eq!(lines[2]["input"]["path"], "README.md");
+    assert_eq!(lines[3]["is_error"], false);
+    let result = lines.last().expect("result");
+    assert_eq!(result["stop"]["reason"], "end_turn");
+    assert_eq!(result["text"], "The answer is 42.");
+    assert_eq!(result["usage"]["input_tokens"], 250);
+    assert!((result["cost_usd"].as_f64().expect("cost") - 0.00028).abs() < 1e-12);
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    let first = reqs[0].json();
+    assert_eq!(first["model"], "test-model");
+    assert!(
+        first["messages"][0]["content"]
+            .as_str()
+            .expect("system")
+            .contains("Workspace root:")
+    );
+    assert_eq!(first["messages"][1]["content"], "what is the answer?");
+    let tool_msg = &reqs[1].json()["messages"][3];
+    assert_eq!(tool_msg["role"], "tool");
+    assert!(
+        tool_msg["content"]
+            .as_str()
+            .expect("content")
+            .contains("The answer is 42.")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_text_mode_prints_answer_on_stdout_and_status_on_stderr() {
+    let server = FakeServer::start(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    let out = smith(&fx.work, &fx.user, &["exec", "what is the answer?"]).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "The answer is 42."
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("fake/test-model"), "{stderr}");
+    assert!(
+        stderr.contains("read_file {\"path\":\"README.md\"}"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("finished · 2 turns · 1 tool calls"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_exit_code_3_on_limit() {
+    let server = FakeServer::start(vec![Reply::sse(TOOL_CALL)])
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "[limits]\nmax_turns = 1");
+    let out = smith(&fx.work, &fx.user, &["exec", "--json", "go"]).await;
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let last: Value = serde_json::from_str(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .last()
+            .expect("line"),
+    )
+    .expect("json");
+    assert_eq!(
+        last["stop"],
+        serde_json::json!({"reason": "limit_reached", "limit": "max_turns"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_reports_provider_errors_and_missing_model() {
+    let server = FakeServer::start(vec![Reply::status(
+        404,
+        "{\"error\":{\"message\":\"model not found\"}}",
+    )])
+    .await
+    .expect("server");
+    let fx = fixture(&server.url, "");
+    let out = smith(&fx.work, &fx.user, &["exec", "hi"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("HTTP 404") && stderr.contains("model not found"),
+        "{stderr}"
+    );
+
+    fs::write(fx.user.join("config.toml"), "").expect("write");
+    let out = smith(&fx.work, &fx.user, &["exec", "hi"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no model selected"));
+}
