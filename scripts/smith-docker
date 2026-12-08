@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Run agent-smith in Docker against the current project.
+#
+#   smith exec "how is config loaded?"        (from anywhere inside a project)
+#   echo "summarize src/" | smith exec --json
+#
+# The project (git root, or the current folder outside git) is mounted read-only at /work.
+# Installed as `smith` by scripts/install-dev.sh.
+#
+# Environment:
+#   AGENT_SMITH_IMAGE        image to run            (default: agent-smith)
+#   AGENT_SMITH_DOCKER_CONFIG config dir to mount     (default: ~/.config/agent-smith-docker)
+#   AGENT_SMITH_MODEL, AGENT_SMITH_APPROVAL and provider API keys are passed through when set.
+set -euo pipefail
+
+image="${AGENT_SMITH_IMAGE:-agent-smith}"
+config_dir="${AGENT_SMITH_DOCKER_CONFIG:-$HOME/.config/agent-smith-docker}"
+
+die() { printf 'smith-docker: %s\n' "$*" >&2; exit 1; }
+
+command -v docker >/dev/null 2>&1 || die "docker is not installed"
+docker image inspect "$image" >/dev/null 2>&1 \
+  || die "image '$image' not found; run scripts/install-dev.sh in the agent-smith repo"
+[ -d "$config_dir" ] || die "config dir $config_dir not found; run scripts/install-dev.sh"
+
+# Mount the whole project so subfolders behave like the native binary, and start in the same subfolder.
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
+here="$(pwd -P)"
+sub="${here#"$root"}"
+
+args=(
+  run --rm
+  --volume "$root:/work:ro"
+  --workdir "/work$sub"
+  --add-host host.docker.internal:host-gateway   # Ollama on the host (needed on Linux; harmless elsewhere)
+  --cap-drop ALL
+  --security-opt no-new-privileges
+)
+
+# `smith trust` writes the trust store; everything else only reads config.
+if [ "${1:-}" = "trust" ]; then
+  args+=(--volume "$config_dir:/home/smith/.config/agent-smith")
+else
+  args+=(--volume "$config_dir:/home/smith/.config/agent-smith:ro")
+fi
+
+# Attach stdin only when something is piped in; otherwise `smith exec` with no prompt would wait forever.
+[ -t 0 ] || args+=(--interactive)
+
+for var in AGENT_SMITH_MODEL AGENT_SMITH_APPROVAL \
+           ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY GEMINI_API_KEY; do
+  if [ -n "${!var:-}" ]; then args+=(--env "$var"); fi
+done
+
+exec docker "${args[@]}" "$image" "$@"

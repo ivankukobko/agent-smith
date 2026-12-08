@@ -19,6 +19,21 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 
 ## Quick start
 
+There are no release binaries yet. Until there are, run `smith` from a Docker image. You need only Docker:
+
+```bash
+scripts/install-dev.sh
+```
+
+This builds the `agent-smith` image, writes `~/.config/agent-smith-docker/config.toml` (default model: the first
+model Ollama lists, or `--model provider/name`; an existing file is kept), and links `~/.local/bin/smith` to
+[scripts/smith-docker](scripts/smith-docker). Re-run it after `git pull` to rebuild the image.
+
+The wrapper mounts the current git repository (or the current directory, outside a repository) **read-only** at
+`/work`, starts in the matching subdirectory, and drops all container capabilities. Ollama on the host is reached
+as `host.docker.internal`. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
+`AGENT_SMITH_MODEL` and `AGENT_SMITH_APPROVAL` are passed through when set.
+
 With [Ollama](https://ollama.com) running locally (the `ollama` provider is built in):
 
 ```bash
@@ -84,6 +99,10 @@ docker run --rm -v "$PWD":/work -v agent-smith-cargo:/usr/local/cargo/registry -
 ```bash
 docker compose up -d ollama   # local model server for live smoke tests
 ```
+
+`scripts/install-dev.sh` builds the runtime image (`agent-smith`, the `runtime` stage of the same Dockerfile) and
+installs the `smith` wrapper; see [Quick start](#quick-start). Overrides: `AGENT_SMITH_IMAGE`,
+`AGENT_SMITH_DOCKER_CONFIG`, `AGENT_SMITH_BIN_DIR`, `OLLAMA_HOST_URL`.
 
 On macOS, Docker has no Metal GPU access, so Ollama in the container is CPU-only. For real use, run Ollama natively.
 

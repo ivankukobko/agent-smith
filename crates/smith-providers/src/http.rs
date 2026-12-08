@@ -27,7 +27,7 @@ impl Http {
             .connect_timeout(options.connect_timeout)
             .user_agent(concat!("agent-smith/", env!("CARGO_PKG_VERSION")))
             .build()
-            .map_err(|e| ProviderError::Config(format!("HTTP client: {e}")))?;
+            .map_err(|e| ProviderError::Config(format!("HTTP client: {}", error_chain(&e))))?;
         Ok(Self { client, options })
     }
 
@@ -86,7 +86,7 @@ impl Http {
                 }
                 Err(e) => {
                     if attempt >= self.options.max_retries || !(e.is_connect() || e.is_timeout()) {
-                        return Err(ProviderError::Network(e.without_url().to_string()));
+                        return Err(ProviderError::Network(error_chain(&e.without_url())));
                     }
                     backoff(attempt)
                 }
@@ -95,6 +95,18 @@ impl Http {
             tokio::time::sleep(retry_in.min(MAX_RETRY_DELAY)).await;
         }
     }
+}
+
+/// "outer: cause: root cause" — reqwest's own messages ("builder error") hide the useful part.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        source = s.source();
+    }
+    msg
 }
 
 fn backoff(attempt: u32) -> Duration {

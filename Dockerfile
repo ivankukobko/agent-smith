@@ -20,7 +20,11 @@ RUN cargo build --release --locked -p smith-cli \
  && cp /work/target/docker/release/smith /usr/local/bin/smith
 
 FROM debian:trixie-slim AS runtime
-RUN useradd --create-home --uid 10001 smith
+# CA certificates: the TLS stack reads the OS trust store and refuses to start without one.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 10001 smith
 COPY --from=build /usr/local/bin/smith /usr/local/bin/smith
 USER smith
 WORKDIR /work
