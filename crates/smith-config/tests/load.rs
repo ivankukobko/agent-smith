@@ -306,8 +306,12 @@ fn untrusted_project_can_only_narrow() {
         smith_config::Limits::default().max_cost_usd
     );
 
+    assert_eq!(
+        cfg.default_model, None,
+        "the model decides where code goes and who pays"
+    );
+
     // Applied: anything that narrows.
-    assert_eq!(cfg.default_model.as_deref(), Some("usr/m"));
     assert_eq!(cfg.limits.max_turns, 5);
     assert!(
         cfg.policy
@@ -330,6 +334,8 @@ fn untrusted_project_can_only_narrow() {
         "sandbox.mode",
         "sandbox.writable_roots",
         "policy.commands.allow",
+        "default_model",
+        "limits.max_cost_usd",
     ] {
         assert!(
             ignored.iter().any(|k| k == key),
@@ -340,6 +346,27 @@ fn untrusted_project_can_only_narrow() {
         ignored.iter().any(|k| k.starts_with("approval")),
         "{ignored:?}"
     );
+}
+
+#[test]
+fn untrusted_project_with_its_own_provider_still_loads() {
+    // A team repo naming its own provider must not break `config show`, `exec` or `trust`.
+    let f = Fixture::new();
+    f.user("default_model = \"usr/m\"\n[providers.usr]\nkind = \"anthropic\"");
+    f.project("default_model = \"team/qwen\"\n[providers.team]\nkind = \"anthropic\"");
+    let loaded = f.load();
+    assert_eq!(loaded.config.default_model.as_deref(), Some("usr/m"));
+    assert!(!loaded.config.providers.contains_key("team"));
+    for key in ["default_model", "providers"] {
+        assert!(
+            loaded.ignored_project_keys.iter().any(|k| k == key),
+            "{key}"
+        );
+    }
+
+    f.trust_current_project();
+    let loaded = f.load();
+    assert_eq!(loaded.config.default_model.as_deref(), Some("team/qwen"));
 }
 
 #[test]

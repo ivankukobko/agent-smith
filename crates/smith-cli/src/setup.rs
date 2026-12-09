@@ -20,11 +20,15 @@ pub(crate) struct Built {
     pub model: String,
     pub approval: ApprovalMode,
     pub root: PathBuf,
+    /// What the user should know about how the session was set up (ignored project settings).
+    pub notices: Vec<String>,
 }
 
 /// Loads config for `opts.cwd` and builds a session in its workspace root.
 pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> Result<Built> {
-    let config = smith_config::load(opts)?.config;
+    let loaded = smith_config::load(opts)?;
+    let notices = ignored_notice(&loaded).into_iter().collect();
+    let config = loaded.config;
 
     let (provider_name, model) = split_model(&config)?;
     let provider_cfg = config
@@ -81,7 +85,21 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
         model: format!("{provider_name}/{model}"),
         approval: config.approval,
         root,
+        notices,
     })
+}
+
+/// Says which settings of an untrusted project config were ignored, if any.
+fn ignored_notice(loaded: &smith_config::LoadedConfig) -> Option<String> {
+    let project = loaded.project.as_ref()?;
+    if loaded.ignored_project_keys.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "ignored settings from the untrusted project config {}: {} (review it, then run `smith trust` to apply them)",
+        project.file.display(),
+        loaded.ignored_project_keys.join(", ")
+    ))
 }
 
 fn split_model(config: &Config) -> Result<(&str, &str)> {

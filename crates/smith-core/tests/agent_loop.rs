@@ -369,6 +369,68 @@ async fn failed_first_request_rolls_back_history() {
     assert_eq!(s.messages().len(), 2);
 }
 
+fn assert_roles_alternate(messages: &[smith_providers::Message]) {
+    for pair in messages.windows(2) {
+        assert_ne!(pair[0].role, pair[1].role, "{messages:?}");
+    }
+}
+
+#[tokio::test]
+async fn prompts_after_a_limit_stop_keep_roles_alternating_and_roll_back_exactly() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c1", "glob", json!({"pattern": "*.md"})),
+        Step::Fail(ProviderError::Network("down".into())),
+        Step::text("ok"),
+    ]));
+    let limits = Limits {
+        max_turns: 1,
+        ..Limits::default()
+    };
+    let mut s = session(&fx, p.clone(), limits);
+    let (report, _) = run(&mut s, "list").await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "max_turns".into()
+        }
+    );
+    // History ends with the tool results (a user message), so the next prompt joins it.
+    let before = format!("{:?}", s.messages());
+    s.run("next", &mut |_| {}, &CancellationToken::new())
+        .await
+        .expect_err("provider error");
+    assert_eq!(format!("{:?}", s.messages()), before, "rolled back exactly");
+
+    let (report, _) = run(&mut s, "again").await;
+    assert_eq!(report.text, "ok");
+    for request in p.requests() {
+        assert_roles_alternate(&request.messages);
+    }
+}
+
+#[tokio::test]
+async fn blank_answer_text_is_not_kept() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::text(" \n"),
+        Step::text("answer"),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, _) = run(&mut s, "hi").await;
+    assert_eq!(report.text, "answer");
+    for request in p.requests() {
+        for m in &request.messages {
+            for b in &m.content {
+                if let ContentBlock::Text { text } = b {
+                    assert!(!text.trim().is_empty(), "{:?}", request.messages);
+                }
+            }
+        }
+        assert_roles_alternate(&request.messages);
+    }
+}
+
 #[tokio::test]
 async fn oversized_output_is_truncated() {
     let fx = fixture(ApprovalMode::Ask);
@@ -608,14 +670,26 @@ async fn cancelling_the_model_stream_keeps_the_session_usable() {
     let (report, _) = run(&mut s, "second").await;
     assert_eq!(report.stop, StopReason::EndTurn);
     assert_eq!(report.text, "hello again");
+    // One user message (roles must alternate): the cancelled request, its note, then the new prompt. The note
+    // makes the model answer "second" rather than resume "first".
     let sent = &p.requests()[1].messages;
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(sent.iter().all(|m| m.role == Role::User));
-    // The cancelled request is marked, so the model answers "second" rather than resuming "first".
-    let first = sent[0].text();
-    assert!(first.starts_with("first"), "{first}");
-    assert!(first.contains("the user cancelled this request"), "{first}");
-    assert_eq!(sent[1].text(), "second");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].role, Role::User);
+    let texts: Vec<&str> = sent[0]
+        .content
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Text { text } => text.as_str(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(texts[0], "first");
+    assert!(
+        texts[1].contains("the user cancelled this request"),
+        "{texts:?}"
+    );
+    assert_eq!(texts[2], "second");
 }
 
 #[tokio::test]

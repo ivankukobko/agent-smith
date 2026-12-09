@@ -85,6 +85,17 @@ Rules that hold the shape together:
   models is the context window (no tracking or compaction yet), which should come early in Phase 3.
 - **Phase 3 — acting safely:** edit/write/shell inside the Linux and macOS sandboxes, network off by default, env scrubbing,
   checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals + Job objects.
+  Settle first (from the 2026-12-09 review):
+  - one policy choke point: each tool describes its action (kind, argv, paths) and a single `Policy::authorize`
+    decides, so command rules and path rules can't be skipped by a tool that forgets to call them;
+  - "always allow" over ACP keyed narrower than the tool name (e.g. tool + command prefix), and never offered
+    when an `ask` rule matched;
+  - default `write_deny` covering `**/.git/**` (`.git/config` can set `core.fsmonitor`, `core.hooksPath`…);
+  - argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git", "push",
+    "--force"]]`: keep rules at program + subcommand level and rely on the sandbox, or add flag-aware matching;
+  - write paths resolved through symlinks before the deny check, like reads now are;
+  - a timeout on waiting for response headers (only the stream is timed out today), and a `grep` that stops
+    once it has enough matches.
 - **Phase 4 — MCP:** stdio + HTTP, sandboxed servers, namespaced tools, description pinning, output caps, lazy tool loading.
 - **Phase 5 — TUI.**
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,

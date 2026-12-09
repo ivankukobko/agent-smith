@@ -42,7 +42,7 @@ policy, and secrets are kept out of the sandbox entirely.
 | Secrets only as references (`${env:X}`, `keyring:x`); config with a literal `api_key` is rejected | Secrets in dotfiles, transcripts, screenshots | all OSes |
 | OS sandbox: write only to workspace + temp, deny reads of secret paths, **no network** | Damage outside workspace, exfiltration via commands | Linux (Landlock + seccomp), macOS (Seatbelt) |
 | Environment allowlist for child processes | Keys leaking via `env` | all OSes |
-| Capability-based file access (`cap-std` / `openat2 RESOLVE_BENEATH`) for built-in tools | `..`, symlink, junction and TOCTOU escapes | all OSes |
+| Capability-based file access (`cap-std` / `openat2 RESOLVE_BENEATH`) for built-in tools; `read_deny` checked on the path as given and after resolving symlinks; only regular files are read | `..`, symlink, junction and TOCTOU escapes; `notes.txt -> .env`; FIFOs that block | all OSes |
 | Workspace checkpoints before each edit, `/undo` | Damage inside the workspace | all OSes |
 | Resource limits, timeouts, process-tree kill | Fork bombs, runaway processes, hangs | cgroups/rlimits, Job objects |
 | Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |

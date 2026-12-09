@@ -7,9 +7,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use smith_acp::SessionFactory;
+use smith_acp::{NewSession, SessionFactory};
 use smith_config::LoadOptions;
-use smith_core::{Approver, Session};
+use smith_core::Approver;
 
 use crate::setup::build_session;
 
@@ -35,7 +35,7 @@ struct CliFactory {
 }
 
 impl SessionFactory for CliFactory {
-    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> Result<Session> {
+    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> Result<NewSession> {
         let opts = LoadOptions {
             cwd: cwd.to_owned(),
             ..self.base.clone()
@@ -47,6 +47,12 @@ impl SessionFactory for CliFactory {
             built.approval,
             built.root.display()
         );
-        Ok(built.session)
+        for notice in &built.notices {
+            eprintln!("smith acp: {notice}");
+        }
+        Ok(NewSession {
+            session: built.session,
+            notices: built.notices,
+        })
     }
 }

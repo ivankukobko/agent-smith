@@ -187,11 +187,12 @@ impl Policy {
         if let Some(rule) = first_match(&self.commands.deny, argv) {
             return Verdict::new(Deny, format!("matches deny rule {rule:?}"));
         }
-        if let Some(rule) = first_match(&self.commands.ask, argv) {
-            return Verdict::new(Ask, format!("matches ask rule {rule:?}"));
-        }
+        // Read-only is a hard floor: no rule (ask or allow, from any layer) can lift it.
         if self.approval == ApprovalMode::ReadOnly {
             return Verdict::new(Deny, "approval mode is read-only");
+        }
+        if let Some(rule) = first_match(&self.commands.ask, argv) {
+            return Verdict::new(Ask, format!("matches ask rule {rule:?}"));
         }
         if let Some(rule) = first_match(&self.commands.allow, argv) {
             return Verdict::new(Allow, format!("matches allow rule {rule:?}"));
@@ -272,6 +273,18 @@ mod tests {
             for (kind, want) in kinds.iter().zip(expected) {
                 assert_eq!(p.authorize_tool(*kind).decision, want, "{mode} {kind:?}");
             }
+        }
+    }
+
+    #[test]
+    fn read_only_denies_commands_even_with_ask_or_allow_rules() {
+        let p = policy(ApprovalMode::ReadOnly);
+        for cmd in ["git commit -m x", "git status", "make"] {
+            assert_eq!(
+                p.authorize_command(&argv(cmd)).decision,
+                Decision::Deny,
+                "{cmd}"
+            );
         }
     }
 

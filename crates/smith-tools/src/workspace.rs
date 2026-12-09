@@ -92,7 +92,14 @@ impl Workspace {
         Ok(())
     }
 
-    /// Reads a text file. Refuses denied paths, directories, oversized and binary files.
+    /// Whether `rel` is a regular file (following symlinks, which cannot leave the workspace).
+    pub fn is_file(&self, rel: &Path) -> bool {
+        self.dir.metadata(rel).is_ok_and(|m| m.is_file())
+    }
+
+    /// Reads a text file. Refuses denied paths (checked on the path as given *and* on the symlink-resolved
+    /// path, so `notes.txt -> .env` is denied too), anything but regular files (a FIFO would block),
+    /// oversized and binary files.
     pub fn read_text(&self, rel: &Path) -> Result<String, ToolError> {
         self.check_read(rel)?;
         let shown = Self::display(rel);
@@ -100,11 +107,33 @@ impl Workspace {
             io::ErrorKind::NotFound => ToolError::NotFound(shown.clone()),
             _ => ToolError::Io(format!("{shown}: {e}")),
         };
-        let file = self.dir.open(rel).map_err(io_err)?;
-        let meta = file.metadata().map_err(io_err)?;
+        let resolved = self.dir.canonicalize(rel).map_err(io_err)?;
+        if resolved != rel {
+            self.check_read(&resolved).map_err(|_| {
+                ToolError::Denied(format!(
+                    "{shown} resolves to {}, which matches policy.paths.read_deny",
+                    Self::display(&resolved)
+                ))
+            })?;
+        }
+        let meta = self.dir.metadata(&resolved).map_err(io_err)?;
         if meta.is_dir() {
             return Err(ToolError::InvalidInput(format!(
                 "{shown} is a directory; use glob to list it"
+            )));
+        }
+        if !meta.is_file() {
+            return Err(ToolError::InvalidInput(format!(
+                "{shown} is not a regular file"
+            )));
+        }
+        // Opening the resolved path reads exactly what was checked, unless the tree changes in between;
+        // cap-std still keeps that inside the workspace.
+        let file = self.dir.open(&resolved).map_err(io_err)?;
+        let meta = file.metadata().map_err(io_err)?;
+        if !meta.is_file() {
+            return Err(ToolError::InvalidInput(format!(
+                "{shown} is not a regular file"
             )));
         }
         if meta.len() > MAX_FILE_BYTES {

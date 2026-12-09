@@ -127,9 +127,16 @@ impl Session {
         cancel: &CancellationToken,
     ) -> Result<TurnReport, CoreError> {
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(self.config.limits.max_duration_secs);
-        let history_len = self.messages.len();
-        self.messages.push(Message::user_text(prompt));
+        let deadline = started
+            .checked_add(Duration::from_secs(self.config.limits.max_duration_secs))
+            .unwrap_or_else(|| started + Duration::from_secs(10 * 365 * 24 * 3600));
+        // The prompt may be merged into a trailing user message (tool results or a note from an interrupted
+        // prompt), so roles keep alternating; remember both lengths to undo it exactly.
+        let rollback = (
+            self.messages.len(),
+            self.messages.last().map_or(0, |m| m.content.len()),
+        );
+        self.push_user_text(prompt);
 
         let limits = self.config.limits.clone();
         let tool_defs = self.tool_defs();
@@ -184,7 +191,7 @@ impl Session {
                     Ok(Some(Err(e))) => {
                         // Leave history as it was before a failed first request, so the prompt can be retried.
                         if turns == 1 {
-                            self.messages.truncate(history_len);
+                            self.roll_back(rollback);
                         }
                         return Err(e.into());
                     }
@@ -212,7 +219,7 @@ impl Session {
 
             if timed_out || cancelled {
                 // Keep whatever text arrived; drop half-received tool calls (they never ran).
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     self.messages.push(Message {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text { text: text.clone() }],
@@ -229,7 +236,7 @@ impl Session {
             }
 
             let mut content = Vec::new();
-            if !text.is_empty() {
+            if !text.trim().is_empty() {
                 content.push(ContentBlock::Text { text: text.clone() });
             }
             for (id, name, input) in &calls {
@@ -402,6 +409,14 @@ impl Session {
 
     /// Adds text to the conversation as the user, merging into a trailing user message (tool results) so roles
     /// keep alternating, as Anthropic requires.
+    /// Undoes everything after the `(message count, content count of the last message)` taken earlier.
+    fn roll_back(&mut self, (len, last_content): (usize, usize)) {
+        self.messages.truncate(len);
+        if let Some(last) = self.messages.last_mut() {
+            last.content.truncate(last_content);
+        }
+    }
+
     fn push_user_text(&mut self, text: &str) {
         let block = ContentBlock::Text {
             text: text.to_owned(),
@@ -485,7 +500,10 @@ impl Session {
         let budget = Duration::from_secs(limits.tool_timeout_secs)
             .min(deadline.saturating_duration_since(Instant::now()));
         match tokio::time::timeout(budget, tool.call(self.workspace.clone(), input)).await {
-            Err(_) => (format!("timed out after {}s", budget.as_secs()), true),
+            Err(_) => (
+                format!("timed out after {:.1}s", budget.as_secs_f64()),
+                true,
+            ),
             Ok(Ok(output)) => (truncate_middle(output, limits.max_tool_output_bytes), false),
             Ok(Err(e)) => (e.to_string(), true),
         }

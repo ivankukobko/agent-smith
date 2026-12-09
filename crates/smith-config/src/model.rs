@@ -198,20 +198,23 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Lowers each limit named in `keys` to `other`'s value if that is smaller. Returns unknown keys.
+    /// Applies the project's values for `keys` where they are lower. Returns the keys that were not
+    /// applied: unknown ones, and those that would raise a limit.
     pub(crate) fn tighten_from<'a>(
         &mut self,
         other: &Limits,
         keys: impl IntoIterator<Item = &'a str>,
     ) -> Vec<&'a str> {
-        fn lower<T: PartialOrd + Copy>(current: &mut T, proposed: T) {
+        /// Lowers `current`; false if `proposed` is higher (and so ignored).
+        fn lower<T: PartialOrd + Copy>(current: &mut T, proposed: T) -> bool {
             if proposed < *current {
                 *current = proposed;
             }
+            proposed <= *current
         }
-        let mut unknown = Vec::new();
+        let mut ignored = Vec::new();
         for key in keys {
-            match key {
+            let applied = match key {
                 "max_turns" => lower(&mut self.max_turns, other.max_turns),
                 "max_tool_calls" => lower(&mut self.max_tool_calls, other.max_tool_calls),
                 "max_tokens" => lower(&mut self.max_tokens, other.max_tokens),
@@ -225,10 +228,13 @@ impl Limits {
                     &mut self.stuck_repeat_threshold,
                     other.stuck_repeat_threshold,
                 ),
-                _ => unknown.push(key),
+                _ => false,
+            };
+            if !applied {
+                ignored.push(key);
             }
         }
-        unknown
+        ignored
     }
 }
 

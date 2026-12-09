@@ -28,7 +28,24 @@ pub use prompt::prompt_text;
 /// Builds sessions for the adapter. The CLI loads config for the session's directory; tests script the model.
 pub trait SessionFactory: Send + Sync + 'static {
     /// A session working in `cwd` (an absolute path from the client). `approver` asks the client's user.
-    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> anyhow::Result<Session>;
+    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> anyhow::Result<NewSession>;
+}
+
+/// A new session, and anything the user should be told about how it was set up.
+#[derive(Debug)]
+pub struct NewSession {
+    pub session: Session,
+    /// Sent to the client as notices right after the session is created.
+    pub notices: Vec<String>,
+}
+
+impl From<Session> for NewSession {
+    fn from(session: Session) -> Self {
+        Self {
+            session,
+            notices: Vec::new(),
+        }
+    }
 }
 
 /// Serves ACP on this process's stdin/stdout until the client closes stdin.
@@ -134,7 +151,9 @@ impl Shared {
         let capabilities = acp::AgentCapabilities::new()
             .prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
         responder.respond(
-            acp::InitializeResponse::new(req.protocol_version)
+            // We speak v1 only. The spec: echo the client's version if supported, else answer with ours and
+            // let the client decide whether to go on.
+            acp::InitializeResponse::new(agent_client_protocol::schema::ProtocolVersion::V1)
                 .agent_capabilities(capabilities)
                 .agent_info(
                     acp::Implementation::new("agent-smith", env!("CARGO_PKG_VERSION"))
@@ -162,8 +181,8 @@ impl Shared {
             session_id: id.clone(),
             always: Arc::new(Mutex::new(HashSet::new())),
         });
-        let session = match self.factory.create(&req.cwd, approver) {
-            Ok(session) => session,
+        let NewSession { session, notices } = match self.factory.create(&req.cwd, approver) {
+            Ok(created) => created,
             Err(e) => {
                 return responder.respond_with_error(error(
                     ErrorCode::INTERNAL_ERROR,
@@ -180,12 +199,15 @@ impl Shared {
             }),
         );
         responder.respond(acp::NewSessionResponse::new(id.clone()))?;
+        let updates = Updates {
+            cx,
+            session_id: &id,
+            notices: self.notices.load(Ordering::Relaxed),
+        };
+        for notice in &notices {
+            updates.notice(notice);
+        }
         if !req.mcp_servers.is_empty() {
-            let updates = Updates {
-                cx,
-                session_id: &id,
-                notices: self.notices.load(Ordering::Relaxed),
-            };
             updates.notice(&format!(
                 "{} MCP server(s) from the editor were ignored: MCP support arrives in a later version.",
                 req.mcp_servers.len()

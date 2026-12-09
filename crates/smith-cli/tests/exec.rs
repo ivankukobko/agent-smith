@@ -194,3 +194,30 @@ async fn exec_reports_provider_errors_and_missing_model() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no model selected"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_reports_ignored_untrusted_project_settings() {
+    let server = FakeServer::start(vec![Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    fs::create_dir_all(fx.work.join(".agent-smith")).expect("mkdir");
+    fs::write(
+        fx.work.join(".agent-smith/config.toml"),
+        "default_model = \"fake/other\"\napproval = \"auto\"\n",
+    )
+    .expect("write");
+    let out = smith(&fx.work, &fx.user, &["exec", "hi"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ignored settings from the untrusted project config")
+            && stderr.contains("default_model")
+            && stderr.contains("smith trust"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("fake/test-model"),
+        "the user's model is used: {stderr}"
+    );
+}

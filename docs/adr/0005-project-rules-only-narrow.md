@@ -14,10 +14,12 @@ attacker to collect the API key.
   - add `policy.commands.deny` / `policy.commands.ask` and `policy.paths.read_deny` / `write_deny` entries;
   - lower `limits.*` (the minimum of the lower layers and the project wins);
   - choose a **stricter** `approval` mode;
-  - set `sandbox.network = false`;
-  - set `default_model` (only to providers defined in trusted layers — the providers themselves cannot be changed).
-- Everything else it sets (allow rules, providers, MCP servers, sandbox mode, writable roots…) is ignored, and
-  `smith config show` lists the ignored keys.
+  - set `sandbox.network = false`.
+- Everything else it sets (allow rules, providers, `default_model`, MCP servers, sandbox mode, writable roots,
+  limits above the trusted value…) is ignored, and `smith config show` lists the ignored keys.
+- `default_model` needs trust because the model decides where the code is sent and who pays: an untrusted repo
+  could otherwise switch a local model for a paid remote one. (Amended 2026-12-09; the first version allowed it
+  for providers from trusted layers, which also broke loading repos that name their own provider.)
 - `smith trust` records the workspace in the **user** trust store (`trust.toml` in the user config dir), keyed by the
   canonical workspace path and the SHA-256 of the project file. Any edit to the file revokes trust until re-approved.
 - Rules match **parsed argv**: program plus argument prefix (`["git", "status"]`). Deny beats allow. Compound

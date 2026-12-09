@@ -211,7 +211,7 @@ fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
 
     // A single file is allowed as `path`.
     let files = match args.path.as_deref().map(|p| ws.relative(p)).transpose()? {
-        Some(rel) if ws.absolute(&rel).is_file() => {
+        Some(rel) if ws.is_file(&rel) => {
             ws.check_read(&rel)?;
             vec![rel]
         }

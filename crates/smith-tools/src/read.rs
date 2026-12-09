@@ -56,7 +56,7 @@ impl Tool for ReadFile {
             input.get("offset").and_then(Value::as_u64),
             input.get("limit").and_then(Value::as_u64),
         ) {
-            (Some(o), Some(l)) => format!(" (lines {o}-{})", o + l.saturating_sub(1)),
+            (Some(o), Some(l)) => format!(" (lines {o}-{})", o.saturating_add(l.saturating_sub(1))),
             (Some(o), None) => format!(" (from line {o})"),
             (None, Some(l)) => format!(" (first {l} lines)"),
             (None, None) => String::new(),
@@ -91,7 +91,7 @@ fn read_file(ws: &Workspace, args: Args) -> ToolResult {
             clip_line(line, MAX_LINE_CHARS)
         ));
     }
-    let end = (start - 1 + limit).min(total);
+    let end = (start - 1).saturating_add(limit).min(total);
     if start > 1 || end < total {
         out.push_str(&format!("(lines {start}-{end} of {total}"));
         if end < total {

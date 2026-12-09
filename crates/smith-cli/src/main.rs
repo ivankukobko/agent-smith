@@ -59,7 +59,7 @@ enum Command {
     /// The editor starts this process and talks JSON-RPC over stdin/stdout. Each editor session loads config
     /// for its own directory.
     Acp,
-    /// Diagnose config, keys, sandbox support and MCP servers (Phase 1+).
+    /// Diagnose config, keys, sandbox support and MCP servers (not yet implemented).
     Doctor,
     /// Manage MCP servers (Phase 4).
     Mcp,
@@ -151,7 +151,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Some(Command::Trust { revoke }) => trust(&mut out, &opts, revoke)?,
         Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
-        Some(Command::Doctor) => return not_yet("doctor", 1),
+        Some(Command::Doctor) => return not_yet("doctor", 3),
         Some(Command::Mcp) => return not_yet("mcp", 4),
         None => return not_yet("the interactive TUI", 5),
     }

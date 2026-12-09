@@ -18,7 +18,11 @@ pub(crate) fn run(opts: &LoadOptions, prompt: Vec<String>, json: bool) -> Result
         model,
         approval,
         root,
+        notices,
     } = build_session(opts, Arc::new(DenyApprovals))?;
+    for notice in notices {
+        eprintln!("smith: {notice}");
+    }
 
     let mut printer = Printer {
         json,

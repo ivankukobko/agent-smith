@@ -12,7 +12,7 @@ use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::{Agent, Client, Error};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use smith_acp::SessionFactory;
+use smith_acp::{NewSession, SessionFactory};
 use smith_config::{ApprovalMode, Config, Limits};
 use smith_core::{Approver, Session, SessionConfig};
 use smith_policy::{Policy, ToolKind};
@@ -52,7 +52,7 @@ struct Factory {
 }
 
 impl SessionFactory for Factory {
-    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> anyhow::Result<Session> {
+    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> anyhow::Result<NewSession> {
         if self.fail {
             anyhow::bail!("no model selected");
         }
@@ -77,7 +77,8 @@ impl SessionFactory for Factory {
                 max_output_tokens: 1000,
                 price: None,
             },
-        ))
+        )
+        .into())
     }
 }
 
@@ -209,6 +210,15 @@ async fn a_prompt_streams_tool_calls_and_the_answer() {
     let seen = with_client(factory, &[], async move |cx| {
         let init = initialize(&cx).await?;
         assert_eq!(init.protocol_version, ProtocolVersion::V1);
+        let newer = cx
+            .send_request(acp::InitializeRequest::new(ProtocolVersion::from(2u16)))
+            .block_task()
+            .await?;
+        assert_eq!(
+            newer.protocol_version,
+            ProtocolVersion::V1,
+            "never echo an unsupported version"
+        );
         assert_eq!(
             init.agent_info.as_ref().map(|i| i.name.as_str()),
             Some("agent-smith")

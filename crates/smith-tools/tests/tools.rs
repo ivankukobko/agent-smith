@@ -133,6 +133,70 @@ async fn read_file_refuses_escapes_secrets_binaries_and_bad_input() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn symlinks_inside_the_workspace_cannot_reach_denied_files() {
+    let f = fixture();
+    let root = f.ws.root();
+    write(root, "secrets/key.pem", "PRIVATE KEY\n");
+    std::os::unix::fs::symlink(".env", root.join("notes.txt")).expect("symlink");
+    std::os::unix::fs::symlink("secrets", root.join("docs")).expect("symlink");
+    let guard = PathGuard::new(
+        &PathRules {
+            read_deny: vec!["**/.env".into(), "secrets/**".into()],
+            ..PathRules::default()
+        },
+        None,
+    )
+    .expect("guard");
+    let ws = Arc::new(Workspace::open(root, guard).expect("workspace"));
+
+    for path in ["notes.txt", "docs/key.pem"] {
+        let err = run(&ReadFile, &ws, json!({"path": path}))
+            .await
+            .expect_err(path);
+        assert!(matches!(err, ToolError::Denied(_)), "{path}: {err}");
+    }
+    for path in ["notes.txt", "docs/key.pem", "docs", "."] {
+        let out = run(
+            &GrepTool,
+            &ws,
+            json!({"pattern": "hunter2|PRIVATE", "path": path}),
+        )
+        .await
+        .unwrap_or_else(|e| e.to_string());
+        assert!(
+            !out.contains("hunter2") && !out.contains("PRIVATE KEY"),
+            "{path}: {out}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn special_files_are_refused_without_blocking() {
+    let f = fixture();
+    let status = std::process::Command::new("mkfifo")
+        .arg(f.ws.root().join("pipe"))
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run(&ReadFile, &f.ws, json!({"path": "pipe"})),
+    )
+    .await
+    .expect("read_file must not block on a FIFO");
+    assert!(matches!(read, Err(ToolError::InvalidInput(_))), "{read:?}");
+    let grep = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run(&GrepTool, &f.ws, json!({"pattern": "x"})),
+    )
+    .await
+    .expect("grep must not block on a FIFO");
+    assert!(grep.is_ok(), "{grep:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn symlinks_cannot_escape() {
     let f = fixture();
     std::os::unix::fs::symlink(f.outside.join("secret.txt"), f.ws.root().join("link.txt"))
@@ -247,6 +311,21 @@ async fn grep_finds_lines_and_skips_ignored_denied_and_binary() {
         run(&GrepTool, &f.ws, json!({"pattern": "("})).await,
         Err(ToolError::InvalidInput(_))
     ));
+}
+
+#[tokio::test]
+async fn huge_numbers_from_the_model_do_not_panic() {
+    let f = fixture();
+    let s = ReadFile.summarize(&json!({"path": "a", "offset": u64::MAX, "limit": u64::MAX}));
+    assert!(s.title.starts_with("Read a"), "{}", s.title);
+    let out = run(
+        &ReadFile,
+        &f.ws,
+        json!({"path": "long.txt", "offset": 2, "limit": u64::MAX}),
+    )
+    .await
+    .expect("read");
+    assert!(out.starts_with("     2\tline 2"), "{out}");
 }
 
 #[test]

@@ -185,6 +185,61 @@ async fn openai_missing_done_and_bad_arguments_still_finish() {
     );
 }
 
+#[tokio::test]
+async fn openai_tool_calls_without_index_stay_separate() {
+    // Two calls in separate chunks, neither with `index`: the second must not overwrite the first.
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"*.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"b\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let server = FakeServer::start(vec![Reply::sse(sse)])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::OpenaiCompatible, &server.url, false);
+    let events = ok(collect(p.stream(request())).await);
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::ToolCall {
+                id: "a".into(),
+                name: "glob".into(),
+                input: json!({"pattern": "*.rs"})
+            },
+            StreamEvent::ToolCall {
+                id: "b".into(),
+                name: "grep".into(),
+                input: json!({"pattern": "x"})
+            },
+            StreamEvent::Finish(FinishReason::ToolUse),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_request_survives_bad_tool_input_and_blank_text() {
+    let server = FakeServer::start(vec![Reply::sse(ANTHROPIC_SSE)])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::Anthropic, &server.url, true);
+    let mut req = request();
+    req.messages[1].content = vec![
+        ContentBlock::Text { text: " \n".into() },
+        ContentBlock::ToolUse {
+            id: "c1".into(),
+            name: "read_file".into(),
+            input: json!("{oops"),
+        },
+    ];
+    let _ = collect(p.stream(req)).await;
+    let body = server.requests()[0].json();
+    assert_eq!(
+        body["messages"][1]["content"],
+        json!([{"type": "tool_use", "id": "c1", "name": "read_file", "input": {"_raw": "{oops"}}])
+    );
+}
+
 const ANTHROPIC_SSE: &str = concat!(
     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n",
     "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",

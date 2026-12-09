@@ -80,9 +80,17 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
                 .content
                 .iter()
                 .filter_map(|b| match b {
-                    ContentBlock::Text { text } if text.is_empty() => None,
+                    // The API rejects empty and whitespace-only text blocks.
+                    ContentBlock::Text { text } if text.trim().is_empty() => None,
                     ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
                     ContentBlock::ToolUse { id, name, input } => {
+                        // `input` must be an object. Arguments that didn't parse are kept as a string so the tool
+                        // can report the error; wrap them, or every later request in the session is rejected.
+                        let input = if input.is_object() {
+                            input.clone()
+                        } else {
+                            json!({ "_raw": input })
+                        };
                         Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
                     }
                     ContentBlock::ToolResult { tool_use_id, content, is_error } => Some(json!({

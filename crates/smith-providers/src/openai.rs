@@ -162,6 +162,25 @@ pub(crate) struct OpenAiDecoder {
 }
 
 impl OpenAiDecoder {
+    /// Slot for a tool-call delta from a server that leaves out `index` (it is required by the spec, but not
+    /// every OpenAI-compatible server sends it): a new id starts a new call, no id continues the last one.
+    fn index_without_field(&self, id: Option<&str>) -> u64 {
+        let last = self.calls.last_key_value();
+        match (id, last) {
+            (_, None) => 0,
+            (None, Some((&k, _))) => k,
+            (Some(id), Some((&k, (last_id, ..)))) => {
+                if let Some((&k, _)) = self.calls.iter().find(|(_, (known, ..))| known == id) {
+                    k
+                } else if last_id.is_empty() {
+                    k
+                } else {
+                    k + 1
+                }
+            }
+        }
+    }
+
     fn flush(&mut self, out: &mut VecDeque<Result<StreamEvent, ProviderError>>) {
         if self.flushed {
             return;
@@ -232,19 +251,22 @@ impl Decoder for OpenAiDecoder {
             if let Some(r) = reasoning {
                 out.push_back(Ok(StreamEvent::ReasoningDelta(r.to_owned())));
             }
-            for (pos, call) in delta
+            for call in delta
                 .get("tool_calls")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .enumerate()
             {
-                let index = call
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(pos as u64);
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let index = match call.get("index").and_then(Value::as_u64) {
+                    Some(index) => index,
+                    None => self.index_without_field(id),
+                };
                 let entry = self.calls.entry(index).or_default();
-                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                if let Some(id) = id {
                     id.clone_into(&mut entry.0);
                 }
                 let function = &call["function"];

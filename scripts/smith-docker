@@ -38,8 +38,20 @@ args=(
   --security-opt no-new-privileges
 )
 
+# The subcommand: the first argument that is neither a flag nor a flag's value (`smith -C sub trust`).
+subcommand=""
+expect_value=0
+for arg in "$@"; do
+  if [ "$expect_value" = 1 ]; then expect_value=0; continue; fi
+  case "$arg" in
+    --model|--approval|--cwd|-C) expect_value=1 ;;
+    -*) ;;
+    *) subcommand="$arg"; break ;;
+  esac
+done
+
 # `smith trust` writes the trust store; everything else only reads config.
-if [ "${1:-}" = "trust" ]; then
+if [ "$subcommand" = "trust" ]; then
   args+=(--volume "$config_dir:/home/smith/.config/agent-smith")
 else
   args+=(--volume "$config_dir:/home/smith/.config/agent-smith:ro")

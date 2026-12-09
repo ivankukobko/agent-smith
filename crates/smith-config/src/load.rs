@@ -239,7 +239,9 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
     for key in raw.keys() {
         match key.as_str() {
             "version" => {}
-            "default_model" => config.default_model.clone_from(&project.default_model),
+            // Choosing the model decides where the code is sent and who pays, so it takes trust too
+            // (ADR 0005): an untrusted repo could otherwise switch a local model for a paid remote one.
+            "default_model" => ignored.push("default_model".to_owned()),
             "approval" => {
                 if project.approval <= config.approval {
                     config.approval = project.approval;
@@ -254,8 +256,8 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                 let keys = sub("limits")
                     .into_iter()
                     .flat_map(|t| t.keys().map(String::as_str));
-                for unknown in config.limits.tighten_from(&project.limits, keys) {
-                    ignored.push(format!("limits.{unknown}"));
+                for key in config.limits.tighten_from(&project.limits, keys) {
+                    ignored.push(format!("limits.{key}"));
                 }
             }
             "sandbox" => {
