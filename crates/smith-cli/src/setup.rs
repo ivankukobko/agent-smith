@@ -1,0 +1,96 @@
+//! Building a session from config: shared by `smith exec` and `smith acp`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use smith_config::{ApprovalMode, Config, LoadOptions};
+use smith_core::{Approver, Price, Session, SessionConfig};
+use smith_policy::Policy;
+use smith_providers::{HttpOptions, build_provider};
+use smith_tools::Workspace;
+
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
+
+/// A ready session and what it was built from, for status lines.
+pub(crate) struct Built {
+    pub session: Session,
+    /// `provider/model`.
+    pub model: String,
+    pub approval: ApprovalMode,
+    pub root: PathBuf,
+}
+
+/// Loads config for `opts.cwd` and builds a session in its workspace root.
+pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> Result<Built> {
+    let config = smith_config::load(opts)?.config;
+
+    let (provider_name, model) = split_model(&config)?;
+    let provider_cfg = config
+        .providers
+        .get(provider_name)
+        .ok_or_else(|| anyhow!("provider {provider_name:?} is not configured"))?;
+    let http = HttpOptions {
+        idle_timeout: Duration::from_secs(config.limits.max_duration_secs.min(600)),
+        ..HttpOptions::default()
+    };
+    let provider = build_provider(
+        provider_name,
+        provider_cfg,
+        http,
+        smith_config::SecretRef::resolve,
+    )?;
+    let model_info = provider_cfg.models.get(model);
+    let price = model_info.and_then(|m| match (m.input_usd_per_mtok, m.output_usd_per_mtok) {
+        (Some(i), Some(o)) => Some(Price {
+            input_usd_per_mtok: i,
+            output_usd_per_mtok: o,
+        }),
+        _ => None,
+    });
+    let max_output_tokens = model_info
+        .and_then(|m| m.max_output_tokens)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+
+    let root = smith_core::find_workspace_root(&opts.cwd);
+    let policy = Policy::new(&config, smith_policy::home_dir().as_deref())?;
+    let workspace = Workspace::open(&root, policy.paths().clone())
+        .with_context(|| format!("opening workspace {}", root.display()))?;
+    let tools = smith_tools::read_only_tools();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+    let system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
+
+    let session = Session::new(
+        provider,
+        tools,
+        Arc::new(workspace),
+        Arc::new(policy),
+        approver,
+        SessionConfig {
+            model: model.to_owned(),
+            system_prompt,
+            limits: config.limits.clone(),
+            max_output_tokens,
+            price,
+        },
+    );
+    Ok(Built {
+        session,
+        model: format!("{provider_name}/{model}"),
+        approval: config.approval,
+        root,
+    })
+}
+
+fn split_model(config: &Config) -> Result<(&str, &str)> {
+    let model_ref = config.default_model.as_deref().ok_or_else(|| {
+        anyhow!(
+            "no model selected: set default_model in config.toml or pass --model <provider>/<model>"
+        )
+    })?;
+    model_ref
+        .split_once('/')
+        .ok_or_else(|| anyhow!("model {model_ref:?} must look like <provider>/<model>"))
+}

@@ -29,8 +29,7 @@ impl StuckDetector {
     }
 
     pub(crate) fn observe(&mut self, name: &str, input: &Value) -> Verdict {
-        // serde_json maps are sorted, so equal inputs serialize identically.
-        let signature = format!("{name}\u{0}{input}");
+        let signature = format!("{name}\u{0}{}", canonical(input));
         if self.last.as_deref() == Some(signature.as_str()) {
             self.repeats += 1;
         } else {
@@ -46,6 +45,25 @@ impl StuckDetector {
     }
 }
 
+/// `value` with object keys sorted at every level, so key order never makes equal inputs look different.
+/// (serde_json keeps insertion order when any crate in the build enables its `preserve_order` feature.)
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), canonical(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,8 +72,9 @@ mod tests {
     #[test]
     fn nudges_then_gives_up_and_resets_on_change() {
         let mut d = StuckDetector::new(2);
-        let a = json!({"path": "a", "x": 1});
-        let a_reordered: Value = serde_json::from_str(r#"{"x":1,"path":"a"}"#).expect("json");
+        let a_reordered: Value =
+            serde_json::from_str(r#"{"x":1,"path":"a","n":{"b":2,"a":1}}"#).expect("json");
+        let a = json!({"path": "a", "x": 1, "n": {"a": 1, "b": 2}});
         assert_eq!(d.observe("read", &a), Verdict::Ok);
         assert_eq!(d.observe("read", &a_reordered), Verdict::Nudge(2));
         assert_eq!(d.observe("read", &a), Verdict::Nudge(3));

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smith_policy::ToolKind;
@@ -33,6 +34,48 @@ pub enum ToolError {
 
 pub type ToolResult = Result<String, ToolError>;
 
+/// What a tool call does, for frontends (ACP maps it to its tool kinds). Finer-grained than the policy's
+/// [`ToolKind`], which only decides approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    Read,
+    Search,
+    Edit,
+    Delete,
+    Move,
+    Execute,
+    Fetch,
+    Other,
+}
+
+/// How one call is shown to the user: "Read src/main.rs" rather than raw JSON.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CallSummary {
+    pub title: String,
+    pub activity: Activity,
+    /// Paths the call touches, as the model gave them (workspace-relative or absolute).
+    pub paths: Vec<String>,
+}
+
+impl CallSummary {
+    pub fn new(title: impl Into<String>, activity: Activity) -> Self {
+        Self {
+            title: title.into(),
+            activity,
+            paths: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn path(mut self, path: Option<&str>) -> Self {
+        if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
+            self.paths.push(p.to_owned());
+        }
+        self
+    }
+}
+
 pub trait Tool: Send + Sync + Debug {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
@@ -40,6 +83,17 @@ pub trait Tool: Send + Sync + Debug {
     fn input_schema(&self) -> Value;
     fn kind(&self) -> ToolKind;
     fn call(&self, workspace: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult>;
+
+    /// A short description of one call for frontends. Must not fail: the input may be malformed.
+    fn summarize(&self, input: &Value) -> CallSummary {
+        let _ = input;
+        CallSummary::new(self.name(), Activity::Other)
+    }
+}
+
+/// A string argument of a tool call, if present.
+pub(crate) fn str_arg<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input.get(key).and_then(Value::as_str)
 }
 
 /// The Phase 1 tool set. Every tool here is [`ToolKind::Read`].

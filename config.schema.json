@@ -1,217 +1,74 @@
 {
-  "$defs": {
-    "ApprovalMode": {
-      "description": "Approval modes, ordered from strictest to most permissive.",
-      "oneOf": [
-        {
-          "const": "read-only",
-          "description": "Only read-only tools; nothing is modified or executed.",
-          "type": "string"
-        },
-        {
-          "const": "ask",
-          "description": "Ask before every edit and every command not allowed by a rule.",
-          "type": "string"
-        },
-        {
-          "const": "auto-edit",
-          "description": "Edit workspace files without asking; ask before commands.",
-          "type": "string"
-        },
-        {
-          "const": "auto",
-          "description": "Run without asking, inside the sandbox. Refused where no sandbox backend is active.",
-          "type": "string"
-        }
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent-smith config.toml",
+  "description": "Effective agent-smith configuration (`config.toml`).",
+  "type": "object",
+  "properties": {
+    "version": {
+      "description": "Config format version. Omit to mean the current version.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 1
+    },
+    "default_model": {
+      "description": "Model used when none is given, as `\"<provider>/<model>\"`, e.g. `\"ollama/qwen3-coder\"`.",
+      "type": [
+        "string",
+        "null"
       ]
     },
-    "CommandRules": {
-      "additionalProperties": false,
-      "description": "A command rule is a program followed by an argument prefix, matched against parsed argv:\n`[\"git\", \"status\"]` matches `git status --short` but not `git push`. Deny beats ask beats allow.",
-      "properties": {
-        "allow": {
-          "default": [],
-          "description": "Run without asking. On Windows v1 this also means *without a sandbox*.",
-          "items": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "type": "array"
-        },
-        "ask": {
-          "default": [],
-          "description": "Always ask, even in `auto` mode.",
-          "items": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "type": "array"
-        },
-        "deny": {
-          "default": [],
-          "description": "Never run.",
-          "items": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
+    "approval": {
+      "description": "How much the agent may do without asking.",
+      "$ref": "#/$defs/ApprovalMode",
+      "default": "ask"
     },
-    "Limits": {
-      "additionalProperties": false,
-      "description": "Session limits. An untrusted project file may lower these, never raise them.",
-      "properties": {
-        "max_cost_usd": {
-          "default": 10.0,
-          "description": "Spend per session, from the model price table.",
-          "format": "double",
-          "type": "number"
-        },
-        "max_duration_secs": {
-          "default": 3600,
-          "description": "Wall-clock time per user prompt.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_tokens": {
-          "default": 5000000,
-          "description": "Input + output tokens per session.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_tool_calls": {
-          "default": 500,
-          "description": "Tool calls per session.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_tool_output_bytes": {
-          "default": 65536,
-          "description": "Tool output beyond this is truncated before it reaches the model.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_turns": {
-          "default": 100,
-          "description": "Model round trips per user prompt.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "stuck_repeat_threshold": {
-          "default": 3,
-          "description": "Identical tool calls in a row before the stuck detector intervenes.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "tool_timeout_secs": {
-          "default": 300,
-          "description": "Time per tool call before its process tree is killed.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
+    "providers": {
+      "description": "Model providers, keyed by a name you choose.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ProviderConfig"
       },
-      "type": "object"
-    },
-    "McpServerConfig": {
-      "additionalProperties": false,
-      "description": "An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP).",
-      "properties": {
-        "args": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "command": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "enabled": {
-          "default": true,
-          "type": "boolean"
-        },
-        "env": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Environment for the server. Values may be `\"${env:NAME}\"` references.",
-          "type": "object"
-        },
-        "url": {
-          "type": [
-            "string",
-            "null"
-          ]
+      "default": {
+        "ollama": {
+          "kind": "openai-compatible",
+          "base_url": "http://localhost:11434/v1"
         }
-      },
-      "type": "object"
+      }
     },
-    "ModelInfo": {
-      "additionalProperties": false,
-      "properties": {
-        "context_window": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "input_usd_per_mtok": {
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "max_output_tokens": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "output_usd_per_mtok": {
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "supports_tools": {
-          "description": "Whether the model handles native tool calls well. `false` selects the fallback tool protocol.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
+    "limits": {
+      "description": "Hard limits per session. Enforced by the core, not the model.",
+      "$ref": "#/$defs/Limits",
+      "default": {
+        "max_turns": 100,
+        "max_tool_calls": 500,
+        "max_tokens": 5000000,
+        "max_cost_usd": 10.0,
+        "max_duration_secs": 3600,
+        "tool_timeout_secs": 300,
+        "max_tool_output_bytes": 65536,
+        "stuck_repeat_threshold": 3
+      }
     },
-    "PathRules": {
-      "additionalProperties": false,
-      "description": "Glob patterns for the built-in file tools and the sandbox. `~` is the home directory.",
-      "properties": {
-        "read_deny": {
-          "default": [
+    "sandbox": {
+      "description": "Isolation for commands and MCP servers.",
+      "$ref": "#/$defs/SandboxConfig",
+      "default": {
+        "mode": "os",
+        "network": false
+      }
+    },
+    "policy": {
+      "description": "Allow / ask / deny rules.",
+      "$ref": "#/$defs/PolicyConfig",
+      "default": {
+        "commands": {
+          "allow": [],
+          "ask": [],
+          "deny": []
+        },
+        "paths": {
+          "read_deny": [
             "~/.ssh/**",
             "~/.gnupg/**",
             "~/.aws/**",
@@ -228,26 +85,256 @@
             "**/.env",
             "**/.env.*"
           ],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "write_deny": {
-          "default": [
+          "write_deny": [
             "**/.git/hooks/**",
             "**/.agent-smith/**"
-          ],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
+          ]
+        }
+      }
+    },
+    "mcp_servers": {
+      "description": "MCP servers that provide extra tools, keyed by name (tools are exposed as `name__tool`).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/McpServerConfig"
+      },
+      "default": {}
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ApprovalMode": {
+      "description": "Approval modes, ordered from strictest to most permissive.",
+      "oneOf": [
+        {
+          "description": "Only read-only tools; nothing is modified or executed.",
+          "type": "string",
+          "const": "read-only"
+        },
+        {
+          "description": "Ask before every edit and every command not allowed by a rule.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "Edit workspace files without asking; ask before commands.",
+          "type": "string",
+          "const": "auto-edit"
+        },
+        {
+          "description": "Run without asking, inside the sandbox. Refused where no sandbox backend is active.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "ProviderConfig": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "base_url": {
+          "description": "API base URL. Required for `openai-compatible`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api_key": {
+          "description": "API key reference. Literal keys are rejected.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "models": {
+          "description": "Per-model capabilities and prices, overriding built-in knowledge.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelInfo"
+          }
         }
       },
-      "type": "object"
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "ProviderKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "anthropic",
+            "openai",
+            "gemini"
+          ]
+        },
+        {
+          "description": "Any server with an OpenAI-compatible API: Ollama, LM Studio, llama.cpp, vLLM, OpenRouter…",
+          "type": "string",
+          "const": "openai-compatible"
+        }
+      ]
+    },
+    "SecretRef": {
+      "description": "A reference to a secret, never the secret itself: \"${env:NAME}\" or \"keyring:NAME\".",
+      "type": "string",
+      "pattern": "^(\\$\\{env:[A-Za-z_][A-Za-z0-9_]*\\}|keyring:.+)$"
+    },
+    "ModelInfo": {
+      "type": "object",
+      "properties": {
+        "context_window": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_output_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "supports_tools": {
+          "description": "Whether the model handles native tool calls well. `false` selects the fallback tool protocol.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "input_usd_per_mtok": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "output_usd_per_mtok": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Limits": {
+      "description": "Session limits. An untrusted project file may lower these, never raise them.",
+      "type": "object",
+      "properties": {
+        "max_turns": {
+          "description": "Model round trips per user prompt.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 100
+        },
+        "max_tool_calls": {
+          "description": "Tool calls per session.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 500
+        },
+        "max_tokens": {
+          "description": "Input + output tokens per session.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 5000000
+        },
+        "max_cost_usd": {
+          "description": "Spend per session, from the model price table.",
+          "type": "number",
+          "format": "double",
+          "default": 10.0
+        },
+        "max_duration_secs": {
+          "description": "Wall-clock time per user prompt.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 3600
+        },
+        "tool_timeout_secs": {
+          "description": "Time per tool call before its process tree is killed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 300
+        },
+        "max_tool_output_bytes": {
+          "description": "Tool output beyond this is truncated before it reaches the model.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 65536
+        },
+        "stuck_repeat_threshold": {
+          "description": "Identical tool calls in a row before the stuck detector intervenes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 3
+        }
+      },
+      "additionalProperties": false
+    },
+    "SandboxConfig": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/SandboxMode",
+          "default": "os"
+        },
+        "network": {
+          "description": "Allow network access from sandboxed commands. Off by default (see THREAT_MODEL.md, \"lethal trifecta\").",
+          "type": "boolean",
+          "default": false
+        },
+        "writable_roots": {
+          "description": "Extra writable directories besides the workspace and a private temp dir.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SandboxMode": {
+      "oneOf": [
+        {
+          "description": "The OS sandbox: Landlock + seccomp (Linux), Seatbelt (macOS). Windows v1 has none.",
+          "type": "string",
+          "const": "os"
+        },
+        {
+          "description": "Run commands and MCP servers in a container.",
+          "type": "string",
+          "const": "container"
+        },
+        {
+          "description": "No sandbox. Every command must be approved.",
+          "type": "string",
+          "const": "none"
+        }
+      ]
     },
     "PolicyConfig": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "commands": {
           "$ref": "#/$defs/CommandRules",
@@ -284,157 +371,58 @@
           }
         }
       },
-      "type": "object"
+      "additionalProperties": false
     },
-    "ProviderConfig": {
-      "additionalProperties": false,
+    "CommandRules": {
+      "description": "A command rule is a program followed by an argument prefix, matched against parsed argv:\n`[\"git\", \"status\"]` matches `git status --short` but not `git push`. Deny beats ask beats allow.",
+      "type": "object",
       "properties": {
-        "api_key": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SecretRef"
-            },
-            {
-              "type": "null"
+        "allow": {
+          "description": "Run without asking. On Windows v1 this also means *without a sandbox*.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
             }
-          ],
-          "description": "API key reference. Literal keys are rejected."
-        },
-        "base_url": {
-          "description": "API base URL. Required for `openai-compatible`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "kind": {
-          "$ref": "#/$defs/ProviderKind"
-        },
-        "models": {
-          "additionalProperties": {
-            "$ref": "#/$defs/ModelInfo"
           },
-          "description": "Per-model capabilities and prices, overriding built-in knowledge.",
-          "type": "object"
+          "default": []
+        },
+        "ask": {
+          "description": "Always ask, even in `auto` mode.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default": []
+        },
+        "deny": {
+          "description": "Never run.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default": []
         }
       },
-      "required": [
-        "kind"
-      ],
-      "type": "object"
+      "additionalProperties": false
     },
-    "ProviderKind": {
-      "oneOf": [
-        {
-          "enum": [
-            "anthropic",
-            "openai",
-            "gemini"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "openai-compatible",
-          "description": "Any server with an OpenAI-compatible API: Ollama, LM Studio, llama.cpp, vLLM, OpenRouter…",
-          "type": "string"
-        }
-      ]
-    },
-    "SandboxConfig": {
-      "additionalProperties": false,
+    "PathRules": {
+      "description": "Glob patterns for the built-in file tools and the sandbox. `~` is the home directory.",
+      "type": "object",
       "properties": {
-        "mode": {
-          "$ref": "#/$defs/SandboxMode",
-          "default": "os"
-        },
-        "network": {
-          "default": false,
-          "description": "Allow network access from sandboxed commands. Off by default (see THREAT_MODEL.md, \"lethal trifecta\").",
-          "type": "boolean"
-        },
-        "writable_roots": {
-          "description": "Extra writable directories besides the workspace and a private temp dir.",
+        "read_deny": {
+          "type": "array",
           "items": {
             "type": "string"
           },
-          "type": "array"
-        }
-      },
-      "type": "object"
-    },
-    "SandboxMode": {
-      "oneOf": [
-        {
-          "const": "os",
-          "description": "The OS sandbox: Landlock + seccomp (Linux), Seatbelt (macOS). Windows v1 has none.",
-          "type": "string"
-        },
-        {
-          "const": "container",
-          "description": "Run commands and MCP servers in a container.",
-          "type": "string"
-        },
-        {
-          "const": "none",
-          "description": "No sandbox. Every command must be approved.",
-          "type": "string"
-        }
-      ]
-    },
-    "SecretRef": {
-      "description": "A reference to a secret, never the secret itself: \"${env:NAME}\" or \"keyring:NAME\".",
-      "pattern": "^(\\$\\{env:[A-Za-z_][A-Za-z0-9_]*\\}|keyring:.+)$",
-      "type": "string"
-    }
-  },
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
-  "description": "Effective agent-smith configuration (`config.toml`).",
-  "properties": {
-    "approval": {
-      "$ref": "#/$defs/ApprovalMode",
-      "default": "ask",
-      "description": "How much the agent may do without asking."
-    },
-    "default_model": {
-      "description": "Model used when none is given, as `\"<provider>/<model>\"`, e.g. `\"ollama/qwen3-coder\"`.",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "limits": {
-      "$ref": "#/$defs/Limits",
-      "default": {
-        "max_cost_usd": 10.0,
-        "max_duration_secs": 3600,
-        "max_tokens": 5000000,
-        "max_tool_calls": 500,
-        "max_tool_output_bytes": 65536,
-        "max_turns": 100,
-        "stuck_repeat_threshold": 3,
-        "tool_timeout_secs": 300
-      },
-      "description": "Hard limits per session. Enforced by the core, not the model."
-    },
-    "mcp_servers": {
-      "additionalProperties": {
-        "$ref": "#/$defs/McpServerConfig"
-      },
-      "default": {},
-      "description": "MCP servers that provide extra tools, keyed by name (tools are exposed as `name__tool`).",
-      "type": "object"
-    },
-    "policy": {
-      "$ref": "#/$defs/PolicyConfig",
-      "default": {
-        "commands": {
-          "allow": [],
-          "ask": [],
-          "deny": []
-        },
-        "paths": {
-          "read_deny": [
+          "default": [
             "~/.ssh/**",
             "~/.gnupg/**",
             "~/.aws/**",
@@ -450,44 +438,56 @@
             "~/.cargo/credentials.toml",
             "**/.env",
             "**/.env.*"
-          ],
-          "write_deny": [
+          ]
+        },
+        "write_deny": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
             "**/.git/hooks/**",
             "**/.agent-smith/**"
           ]
         }
       },
-      "description": "Allow / ask / deny rules."
+      "additionalProperties": false
     },
-    "providers": {
-      "additionalProperties": {
-        "$ref": "#/$defs/ProviderConfig"
-      },
-      "default": {
-        "ollama": {
-          "base_url": "http://localhost:11434/v1",
-          "kind": "openai-compatible"
+    "McpServerConfig": {
+      "description": "An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP).",
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "Environment for the server. Values may be `\"${env:NAME}\"` references.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
         }
       },
-      "description": "Model providers, keyed by a name you choose.",
-      "type": "object"
-    },
-    "sandbox": {
-      "$ref": "#/$defs/SandboxConfig",
-      "default": {
-        "mode": "os",
-        "network": false
-      },
-      "description": "Isolation for commands and MCP servers."
-    },
-    "version": {
-      "default": 1,
-      "description": "Config format version. Omit to mean the current version.",
-      "format": "uint32",
-      "minimum": 0,
-      "type": "integer"
+      "additionalProperties": false
     }
-  },
-  "title": "agent-smith config.toml",
-  "type": "object"
+  }
 }

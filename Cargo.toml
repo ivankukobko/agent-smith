@@ -9,6 +9,7 @@ rust-version = "1.88"
 publish = false
 
 [workspace.dependencies]
+smith-acp = { path = "crates/smith-acp" }
 smith-config = { path = "crates/smith-config" }
 smith-core = { path = "crates/smith-core" }
 smith-policy = { path = "crates/smith-policy" }
@@ -16,6 +17,7 @@ smith-providers = { path = "crates/smith-providers" }
 smith-testkit = { path = "crates/smith-testkit" }
 smith-tools = { path = "crates/smith-tools" }
 
+agent-client-protocol = { version = "5.7", features = ["stdio"] }
 anyhow = "1"
 bytes = "1"
 cap-std = "4"
@@ -25,6 +27,7 @@ ignore = "0.4"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream", "system-proxy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tokio-util = "0.7"
 clap = { version = "4", features = ["derive", "env"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

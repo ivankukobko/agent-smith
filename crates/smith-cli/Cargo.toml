@@ -14,6 +14,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+smith-acp.workspace = true
 smith-config.workspace = true
 smith-core.workspace = true
 smith-policy.workspace = true

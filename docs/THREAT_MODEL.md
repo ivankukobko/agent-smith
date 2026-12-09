@@ -46,6 +46,7 @@ policy, and secrets are kept out of the sandbox entirely.
 | Workspace checkpoints before each edit, `/undo` | Damage inside the workspace | all OSes |
 | Resource limits, timeouts, process-tree kill | Fork bombs, runaway processes, hangs | cgroups/rlimits, Job objects |
 | Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |
+| ACP: stdout carries protocol frames only; permission prompts go to the editor; "always allow" is per session and per tool, never persisted; MCP servers sent by the editor are ignored until Phase 4 | Log lines corrupting the protocol, silent approvals outliving the session, unvetted servers | all OSes |
 | MCP servers sandboxed like commands; tools namespaced `server__tool`; descriptions pinned by hash, re-approval on change | Malicious MCP servers, tool poisoning, shadowing | Linux, macOS |
 | Best-effort secret redaction on tool output and logs | Accidental secret exposure to the model/provider | all OSes |
 | Append-only audit log of every tool call and decision | Undetected misuse | all OSes |
@@ -81,3 +82,7 @@ the sandbox; on Windows v1 it does not.
 - Redaction is pattern-based and will miss secrets.
 - Seatbelt (`sandbox-exec`) is deprecated by Apple, though still functional and widely used.
 - A trusted workspace's config is fully trusted.
+- File contents an editor embeds in an ACP prompt (an @-mention) reach the model as typed, without the
+  `read_deny` check the built-in tools apply: the user attached them. Path mentions without contents still go
+  through `read_file` and its checks.
+- An ACP client is trusted as the user's agent: it answers permission requests and chooses the session directory.

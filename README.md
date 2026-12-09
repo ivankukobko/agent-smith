@@ -13,9 +13,11 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 - **Limits.** Turns, tool calls, tokens, cost, wall-clock time, per-tool timeouts, output caps, stuck detection.
 - **One static binary**, no runtime dependencies.
 
-> **Status: Phase 1 (walking skeleton).** `smith exec` answers questions about a codebase using read-only tools
-> (`read_file`, `glob`, `grep`) with any OpenAI-compatible or Anthropic model, under enforced limits.
-> Editing, shell commands, ACP, MCP and the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> **Status: Phase 2 (ACP).** `smith exec` answers questions about a codebase from the command line, and
+> `smith acp` serves the same agent to editors (Zed, Neovim's CodeCompanion, …) over the Agent Client Protocol.
+> Tools are read-only for now (`read_file`, `glob`, `grep`); works with any OpenAI-compatible or Anthropic model,
+> under enforced limits. Editing, shell commands, MCP and the TUI come next — see the roadmap in
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -30,7 +32,7 @@ model Ollama lists, or `--model provider/name`; an existing file is kept), and l
 [scripts/smith-docker](scripts/smith-docker). Re-run it after `git pull` to rebuild the image.
 
 The wrapper mounts the current git repository (or the current directory, outside a repository) **read-only** at
-`/work`, starts in the matching subdirectory, and drops all container capabilities. Ollama on the host is reached
+the same path inside the container, starts in the current directory, and drops all container capabilities. Ollama on the host is reached
 as `host.docker.internal`. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
 `AGENT_SMITH_MODEL` and `AGENT_SMITH_APPROVAL` are passed through when set.
 
@@ -51,6 +53,57 @@ fills that in a few tool calls. Start Ollama with a bigger one, e.g. `OLLAMA_CON
 `smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
 `3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C).
 Tools that would need approval are refused in `exec` (there is nobody to ask).
+
+## Editors (ACP)
+
+`smith acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) (v1) on stdin/stdout. The editor
+starts it, opens a session per chat, and shows tool calls, streamed answers and permission prompts in its own UI.
+Each session loads config for the editor's project directory, so project config and `smith trust` apply as in the
+terminal. Diagnostics go to stderr (the editor's agent log); stdout carries only protocol messages.
+
+Use the full path to `smith` (GUI editors often don't see your shell's `PATH`). With the Docker wrapper that's
+`~/.local/bin/smith`; it mounts the git repository of the directory the editor starts it in.
+
+**Zed** — Agent Settings → External Agents → Add Custom Agent, or in `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "agent-smith": {
+      "type": "custom",
+      "command": "/Users/you/.local/bin/smith",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Start a thread from the Agent Panel's new-thread menu. `dev: open acp logs` shows the raw messages.
+
+**Neovim ([CodeCompanion](https://github.com/olimorris/codecompanion.nvim))**:
+
+```lua
+require("codecompanion").setup({
+  adapters = {
+    acp = {
+      smith = function()
+        return require("codecompanion.adapters").extend("opencode", {
+          name = "smith",
+          formatted_name = "Agent Smith",
+          commands = { default = { vim.fn.expand("~/.local/bin/smith"), "acp" } },
+        })
+      end,
+    },
+  },
+  interactions = { chat = { adapter = "smith" } },
+})
+```
+
+What works today: streamed answers and thinking, tool calls with titles, kinds and file locations, permission
+requests (allow once / always allow for the session / reject), `session/cancel` (a prompt sent right after a cancel
+waits for it), and limit/stuck stop reasons shown to the user. Not yet: MCP servers passed by the editor are
+ignored (with a notice), no `session/load`, no images, and edits/terminals through the editor arrive with Phase 3.
 
 ## Configuration
 

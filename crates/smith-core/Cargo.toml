@@ -16,6 +16,7 @@ smith-providers.workspace = true
 smith-tools.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

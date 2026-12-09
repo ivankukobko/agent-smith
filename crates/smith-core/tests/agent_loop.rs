@@ -7,7 +7,8 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use smith_config::{ApprovalMode, Config, Limits};
 use smith_core::{
-    AgentEvent, ApprovalRequest, Approver, DenyApprovals, Price, Session, SessionConfig, StopReason,
+    AgentEvent, ApprovalRequest, Approver, CancellationToken, DenyApprovals, Price, Session,
+    SessionConfig, StopReason,
 };
 use smith_policy::{Policy, ToolKind};
 use smith_providers::mock::{ScriptedProvider, Step};
@@ -73,7 +74,10 @@ fn session(fx: &Fx, provider: Arc<ScriptedProvider>, limits: Limits) -> Session 
 
 async fn run(s: &mut Session, prompt: &str) -> (smith_core::TurnReport, Vec<AgentEvent>) {
     let mut events = Vec::new();
-    let report = s.run(prompt, &mut |e| events.push(e)).await.expect("run");
+    let report = s
+        .run(prompt, &mut |e| events.push(e), &CancellationToken::new())
+        .await
+        .expect("run");
     (report, events)
 }
 
@@ -354,7 +358,10 @@ async fn failed_first_request_rolls_back_history() {
         Step::text("hi"),
     ]));
     let mut s = session(&fx, p, Limits::default());
-    let err = s.run("go", &mut |_| {}).await.expect_err("provider error");
+    let err = s
+        .run("go", &mut |_| {}, &CancellationToken::new())
+        .await
+        .expect_err("provider error");
     assert!(err.to_string().contains("down"));
     assert!(s.messages().is_empty());
     let (report, _) = run(&mut s, "go again").await;
@@ -550,4 +557,162 @@ async fn repeated_empty_answers_give_up() {
     );
     // First prompt message and the nudge were merged into one user message.
     assert_eq!(s.messages().len(), 1);
+}
+
+/// A tool that never finishes (or an approval that never comes): only cancellation ends it.
+#[derive(Debug)]
+struct Forever;
+
+impl Tool for Forever {
+    fn name(&self) -> &'static str {
+        "forever"
+    }
+    fn description(&self) -> &'static str {
+        "never returns"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Read
+    }
+    fn call(&self, _: Arc<Workspace>, _: Value) -> BoxFuture<'static, ToolResult> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn cancel_soon() -> CancellationToken {
+    let token = CancellationToken::new();
+    let t = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        t.cancel();
+    });
+    token
+}
+
+#[tokio::test]
+async fn cancelling_the_model_stream_keeps_the_session_usable() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::Hang,
+        Step::text("hello again"),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let report = s
+        .run("first", &mut |_| {}, &cancel_soon())
+        .await
+        .expect("run");
+    assert_eq!(report.stop, StopReason::Cancelled);
+
+    let (report, _) = run(&mut s, "second").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    assert_eq!(report.text, "hello again");
+    let sent = &p.requests()[1].messages;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|m| m.role == Role::User));
+    // The cancelled request is marked, so the model answers "second" rather than resuming "first".
+    let first = sent[0].text();
+    assert!(first.starts_with("first"), "{first}");
+    assert!(first.contains("the user cancelled this request"), "{first}");
+    assert_eq!(sent[1].text(), "second");
+}
+
+#[tokio::test]
+async fn cancelling_a_tool_records_results_for_every_call() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tools(&[
+            ("c1", "forever", json!({})),
+            ("c2", "read_file", json!({"path": "README.md"})),
+        ]),
+        Step::text("ok"),
+    ]));
+    let mut s = session_with(
+        &fx,
+        p.clone(),
+        Limits::default(),
+        vec![Arc::new(Forever)],
+        Arc::new(DenyApprovals),
+        None,
+    );
+    let mut events = Vec::new();
+    let report = s
+        .run("go", &mut |e| events.push(e), &cancel_soon())
+        .await
+        .expect("run");
+    assert_eq!(report.stop, StopReason::Cancelled);
+    assert_eq!(
+        last_results(&s),
+        vec![
+            ("cancelled by the user".to_owned(), true),
+            ("not run: cancelled".to_owned(), true),
+        ]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolResult { id, is_error: true, .. } if id == "c1"
+    )));
+
+    let last = s.messages().last().expect("messages");
+    assert!(
+        last.text().contains("the user cancelled this request"),
+        "{last:?}"
+    );
+
+    // The history is valid: every tool_use has its result, so the next prompt goes through.
+    let (report, _) = run(&mut s, "and now?").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+}
+
+#[tokio::test]
+async fn tool_call_events_carry_a_summary_and_locations() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tools(&[
+            (
+                "c1",
+                "read_file",
+                json!({"path": "README.md", "offset": 2, "limit": 5}),
+            ),
+            ("c2", "grep", json!({"pattern": "answer", "glob": "*.md"})),
+            ("c3", "read_file", json!({"path": "../outside.txt"})),
+        ]),
+        Step::text("done"),
+    ]));
+    let mut s = session(&fx, p, Limits::default());
+    let (_, events) = run(&mut s, "go").await;
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolCall {
+                title,
+                activity,
+                locations,
+                ..
+            } => Some((title.clone(), *activity, locations.clone())),
+            _ => None,
+        })
+        .collect();
+    let root = fx.ws.root().to_path_buf();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                "Read README.md (lines 2-6)".to_owned(),
+                smith_core::Activity::Read,
+                vec![root.join("README.md")]
+            ),
+            (
+                "Search `answer` (*.md)".to_owned(),
+                smith_core::Activity::Search,
+                vec![]
+            ),
+            (
+                "Read ../outside.txt".to_owned(),
+                smith_core::Activity::Read,
+                vec![]
+            ),
+        ]
+    );
 }

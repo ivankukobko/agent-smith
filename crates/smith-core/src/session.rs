@@ -13,6 +13,7 @@ use smith_providers::{
 };
 use smith_tools::{Tool, Workspace};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::stuck::{StuckDetector, Verdict};
 use crate::{AgentEvent, ApprovalRequest, Approver, CoreError, StopReason, TurnReport};
@@ -44,6 +45,10 @@ pub struct SessionConfig {
 }
 
 /// Sent once per prompt when the model stops without answering or calling a tool.
+/// Recorded after a cancelled prompt, so the model doesn't take the request up again with the next prompt.
+const CANCELLED_NOTE: &str =
+    "[agent-smith: the user cancelled this request. Do not continue it unless asked again.]";
+
 const NO_ANSWER_NUDGE: &str = "[agent-smith: your last response contained no answer and no tool call. \
 Answer the user's question now, based on what you have found so far.]";
 
@@ -109,12 +114,17 @@ impl Session {
             .collect()
     }
 
-    /// Runs one user prompt until the model answers without tool calls, a limit is hit, or the stuck detector
-    /// gives up. Dropping the future cancels it.
+    /// Runs one user prompt until the model answers without tool calls, a limit is hit, the stuck detector
+    /// gives up, or `cancel` fires.
+    ///
+    /// Cancel through the token rather than by dropping the future: the token stops the model stream or the
+    /// running tool, records what happened in the history and returns [`StopReason::Cancelled`], so the session
+    /// can take another prompt. A dropped future can leave a tool call without its result in the history.
     pub async fn run(
         &mut self,
         prompt: &str,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
     ) -> Result<TurnReport, CoreError> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(self.config.limits.max_duration_secs);
@@ -130,6 +140,9 @@ impl Session {
         let mut nudged_for_answer = false;
 
         let stop = 'run: loop {
+            if cancel.is_cancelled() {
+                break StopReason::Cancelled;
+            }
             if let Some(limit) = self.exhausted(&limits, turns) {
                 break StopReason::LimitReached {
                     limit: limit.into(),
@@ -151,9 +164,18 @@ impl Session {
             let mut step_usage = Usage::default();
             let mut finish = None;
             let mut timed_out = false;
+            let mut cancelled = false;
             let mut reasoning_chars = 0usize;
             loop {
-                match tokio::time::timeout_at(deadline, stream.next()).await {
+                let next = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                    next = tokio::time::timeout_at(deadline, stream.next()) => next,
+                };
+                match next {
                     Err(_) => {
                         timed_out = true;
                         break;
@@ -188,7 +210,7 @@ impl Session {
                 cost_usd: self.cost_usd(),
             });
 
-            if timed_out {
+            if timed_out || cancelled {
                 // Keep whatever text arrived; drop half-received tool calls (they never ran).
                 if !text.is_empty() {
                     self.messages.push(Message {
@@ -197,8 +219,12 @@ impl Session {
                     });
                     last_text = text;
                 }
-                break StopReason::LimitReached {
-                    limit: "max_duration_secs".into(),
+                break if cancelled {
+                    StopReason::Cancelled
+                } else {
+                    StopReason::LimitReached {
+                        limit: "max_duration_secs".into(),
+                    }
                 };
             }
 
@@ -278,13 +304,36 @@ impl Session {
                 } else {
                     self.tool_calls += 1;
                     calls_this_prompt += 1;
+                    let summary = self.summarize(&name, &input);
                     on_event(AgentEvent::ToolCall {
                         id: id.clone(),
                         name: name.clone(),
                         input: input.clone(),
+                        title: summary.title.clone(),
+                        activity: summary.activity,
+                        locations: self.locations(&summary.paths),
                     });
-                    let (mut output, is_error) =
-                        self.execute(&name, input.clone(), deadline, &limits).await;
+                    let executed = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => None,
+                        r = self.execute(&id, &name, &summary.title, input.clone(), deadline, &limits) => Some(r),
+                    };
+                    let Some((mut output, is_error)) = executed else {
+                        stop_after = Some(StopReason::Cancelled);
+                        let output = "cancelled by the user".to_owned();
+                        on_event(AgentEvent::ToolResult {
+                            id: id.clone(),
+                            name: name.clone(),
+                            is_error: true,
+                            output: output.clone(),
+                        });
+                        results.push(ContentBlock::ToolResult {
+                            tool_use_id: id,
+                            content: output,
+                            is_error: true,
+                        });
+                        continue;
+                    };
                     match stuck.observe(&name, &input) {
                         Verdict::Ok => {}
                         Verdict::Nudge(n) => {
@@ -336,6 +385,10 @@ impl Session {
             }
         };
 
+        if stop == StopReason::Cancelled {
+            self.push_user_text(CANCELLED_NOTE);
+        }
+
         Ok(TurnReport {
             stop,
             text: last_text,
@@ -376,10 +429,28 @@ impl Session {
         None
     }
 
+    fn summarize(&self, name: &str, input: &Value) -> smith_tools::CallSummary {
+        match self.tools.iter().find(|t| t.name() == name) {
+            Some(tool) => tool.summarize(input),
+            None => smith_tools::CallSummary::new(name, smith_tools::Activity::Other),
+        }
+    }
+
+    /// Absolute paths for a call's (model-given) paths; ones outside the workspace are left out.
+    fn locations(&self, paths: &[String]) -> Vec<std::path::PathBuf> {
+        paths
+            .iter()
+            .filter_map(|p| self.workspace.relative(p).ok())
+            .map(|rel| self.workspace.absolute(&rel))
+            .collect()
+    }
+
     /// Runs one tool call through policy, approval, timeout and output truncation.
     async fn execute(
         &self,
+        id: &str,
         name: &str,
+        title: &str,
         input: Value,
         deadline: Instant,
         limits: &Limits,
@@ -400,7 +471,9 @@ impl Session {
             Decision::Deny => return (format!("denied by policy: {}", verdict.reason), true),
             Decision::Ask => {
                 let request = ApprovalRequest {
+                    id: id.to_owned(),
                     tool: name.to_owned(),
+                    title: title.to_owned(),
                     input: input.clone(),
                     reason: verdict.reason.clone(),
                 };

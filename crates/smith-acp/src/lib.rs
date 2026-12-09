@@ -1,2 +1,537 @@
-//! Agent Client Protocol adapter (Phase 2), built on the `agent-client-protocol` crate.
-//! In ACP mode stdout carries protocol frames only; all logs go to stderr or a file.
+//! Agent Client Protocol adapter: serves agent-smith sessions to editors (Zed, Neovim, JetBrains, …) over
+//! ACP v1, JSON-RPC on stdio.
+//!
+//! In ACP mode stdout carries protocol frames only; diagnostics go to stderr.
+//!
+//! Each prompt runs in a task spawned off the connection's dispatch loop, so `session/cancel` and permission
+//! responses keep flowing while the model works. Cancellation goes through the core's
+//! [`CancellationToken`], which leaves the session's history valid for the next prompt.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, Client, ConnectTo, Error, ErrorCode, Stdio};
+use futures_util::future::BoxFuture;
+use smith_core::{
+    Activity, AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, StopReason,
+};
+
+mod prompt;
+
+pub use prompt::prompt_text;
+
+/// Builds sessions for the adapter. The CLI loads config for the session's directory; tests script the model.
+pub trait SessionFactory: Send + Sync + 'static {
+    /// A session working in `cwd` (an absolute path from the client). `approver` asks the client's user.
+    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> anyhow::Result<Session>;
+}
+
+/// Serves ACP on this process's stdin/stdout until the client closes stdin.
+pub async fn serve_stdio(factory: Arc<dyn SessionFactory>) -> Result<(), Error> {
+    ConnectTo::<Client>::connect_to(agent(factory), Stdio::new()).await
+}
+
+/// The ACP agent, ready to connect to any transport (stdio in production, an in-memory client in tests).
+pub fn agent(factory: Arc<dyn SessionFactory>) -> impl ConnectTo<Client> {
+    let shared = Arc::new(Shared::new(factory));
+    let (s1, s2, s3, s4) = (
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+    );
+    Agent
+        .v1()
+        .name("agent-smith")
+        .on_receive_request(
+            async move |req: acp::InitializeRequest,
+                        responder: Responder<acp::InitializeResponse>,
+                        _cx: ConnectionTo<Client>| { s1.initialize(req, responder) },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::NewSessionRequest,
+                        responder: Responder<acp::NewSessionResponse>,
+                        cx: ConnectionTo<Client>| {
+                s2.new_session(req, responder, &cx)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::PromptRequest,
+                        responder: Responder<acp::PromptResponse>,
+                        cx: ConnectionTo<Client>| { s3.prompt(req, responder, &cx) },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |n: acp::CancelNotification, _cx: ConnectionTo<Client>| {
+                s4.cancel(&n.session_id);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn error(code: ErrorCode, message: impl Into<String>) -> Error {
+    Error::new(code, message)
+}
+
+struct Shared {
+    factory: Arc<dyn SessionFactory>,
+    sessions: Mutex<HashMap<Arc<str>, Arc<Slot>>>,
+    /// Session ids are `<process start>-<n>`, so ids from an earlier agent process never collide.
+    id_prefix: String,
+    next_id: AtomicU64,
+    /// The client advertised `session.notices`, so `Notice` updates may be sent.
+    notices: AtomicBool,
+}
+
+struct Slot {
+    session: tokio::sync::Mutex<Session>,
+    /// The latest prompt's number and token; `None` when idle.
+    running: Mutex<Option<(u64, CancellationToken)>>,
+    prompts: AtomicU64,
+}
+
+impl Shared {
+    fn new(factory: Arc<dyn SessionFactory>) -> Self {
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        Self {
+            factory,
+            sessions: Mutex::new(HashMap::new()),
+            id_prefix: format!("{started:x}"),
+            next_id: AtomicU64::new(1),
+            notices: AtomicBool::new(false),
+        }
+    }
+
+    fn slot(&self, id: &acp::SessionId) -> Option<Arc<Slot>> {
+        lock(&self.sessions).get(&id.0).cloned()
+    }
+
+    fn initialize(
+        &self,
+        req: acp::InitializeRequest,
+        responder: Responder<acp::InitializeResponse>,
+    ) -> Result<(), Error> {
+        let notices = req
+            .client_capabilities
+            .session
+            .as_ref()
+            .is_some_and(|s| s.notices.is_some());
+        self.notices.store(notices, Ordering::Relaxed);
+        let capabilities = acp::AgentCapabilities::new()
+            .prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
+        responder.respond(
+            acp::InitializeResponse::new(req.protocol_version)
+                .agent_capabilities(capabilities)
+                .agent_info(
+                    acp::Implementation::new("agent-smith", env!("CARGO_PKG_VERSION"))
+                        .title("Agent Smith".to_owned()),
+                ),
+        )
+    }
+
+    fn new_session(
+        &self,
+        req: acp::NewSessionRequest,
+        responder: Responder<acp::NewSessionResponse>,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        if !req.cwd.is_absolute() {
+            return responder.respond_with_error(error(
+                ErrorCode::INVALID_PARAMS,
+                format!("cwd must be an absolute path, got {}", req.cwd.display()),
+            ));
+        }
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = acp::SessionId::new(format!("{}-{n}", self.id_prefix));
+        let approver = Arc::new(ClientApprover {
+            cx: cx.clone(),
+            session_id: id.clone(),
+            always: Arc::new(Mutex::new(HashSet::new())),
+        });
+        let session = match self.factory.create(&req.cwd, approver) {
+            Ok(session) => session,
+            Err(e) => {
+                return responder.respond_with_error(error(
+                    ErrorCode::INTERNAL_ERROR,
+                    format!("cannot start a session in {}: {e:#}", req.cwd.display()),
+                ));
+            }
+        };
+        lock(&self.sessions).insert(
+            id.0.clone(),
+            Arc::new(Slot {
+                session: tokio::sync::Mutex::new(session),
+                running: Mutex::new(None),
+                prompts: AtomicU64::new(0),
+            }),
+        );
+        responder.respond(acp::NewSessionResponse::new(id.clone()))?;
+        if !req.mcp_servers.is_empty() {
+            let updates = Updates {
+                cx,
+                session_id: &id,
+                notices: self.notices.load(Ordering::Relaxed),
+            };
+            updates.notice(&format!(
+                "{} MCP server(s) from the editor were ignored: MCP support arrives in a later version.",
+                req.mcp_servers.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn prompt(
+        &self,
+        req: acp::PromptRequest,
+        responder: Responder<acp::PromptResponse>,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        let Some(slot) = self.slot(&req.session_id) else {
+            return responder.respond_with_error(error(
+                ErrorCode::INVALID_PARAMS,
+                format!("unknown session {}", req.session_id.0),
+            ));
+        };
+        let text = prompt_text(&req.prompt);
+        if text.trim().is_empty() {
+            return responder.respond_with_error(error(
+                ErrorCode::INVALID_PARAMS,
+                "empty prompt: send at least one text block",
+            ));
+        }
+        // Claimed here, inside the dispatch loop, so a `session/cancel` that follows always finds this token.
+        // A prompt sent right after a cancel (some clients don't wait for the `cancelled` response) queues
+        // behind the cancelled one on the session lock; overlapping a live prompt is an error.
+        let cancel = CancellationToken::new();
+        let number = slot.prompts.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut running = lock(&slot.running);
+            if running.as_ref().is_some_and(|(_, t)| !t.is_cancelled()) {
+                return responder.respond_with_error(error(
+                    ErrorCode::INVALID_REQUEST,
+                    "a prompt is already running in this session",
+                ));
+            }
+            *running = Some((number, cancel.clone()));
+        }
+        let notices = self.notices.load(Ordering::Relaxed);
+        let cx = cx.clone();
+        cx.clone().spawn(async move {
+            // `$/cancel_request` on the prompt request means the same as `session/cancel`.
+            let request_cancelled = responder.cancellation();
+            let on_request_cancel = cancel.clone();
+            let result = tokio::select! {
+                result = run_prompt(&slot, &cx, &req.session_id, &text, &cancel, notices) => result,
+                () = async move {
+                    request_cancelled.cancelled().await;
+                    on_request_cancel.cancel();
+                    std::future::pending::<()>().await;
+                } => unreachable!("never completes"),
+            };
+            {
+                let mut running = lock(&slot.running);
+                if running.as_ref().is_some_and(|(n, _)| *n == number) {
+                    *running = None;
+                }
+            }
+            responder.respond_with_result(result)
+        })
+    }
+
+    fn cancel(&self, id: &acp::SessionId) {
+        if let Some(slot) = self.slot(id)
+            && let Some((_, token)) = lock(&slot.running).as_ref()
+        {
+            token.cancel();
+        }
+    }
+}
+
+async fn run_prompt(
+    slot: &Slot,
+    cx: &ConnectionTo<Client>,
+    session_id: &acp::SessionId,
+    text: &str,
+    cancel: &CancellationToken,
+    notices: bool,
+) -> Result<acp::PromptResponse, Error> {
+    let mut session = slot.session.lock().await;
+    let updates = Updates {
+        cx,
+        session_id,
+        notices,
+    };
+    let report = session
+        .run(text, &mut |event| updates.event(event), cancel)
+        .await
+        .map_err(|e| error(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
+    match &report.stop {
+        StopReason::EndTurn | StopReason::Cancelled => {}
+        StopReason::LimitReached { limit } => {
+            updates.stop_message(&format!("Stopped: the `{limit}` limit was reached."));
+        }
+        StopReason::Stuck { detail } => {
+            updates.stop_message(&format!("Stopped: the agent seems stuck ({detail})."));
+        }
+    }
+    Ok(acp::PromptResponse::new(stop_reason(&report.stop)))
+}
+
+fn stop_reason(stop: &StopReason) -> acp::StopReason {
+    match stop {
+        StopReason::EndTurn | StopReason::Stuck { .. } => acp::StopReason::EndTurn,
+        StopReason::Cancelled => acp::StopReason::Cancelled,
+        StopReason::LimitReached { limit } => match limit.as_str() {
+            "max_turns" | "max_tool_calls" => acp::StopReason::MaxTurnRequests,
+            "max_tokens" => acp::StopReason::MaxTokens,
+            // Time and cost limits have no ACP equivalent; the stop message explains them.
+            _ => acp::StopReason::EndTurn,
+        },
+    }
+}
+
+/// Sends `session/update` notifications for one session.
+struct Updates<'a> {
+    cx: &'a ConnectionTo<Client>,
+    session_id: &'a acp::SessionId,
+    notices: bool,
+}
+
+impl Updates<'_> {
+    fn send(&self, update: acp::SessionUpdate) {
+        let notification = acp::SessionNotification::new(self.session_id.clone(), update);
+        if let Err(e) = self.cx.send_notification(notification) {
+            eprintln!("smith acp: cannot send session update: {e}");
+        }
+    }
+
+    fn event(&self, event: AgentEvent) {
+        let update = match event {
+            AgentEvent::TextDelta { text } => {
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(text_block(text)))
+            }
+            AgentEvent::ReasoningDelta { text } => {
+                acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(text_block(text)))
+            }
+            AgentEvent::ToolCall {
+                id,
+                input,
+                title,
+                activity,
+                locations,
+                ..
+            } => acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new(id, title)
+                    .kind(tool_kind(activity))
+                    .status(acp::ToolCallStatus::InProgress)
+                    .raw_input(input)
+                    .locations(
+                        locations
+                            .into_iter()
+                            .map(acp::ToolCallLocation::new)
+                            .collect(),
+                    ),
+            ),
+            AgentEvent::ToolResult {
+                id,
+                is_error,
+                output,
+                ..
+            } => {
+                let status = if is_error {
+                    acp::ToolCallStatus::Failed
+                } else {
+                    acp::ToolCallStatus::Completed
+                };
+                let content =
+                    acp::ToolCallContent::Content(acp::Content::new(text_block(fenced(&output))));
+                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    id,
+                    acp::ToolCallUpdateFields::new()
+                        .status(status)
+                        .content(vec![content]),
+                ))
+            }
+            AgentEvent::Notice { message } => return self.notice(&message),
+            AgentEvent::TurnStarted { .. } | AgentEvent::Usage { .. } => return,
+        };
+        self.send(update);
+    }
+
+    /// Something the user should know that isn't part of the answer.
+    fn notice(&self, message: &str) {
+        if self.notices {
+            self.send(acp::SessionUpdate::Notice(acp::Notice::new(
+                acp::NoticeSeverity::Info,
+                message,
+            )));
+        } else {
+            self.send(acp::SessionUpdate::AgentThoughtChunk(
+                acp::ContentChunk::new(text_block(format!("[agent-smith] {message}\n"))),
+            ));
+        }
+    }
+
+    /// Why a prompt stopped early. Visible even in clients without notices: it goes into the answer.
+    fn stop_message(&self, message: &str) {
+        if self.notices {
+            self.send(acp::SessionUpdate::Notice(acp::Notice::new(
+                acp::NoticeSeverity::Warning,
+                message,
+            )));
+        } else {
+            self.send(acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new(text_block(format!("\n\n> agent-smith: {message}\n"))),
+            ));
+        }
+    }
+}
+
+fn text_block(text: impl Into<String>) -> acp::ContentBlock {
+    acp::ContentBlock::Text(acp::TextContent::new(text))
+}
+
+fn tool_kind(activity: Activity) -> acp::ToolKind {
+    match activity {
+        Activity::Read => acp::ToolKind::Read,
+        Activity::Search => acp::ToolKind::Search,
+        Activity::Edit => acp::ToolKind::Edit,
+        Activity::Delete => acp::ToolKind::Delete,
+        Activity::Move => acp::ToolKind::Move,
+        Activity::Execute => acp::ToolKind::Execute,
+        Activity::Fetch => acp::ToolKind::Fetch,
+        Activity::Other => acp::ToolKind::Other,
+    }
+}
+
+/// Tool output inside a Markdown code fence longer than any backtick run in it, so clients that render
+/// Markdown show it verbatim.
+fn fenced(output: &str) -> String {
+    let longest = output.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}\n{output}\n{fence}")
+}
+
+const ALLOW_ONCE: &str = "allow_once";
+const ALLOW_ALWAYS: &str = "allow_always";
+const REJECT_ONCE: &str = "reject_once";
+
+/// Asks the client's user with `session/request_permission`. "Always allow" lasts for the session and the
+/// tool, not across sessions: persistent rules belong in policy config.
+struct ClientApprover {
+    cx: ConnectionTo<Client>,
+    session_id: acp::SessionId,
+    always: Arc<Mutex<HashSet<String>>>,
+}
+
+impl std::fmt::Debug for ClientApprover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientApprover")
+            .field("session_id", &self.session_id.0)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Approver for ClientApprover {
+    fn approve(&self, request: ApprovalRequest) -> BoxFuture<'static, bool> {
+        if lock(&self.always).contains(&request.tool) {
+            return Box::pin(async { true });
+        }
+        let (cx, session_id, always) = (
+            self.cx.clone(),
+            self.session_id.clone(),
+            self.always.clone(),
+        );
+        Box::pin(async move {
+            let tool_call = acp::ToolCallUpdate::new(
+                request.id,
+                acp::ToolCallUpdateFields::new()
+                    .title(request.title)
+                    .raw_input(request.input),
+            );
+            let options = vec![
+                acp::PermissionOption::new(
+                    ALLOW_ONCE,
+                    "Allow",
+                    acp::PermissionOptionKind::AllowOnce,
+                ),
+                acp::PermissionOption::new(
+                    ALLOW_ALWAYS,
+                    format!("Always allow {} in this session", request.tool),
+                    acp::PermissionOptionKind::AllowAlways,
+                ),
+                acp::PermissionOption::new(
+                    REJECT_ONCE,
+                    "Reject",
+                    acp::PermissionOptionKind::RejectOnce,
+                ),
+            ];
+            let ask = acp::RequestPermissionRequest::new(session_id, tool_call, options);
+            // Runs in the prompt's spawned task, never in the dispatch loop, so waiting here is safe.
+            let response = match cx.send_request(ask).block_task().await {
+                Ok(response) => response,
+                Err(e) => {
+                    eprintln!("smith acp: permission request failed: {e}");
+                    return false;
+                }
+            };
+            match response.outcome {
+                acp::RequestPermissionOutcome::Selected(selected) => match &*selected.option_id.0 {
+                    ALLOW_ONCE => true,
+                    ALLOW_ALWAYS => {
+                        lock(&always).insert(request.tool);
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fences_are_longer_than_any_backtick_run() {
+        assert_eq!(fenced("plain"), "```\nplain\n```");
+        assert_eq!(fenced("a ```` b"), "`````\na ```` b\n`````");
+    }
+
+    #[test]
+    fn limits_map_to_acp_stop_reasons() {
+        let limit = |l: &str| StopReason::LimitReached { limit: l.into() };
+        assert_eq!(
+            stop_reason(&limit("max_turns")),
+            acp::StopReason::MaxTurnRequests
+        );
+        assert_eq!(
+            stop_reason(&limit("max_tokens")),
+            acp::StopReason::MaxTokens
+        );
+        assert_eq!(
+            stop_reason(&limit("max_cost_usd")),
+            acp::StopReason::EndTurn
+        );
+        assert_eq!(
+            stop_reason(&StopReason::Cancelled),
+            acp::StopReason::Cancelled
+        );
+    }
+}

@@ -9,7 +9,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use smith_policy::ToolKind;
 
-use crate::{Tool, ToolError, ToolResult, Workspace, blocking, clip_line, parse_args, schema_of};
+use crate::{
+    Activity, CallSummary, Tool, ToolError, ToolResult, Workspace, blocking, clip_line, parse_args,
+    schema_of, str_arg,
+};
 
 const MAX_GLOB_RESULTS: usize = 500;
 const DEFAULT_GREP_RESULTS: usize = 200;
@@ -121,6 +124,23 @@ impl Tool for GlobTool {
             Ok(out.join("\n"))
         })
     }
+
+    fn summarize(&self, input: &Value) -> CallSummary {
+        let path = str_arg(input, "path");
+        let pattern = str_arg(input, "pattern").unwrap_or("");
+        CallSummary::new(
+            format!("Find `{pattern}`{}", in_path(path)),
+            Activity::Search,
+        )
+        .path(path)
+    }
+}
+
+fn in_path(path: Option<&str>) -> String {
+    match path.map(str::trim) {
+        Some(p) if !p.is_empty() && p != "." => format!(" in {p}"),
+        _ => String::new(),
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -161,6 +181,19 @@ impl Tool for GrepTool {
     fn call(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult> {
         let args = parse_args::<GrepArgs>(input);
         blocking(move || grep(&ws, args?))
+    }
+
+    fn summarize(&self, input: &Value) -> CallSummary {
+        let path = str_arg(input, "path");
+        let pattern = str_arg(input, "pattern").unwrap_or("");
+        let filter = str_arg(input, "glob")
+            .map(|g| format!(" ({g})"))
+            .unwrap_or_default();
+        CallSummary::new(
+            format!("Search `{pattern}`{}{filter}", in_path(path)),
+            Activity::Search,
+        )
+        .path(path)
     }
 }
 

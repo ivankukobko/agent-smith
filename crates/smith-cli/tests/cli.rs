@@ -85,7 +85,11 @@ fn schema_is_json_and_unimplemented_commands_exit_2() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).expect("json");
     assert_eq!(v["title"], "agent-smith config.toml");
     assert_eq!(
-        smith(tmp.path(), tmp.path(), &["acp"]).status.code(),
+        smith(tmp.path(), tmp.path(), &["doctor"]).status.code(),
         Some(2)
     );
+    // `acp` with stdin closed: a clean exit, and nothing but protocol on stdout (here: nothing).
+    let o = smith(tmp.path(), tmp.path(), &["acp"]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
 }

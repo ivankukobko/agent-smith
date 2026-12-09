@@ -8,7 +8,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustStore};
 
+mod acp;
 mod exec;
+mod setup;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -52,7 +54,10 @@ enum Command {
         json: bool,
         prompt: Vec<String>,
     },
-    /// Serve the Agent Client Protocol over stdio for editors (Phase 2).
+    /// Serve the Agent Client Protocol (v1) on stdio, for editors such as Zed and Neovim.
+    ///
+    /// The editor starts this process and talks JSON-RPC over stdin/stdout. Each editor session loads config
+    /// for its own directory.
     Acp,
     /// Diagnose config, keys, sandbox support and MCP servers (Phase 1+).
     Doctor,
@@ -97,8 +102,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             approval: cli.approval,
         },
     );
-    if let Some(Command::Exec { json, prompt }) = cli.command {
-        return exec::run(&opts, prompt, json);
+    // These two own stdout (the answer, or ACP frames), so they run before it's locked below.
+    match cli.command {
+        Some(Command::Exec { json, prompt }) => return exec::run(&opts, prompt, json),
+        Some(Command::Acp) => return acp::run(&opts),
+        _ => {}
     }
     let mut out = io::stdout().lock();
 
@@ -142,8 +150,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             show_config(&mut out, &loaded)?;
         }
         Some(Command::Trust { revoke }) => trust(&mut out, &opts, revoke)?,
-        Some(Command::Exec { .. }) => unreachable!("handled above"),
-        Some(Command::Acp) => return not_yet("acp", 2),
+        Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
         Some(Command::Doctor) => return not_yet("doctor", 1),
         Some(Command::Mcp) => return not_yet("mcp", 4),
         None => return not_yet("the interactive TUI", 5),

@@ -6,7 +6,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use smith_policy::ToolKind;
 
-use crate::{Tool, ToolError, ToolResult, Workspace, blocking, clip_line, parse_args, schema_of};
+use crate::{
+    Activity, CallSummary, Tool, ToolError, ToolResult, Workspace, blocking, clip_line, parse_args,
+    schema_of, str_arg,
+};
 
 const DEFAULT_LIMIT: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
@@ -45,6 +48,24 @@ impl Tool for ReadFile {
     fn call(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult> {
         let args = parse_args::<Args>(input);
         blocking(move || read_file(&ws, args?))
+    }
+
+    fn summarize(&self, input: &Value) -> CallSummary {
+        let path = str_arg(input, "path");
+        let lines = match (
+            input.get("offset").and_then(Value::as_u64),
+            input.get("limit").and_then(Value::as_u64),
+        ) {
+            (Some(o), Some(l)) => format!(" (lines {o}-{})", o + l.saturating_sub(1)),
+            (Some(o), None) => format!(" (from line {o})"),
+            (None, Some(l)) => format!(" (first {l} lines)"),
+            (None, None) => String::new(),
+        };
+        CallSummary::new(
+            format!("Read {}{lines}", path.unwrap_or("file")),
+            Activity::Read,
+        )
+        .path(path)
     }
 }
 

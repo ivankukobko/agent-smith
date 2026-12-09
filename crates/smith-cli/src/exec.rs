@@ -3,76 +3,22 @@
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::json;
-use smith_config::{Config, LoadOptions};
-use smith_core::{
-    AgentEvent, DenyApprovals, Price, Session, SessionConfig, StopReason, TurnReport,
-};
-use smith_policy::Policy;
-use smith_providers::{HttpOptions, build_provider};
-use smith_tools::Workspace;
+use smith_config::LoadOptions;
+use smith_core::{AgentEvent, CancellationToken, DenyApprovals, StopReason, TurnReport};
 
-const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
+use crate::setup::{Built, build_session};
 
 pub(crate) fn run(opts: &LoadOptions, prompt: Vec<String>, json: bool) -> Result<ExitCode> {
     let prompt = read_prompt(prompt)?;
-    let loaded = smith_config::load(opts)?;
-    let config = loaded.config;
-
-    let (provider_name, model) = split_model(&config)?;
-    let provider_cfg = config
-        .providers
-        .get(provider_name)
-        .ok_or_else(|| anyhow!("provider {provider_name:?} is not configured"))?;
-    let http = HttpOptions {
-        idle_timeout: Duration::from_secs(config.limits.max_duration_secs.min(600)),
-        ..HttpOptions::default()
-    };
-    let provider = build_provider(
-        provider_name,
-        provider_cfg,
-        http,
-        smith_config::SecretRef::resolve,
-    )?;
-    let model_info = provider_cfg.models.get(model);
-    let price = model_info.and_then(|m| match (m.input_usd_per_mtok, m.output_usd_per_mtok) {
-        (Some(i), Some(o)) => Some(Price {
-            input_usd_per_mtok: i,
-            output_usd_per_mtok: o,
-        }),
-        _ => None,
-    });
-    let max_output_tokens = model_info
-        .and_then(|m| m.max_output_tokens)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-
-    let root = smith_core::find_workspace_root(&opts.cwd);
-    let policy = Policy::new(&config, smith_policy::home_dir().as_deref())?;
-    let workspace = Workspace::open(&root, policy.paths().clone())
-        .with_context(|| format!("opening workspace {}", root.display()))?;
-    let tools = smith_tools::read_only_tools();
-    let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-    let system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
-
-    let session_config = SessionConfig {
-        model: model.to_owned(),
-        system_prompt,
-        limits: config.limits.clone(),
-        max_output_tokens,
-        price,
-    };
-    let mut session = Session::new(
-        provider,
-        tools,
-        Arc::new(workspace),
-        Arc::new(policy),
-        Arc::new(DenyApprovals),
-        session_config,
-    );
+    let Built {
+        mut session,
+        model,
+        approval,
+        root,
+    } = build_session(opts, Arc::new(DenyApprovals))?;
 
     let mut printer = Printer {
         json,
@@ -81,35 +27,25 @@ pub(crate) fn run(opts: &LoadOptions, prompt: Vec<String>, json: bool) -> Result
     };
     if !json {
         printer.status(&format!(
-            "smith · {provider_name}/{model} · {} · {}",
-            config.approval,
+            "smith · {model} · {approval} · {}",
             root.display()
         ));
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let started = std::time::Instant::now();
-    let outcome = {
+    let report = {
         let mut on_event = |e: AgentEvent| printer.event(&e);
         runtime.block_on(async {
-            tokio::select! {
-                r = session.run(&prompt, &mut on_event) => Some(r),
-                _ = tokio::signal::ctrl_c() => None,
-            }
-        })
-    };
-    let report = match outcome {
-        Some(result) => result?,
-        None => TurnReport {
-            stop: StopReason::Cancelled,
-            text: String::new(),
-            turns: 0,
-            tool_calls: 0,
-            usage: session.usage(),
-            cost_usd: session.cost_usd(),
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        },
+            let cancel = CancellationToken::new();
+            let on_ctrl_c = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    on_ctrl_c.cancel();
+                }
+            });
+            session.run(&prompt, &mut on_event, &cancel).await
+        })?
     };
     printer.finish(&report)?;
     Ok(ExitCode::from(match report.stop {
@@ -136,17 +72,6 @@ fn read_prompt(args: Vec<String>) -> Result<String> {
         bail!("empty prompt on stdin");
     }
     Ok(s)
-}
-
-fn split_model(config: &Config) -> Result<(&str, &str)> {
-    let model_ref = config.default_model.as_deref().ok_or_else(|| {
-        anyhow!(
-            "no model selected: set default_model in config.toml or pass --model <provider>/<model>"
-        )
-    })?;
-    model_ref
-        .split_once('/')
-        .ok_or_else(|| anyhow!("model {model_ref:?} must look like <provider>/<model>"))
 }
 
 struct Printer {
@@ -186,7 +111,7 @@ impl Printer {
                 let _ = out.flush();
                 self.wrote_text = true;
             }
-            AgentEvent::ToolCall { name, input, .. } => self.status(&format!("{name} {input}")),
+            AgentEvent::ToolCall { title, .. } => self.status(title),
             AgentEvent::ToolResult {
                 is_error: true,
                 output,

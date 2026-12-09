@@ -1,8 +1,12 @@
 //! Agent loop, sessions, limits and stuck detection.
 //!
-//! The core never touches a terminal; frontends observe it through [`AgentEvent`]s (and, from Phase 2, ACP).
+//! The core never touches a terminal; frontends observe it through [`AgentEvent`]s and cancel it through a
+//! [`CancellationToken`].
 
 use std::path::{Path, PathBuf};
+
+pub use smith_tools::Activity;
+pub use tokio_util::sync::CancellationToken;
 
 use futures_util::future::BoxFuture;
 use serde::Serialize;
@@ -59,6 +63,11 @@ pub enum AgentEvent {
         id: String,
         name: String,
         input: Value,
+        /// Human-readable summary, e.g. "Read src/main.rs".
+        title: String,
+        activity: Activity,
+        /// Absolute paths inside the workspace that the call touches.
+        locations: Vec<PathBuf>,
     },
     ToolResult {
         id: String,
@@ -99,7 +108,10 @@ pub enum CoreError {
 /// A request to approve one tool call.
 #[derive(Debug, Clone, Serialize)]
 pub struct ApprovalRequest {
+    /// The tool call's id, as in [`AgentEvent::ToolCall`].
+    pub id: String,
     pub tool: String,
+    pub title: String,
     pub input: Value,
     pub reason: String,
 }

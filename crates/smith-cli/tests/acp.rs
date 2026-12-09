@@ -1,0 +1,145 @@
+//! `smith acp` end to end: the real binary speaking JSON-RPC on stdio, against a fake model server.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use smith_testkit::{FakeServer, Reply};
+
+const TOOL_CALL: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
+const ANSWER: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"The answer is 42.\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
+
+struct Agent {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    /// Every frame the agent wrote, in order.
+    frames: Vec<Value>,
+}
+
+impl Agent {
+    fn send(&mut self, frame: Value) {
+        writeln!(self.stdin, "{frame}").expect("write frame");
+        self.stdin.flush().expect("flush");
+    }
+
+    /// Reads frames until the response to `id`; every stdout line must be a JSON-RPC 2.0 message.
+    fn response(&mut self, id: i64) -> Value {
+        loop {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).expect("read stdout");
+            assert!(
+                n > 0,
+                "agent closed stdout; frames so far: {:#?}",
+                self.frames
+            );
+            let frame: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line:?}"));
+            assert_eq!(frame["jsonrpc"], "2.0", "{frame}");
+            self.frames.push(frame.clone());
+            if frame["id"] == json!(id) && frame.get("method").is_none() {
+                return frame;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_session_over_stdio() {
+    let server = FakeServer::start(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(work.join("README.md"), "The answer is 42.\n").expect("write");
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "default_model = \"fake/test-model\"\n[providers.fake]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\n",
+            server.url
+        ),
+    )
+    .expect("write");
+    let work: PathBuf = work.canonicalize().expect("canonicalize");
+
+    let run = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_smith"))
+            .arg("acp")
+            // The process cwd is irrelevant: each session names its own directory.
+            .current_dir(tmp.path())
+            .env("AGENT_SMITH_CONFIG_DIR", &user)
+            .env_remove("AGENT_SMITH_MODEL")
+            .env_remove("AGENT_SMITH_APPROVAL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn smith acp");
+        let mut agent = Agent {
+            stdin: child.stdin.take().expect("stdin"),
+            stdout: BufReader::new(child.stdout.take().expect("stdout")),
+            child,
+            frames: Vec::new(),
+        };
+
+        agent.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+        let init = agent.response(1);
+        assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
+        assert_eq!(init["result"]["agentInfo"]["name"], "agent-smith", "{init}");
+
+        agent.send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": work, "mcpServers": []}}));
+        let session = agent.response(2);
+        let id = session["result"]["sessionId"].clone();
+        assert!(id.is_string(), "{session}");
+
+        agent.send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": id, "prompt": [{"type": "text", "text": "what is the answer?"}]}}));
+        let done = agent.response(3);
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+
+        let updates: Vec<&Value> = agent
+            .frames
+            .iter()
+            .filter(|f| f["method"] == "session/update")
+            .map(|f| &f["params"]["update"])
+            .collect();
+        let kinds: Vec<&str> = updates
+            .iter()
+            .filter_map(|u| u["sessionUpdate"].as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["tool_call", "tool_call_update", "agent_message_chunk"],
+            "{updates:#?}"
+        );
+        assert_eq!(updates[0]["title"], "Read README.md");
+        assert_eq!(updates[0]["kind"], "read");
+        assert_eq!(updates[1]["status"], "completed");
+        assert_eq!(updates[2]["content"]["text"], "The answer is 42.");
+
+        // Closing stdin ends the agent cleanly.
+        drop(agent.stdin);
+        let out = agent.child.wait_with_output().expect("wait");
+        assert!(out.status.success(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("new session · fake/test-model"), "{stderr}");
+    });
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("timed out")
+        .expect("test thread");
+}

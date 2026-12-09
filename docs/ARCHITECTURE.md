@@ -46,13 +46,13 @@ Rules that hold the shape together:
 | Crate             | Responsibility                                                                     | Phase |
 |-------------------|------------------------------------------------------------------------------------|-------|
 | `smith-config`    | TOML loading, layering, validation, JSON Schema, secret refs, workspace trust      | 0 ✅  |
-| `smith-cli`       | the `smith` binary: `config`, `trust`, `exec`; later `acp`, `doctor`, `mcp`, TUI      | 0–1 ✅ |
+| `smith-cli`       | the `smith` binary: `config`, `trust`, `exec`, `acp`; later `doctor`, `mcp`, TUI      | 0–2 ✅ |
 | `smith-providers` | `LlmProvider` trait (streaming); Anthropic Messages, OpenAI Chat Completions (OpenAI, Gemini, Ollama, LM Studio, llama.cpp, vLLM); scripted mock | 1 ✅ |
 | `smith-core`      | agent loop, sessions, limits, stuck detection, system prompt + `AGENTS.md`          | 1 ✅ |
 | `smith-tools`     | `read_file` / `glob` / `grep` via `cap-std` (Phase 1); edit / write / shell (Phase 3) | 1 ✅, 3 |
 | `smith-policy`    | approval modes × tool kinds, argv allow/ask/deny rules, path deny globs             | 1 ✅, 3 |
 | `smith-testkit`   | fake HTTP/SSE server for provider tests (dev only)                                  | 1 ✅ |
-| `smith-acp`       | ACP agent adapter (`agent-client-protocol` crate)                                  | 2 |
+| `smith-acp`       | ACP v1 agent adapter (`agent-client-protocol` crate): sessions, updates, permissions, cancel | 2 ✅ |
 | `smith-sandbox`   | per-OS backends + container backend; env scrubbing; resource limits; process-tree kill | 3 |
 | `smith-mcp`       | MCP client (`rmcp`): stdio + streamable HTTP, sandboxed servers, tool pinning       | 4 |
 | `smith-tui`       | `ratatui` client speaking ACP                                                      | 5 |
@@ -71,7 +71,18 @@ Rules that hold the shape together:
   don't resolve yet; cost is tracked only for models with prices in config (no built-in price table); the replay
   fixtures are hand-written from the documented wire formats, not yet recorded from live APIs; no OpenAI
   Responses API (Chat Completions only).
-- **Phase 2 — ACP:** `smith acp`, permission requests over ACP, client-provided MCP servers; verified in Zed and Neovim.
+- **Phase 2 — ACP:** `smith acp`, permission requests over ACP. *(done)*
+  Stable ACP v1 via the official `agent-client-protocol` crate (5.x). Each prompt runs in a task off the dispatch
+  loop; cancellation is cooperative (the core's `CancellationToken`), records results for interrupted tool calls
+  and a "cancelled" note, so the session continues with a valid history. Tool calls carry a title, kind and
+  locations (`Tool::summarize`). Verified end to end with CodeCompanion's ACP client (headless Neovim) against
+  Ollama, and in CI by driving `smith acp` over pipes and by an in-process client.
+  Known gaps, carried forward: MCP servers sent by the client are ignored with a notice (Phase 4); no
+  `session/load`/resume, modes or model selection; no images; the client's `fs/*` and `terminal/*` capabilities
+  aren't used yet (they matter once the agent edits and runs commands, Phase 3); not yet tried in Zed itself.
+  Found along the way: the ACP crates turn on serde_json's `preserve_order` for the whole build, so nothing may
+  rely on sorted JSON keys (the stuck detector now canonicalizes); and the largest practical limit for local
+  models is the context window (no tracking or compaction yet), which should come early in Phase 3.
 - **Phase 3 — acting safely:** edit/write/shell inside the Linux and macOS sandboxes, network off by default, env scrubbing,
   checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals + Job objects.
 - **Phase 4 — MCP:** stdio + HTTP, sandboxed servers, namespaced tools, description pinning, output caps, lazy tool loading.

@@ -144,10 +144,7 @@ async fn exec_text_mode_prints_answer_on_stdout_and_status_on_stderr() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("fake/test-model"), "{stderr}");
-    assert!(
-        stderr.contains("read_file {\"path\":\"README.md\"}"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("· Read README.md"), "{stderr}");
     assert!(
         stderr.contains("finished · 2 turns · 1 tool calls"),
         "{stderr}"
