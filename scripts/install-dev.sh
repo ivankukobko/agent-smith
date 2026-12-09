@@ -13,6 +13,10 @@ image="${AGENT_SMITH_IMAGE:-agent-smith}"
 config_dir="${AGENT_SMITH_DOCKER_CONFIG:-$HOME/.config/agent-smith-docker}"
 bin_dir="${AGENT_SMITH_BIN_DIR:-$HOME/.local/bin}"
 ollama_url="${OLLAMA_HOST_URL:-http://localhost:11434}"
+ollama_url="${ollama_url%/}"
+# The same server as seen from inside the container: a loopback host becomes host.docker.internal.
+container_ollama_url="$(printf '%s' "$ollama_url" \
+  | sed -E 's#^(https?://)(localhost|127\.0\.0\.1|\[::1\])([:/]|$)#\1host.docker.internal\3#')"
 model=""
 
 while [ $# -gt 0 ]; do
@@ -57,7 +61,7 @@ else
     echo
     echo "# Inside the container, the host's Ollama is host.docker.internal, not localhost."
     echo "[providers.ollama]"
-    echo "base_url = \"http://host.docker.internal:11434/v1\""
+    echo "base_url = \"$container_ollama_url/v1\""
   } > "$config"
   echo "wrote $config${model:+ (default_model = $model)}"
 fi

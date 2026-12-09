@@ -102,7 +102,8 @@ docker compose up -d ollama   # local model server for live smoke tests
 
 `scripts/install-dev.sh` builds the runtime image (`agent-smith`, the `runtime` stage of the same Dockerfile) and
 installs the `smith` wrapper; see [Quick start](#quick-start). Overrides: `AGENT_SMITH_IMAGE`,
-`AGENT_SMITH_DOCKER_CONFIG`, `AGENT_SMITH_BIN_DIR`, `OLLAMA_HOST_URL`.
+`AGENT_SMITH_DOCKER_CONFIG`, `AGENT_SMITH_BIN_DIR`, `OLLAMA_HOST_URL` (default `http://localhost:11434`; used to
+list models and, with `localhost` swapped for `host.docker.internal`, as the container's Ollama endpoint).
 
 On macOS, Docker has no Metal GPU access, so Ollama in the container is CPU-only. For real use, run Ollama natively.
 
