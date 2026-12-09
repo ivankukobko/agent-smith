@@ -75,6 +75,7 @@ impl SessionFactory for Factory {
                 system_prompt: "sys".into(),
                 limits: Limits::default(),
                 max_output_tokens: 1000,
+                context_window: None,
                 price: None,
             },
         )

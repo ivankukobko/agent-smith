@@ -300,9 +300,12 @@ async fn grep_finds_lines_and_skips_ignored_denied_and_binary() {
     .await
     .expect("grep");
     assert!(
-        out.ends_with("(47 more matches not shown; narrow the search)"),
+        out.ends_with(
+            "(stopped after 3 matches; there are more. Narrow the pattern, path or glob)"
+        ),
         "{out}"
     );
+    assert_eq!(out.lines().count(), 4, "{out}");
     assert!(matches!(
         run(&GrepTool, &f.ws, json!({"pattern": "KEY", "path": ".env"})).await,
         Err(ToolError::Denied(_))

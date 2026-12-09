@@ -67,7 +67,7 @@ Rules that hold the shape together:
   `delta.reasoning` / `reasoning_content` is now decoded (shown to frontends, not sent back), and a response with
   neither an answer nor a tool call gets one "answer now" nudge before the prompt ends.
   Known gaps, carried forward: reasoning isn't round-tripped to the model (Anthropic extended thinking isn't
-  requested); no context-window tracking or compaction yet (a server with a small context silently truncates); `keyring:` references
+  requested); `keyring:` references
   don't resolve yet; cost is tracked only for models with prices in config (no built-in price table); the replay
   fixtures are hand-written from the documented wire formats, not yet recorded from live APIs; no OpenAI
   Responses API (Chat Completions only).
@@ -82,7 +82,16 @@ Rules that hold the shape together:
   aren't used yet (they matter once the agent edits and runs commands, Phase 3); not yet tried in Zed itself.
   Found along the way: the ACP crates turn on serde_json's `preserve_order` for the whole build, so nothing may
   rely on sorted JSON keys (the stuck detector now canonicalizes); and the largest practical limit for local
-  models is the context window (no tracking or compaction yet), which should come early in Phase 3.
+  models is the context window.
+- **Context window (between Phases 2 and 3):** *(done)* every request is estimated before it is sent (bytes,
+  calibrated by the provider's reported input tokens) against `context_window` minus room for the answer. Tool
+  output is capped relative to the window; when a request would not fit, the oldest tool results are replaced
+  with a note (then long old texts are shortened), aiming at 75% of the budget so the next turns don't trim again
+  and defeat the prompt cache; if it still won't fit, the prompt stops with `context_window` (a prompt that never
+  got sent is taken back). Measured on Ollama: it reports full prompt sizes even on cache hits, accepts prompts
+  over its window without error, and processes ~120 prompt tokens a second on a 9B model, which is why trimming
+  is mechanical rather than a summarizing model call. Later: summarizing compaction for hosted models, asking
+  Ollama for the window (`/api/ps`) instead of configuring it, and showing context use in frontends.
 - **Phase 3 — acting safely:** edit/write/shell inside the Linux and macOS sandboxes, network off by default, env scrubbing,
   checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals + Job objects.
   Settle first (from the 2026-12-09 review):
@@ -94,8 +103,6 @@ Rules that hold the shape together:
   - argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git", "push",
     "--force"]]`: keep rules at program + subcommand level and rely on the sandbox, or add flag-aware matching;
   - write paths resolved through symlinks before the deny check, like reads now are;
-  - a timeout on waiting for response headers (only the stream is timed out today), and a `grep` that stops
-    once it has enough matches.
 - **Phase 4 — MCP:** stdio + HTTP, sandboxed servers, namespaced tools, description pinning, output caps, lazy tool loading.
 - **Phase 5 — TUI.**
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,

@@ -218,9 +218,10 @@ fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
         _ => candidate_files(ws, args.path.as_deref(), filter.as_ref())?,
     };
 
+    // Stops at the first match past `max`: counting every match would mean reading the whole tree.
     let mut out = Vec::new();
-    let mut total = 0usize;
-    for rel in &files {
+    let mut more = false;
+    'files: for rel in &files {
         // Unreadable, binary and oversized files are skipped silently: grep is best-effort over a tree.
         let Ok(text) = ws.read_text(rel) else {
             continue;
@@ -228,24 +229,24 @@ fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
         let shown = Workspace::display(rel);
         for (i, line) in text.lines().enumerate() {
             if regex.is_match(line) {
-                total += 1;
-                if out.len() < max {
-                    out.push(format!(
-                        "{shown}:{}: {}",
-                        i + 1,
-                        clip_line(line.trim_end(), MAX_MATCH_LINE_CHARS)
-                    ));
+                if out.len() == max {
+                    more = true;
+                    break 'files;
                 }
+                out.push(format!(
+                    "{shown}:{}: {}",
+                    i + 1,
+                    clip_line(line.trim_end(), MAX_MATCH_LINE_CHARS)
+                ));
             }
         }
     }
     if out.is_empty() {
         return Ok(format!("No matches in {} files.", files.len()));
     }
-    if total > out.len() {
+    if more {
         out.push(format!(
-            "({} more matches not shown; narrow the search)",
-            total - out.len()
+            "(stopped after {max} matches; there are more. Narrow the pattern, path or glob)"
         ));
     }
     Ok(out.join("\n"))

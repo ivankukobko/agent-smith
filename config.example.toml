@@ -15,6 +15,8 @@ kind = "openai-compatible"
 base_url = "http://localhost:11434/v1"
 
 [providers.ollama.models.qwen3-coder]
+# The window the *server* runs the model with (`ollama ps` shows it; set OLLAMA_CONTEXT_LENGTH to change it), not
+# the model's maximum. Too high and Ollama silently drops the start of long conversations.
 context_window = 32768
 supports_tools = true
 

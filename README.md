@@ -48,7 +48,18 @@ echo "list the public API of crates/smith-config" | smith exec --json   # JSON l
 
 Local models need room: Ollama loads models with a small context window by default (4096 tokens), and an agent
 fills that in a few tool calls. Start Ollama with a bigger one, e.g. `OLLAMA_CONTEXT_LENGTH=32768 ollama serve`
-(or set it in the Ollama app's settings).
+(or set it in the Ollama app's settings), and tell agent-smith what it is:
+
+```toml
+[providers.ollama.models."qwen3-coder"]
+context_window = 32768   # what `ollama ps` shows under CONTEXT, not the model's maximum
+```
+
+agent-smith keeps every request inside that window: it caps large tool output, and when the conversation grows too
+long it replaces the oldest tool output with a short note (the model can call the tool again), telling you when it
+does. If even that is not enough, the prompt stops with the `context_window` limit. Without a configured
+`context_window` it assumes 32768 for OpenAI-compatible servers. Too high a value is the dangerous direction:
+Ollama does not reject an oversized prompt, it silently drops the start of the conversation, question included.
 
 `smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
 `3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C).

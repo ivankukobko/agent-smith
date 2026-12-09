@@ -12,6 +12,7 @@ use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
 
+mod context;
 mod prompt;
 mod session;
 mod stuck;

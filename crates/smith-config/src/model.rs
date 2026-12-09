@@ -119,6 +119,19 @@ impl FromStr for ApprovalMode {
     }
 }
 
+impl ProviderKind {
+    /// Context window assumed when a model's `context_window` isn't configured. Conservative for hosted models;
+    /// for local servers a common setting, since the real one depends on how the server was started.
+    pub fn default_context_window(self) -> u64 {
+        match self {
+            ProviderKind::Anthropic => 200_000,
+            ProviderKind::Openai => 128_000,
+            ProviderKind::Gemini => 1_000_000,
+            ProviderKind::OpenaiCompatible => 32_768,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
@@ -147,6 +160,9 @@ pub struct ProviderConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelInfo {
+    /// Tokens the model takes in, input and output together. For a local server this is what the *server* runs
+    /// the model with (Ollama: `OLLAMA_CONTEXT_LENGTH` or `num_ctx`; `ollama ps` shows it), not the model's
+    /// maximum. Default: 200000 for Anthropic, 128000 for OpenAI, 1000000 for Gemini, 32768 otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

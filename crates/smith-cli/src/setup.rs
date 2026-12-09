@@ -53,6 +53,9 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
         }),
         _ => None,
     });
+    let context_window = model_info
+        .and_then(|m| m.context_window)
+        .unwrap_or_else(|| provider_cfg.kind.default_context_window());
     let max_output_tokens = model_info
         .and_then(|m| m.max_output_tokens)
         .and_then(|n| u32::try_from(n).ok())
@@ -77,6 +80,7 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
             system_prompt,
             limits: config.limits.clone(),
             max_output_tokens,
+            context_window: Some(context_window),
             price,
         },
     );

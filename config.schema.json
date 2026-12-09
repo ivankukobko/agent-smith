@@ -191,6 +191,7 @@
       "type": "object",
       "properties": {
         "context_window": {
+          "description": "Tokens the model takes in, input and output together. For a local server this is what the *server* runs\nthe model with (Ollama: `OLLAMA_CONTEXT_LENGTH` or `num_ctx`; `ollama ps` shows it), not the model's\nmaximum. Default: 200000 for Anthropic, 128000 for OpenAI, 1000000 for Gemini, 32768 otherwise.",
           "type": [
             "integer",
             "null"

@@ -17,6 +17,8 @@ pub struct Reply {
     pub body: String,
     /// Write the body in pieces of this many bytes, to exercise stream reassembly.
     pub chunk: Option<usize>,
+    /// Wait this long before sending anything, to simulate a server that accepts the request and goes quiet.
+    pub delay: Option<Duration>,
 }
 
 impl Reply {
@@ -27,6 +29,7 @@ impl Reply {
             headers: vec![("content-type".into(), "text/event-stream".into())],
             body: body.to_owned(),
             chunk: Some(7),
+            delay: None,
         }
     }
 
@@ -36,7 +39,13 @@ impl Reply {
             headers: vec![("content-type".into(), "application/json".into())],
             body: body.to_owned(),
             chunk: None,
+            delay: None,
         }
+    }
+
+    pub fn delayed(mut self, delay: Duration) -> Self {
+        self.delay = Some(delay);
+        self
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
@@ -105,6 +114,9 @@ impl FakeServer {
                     // Record before replying, so a test that has seen the response also sees the request.
                     if let Ok(mut r) = recorded.lock() {
                         r.push(req);
+                    }
+                    if let Some(delay) = reply.delay {
+                        tokio::time::sleep(delay).await;
                     }
                     write_reply(socket, reply).await;
                 });

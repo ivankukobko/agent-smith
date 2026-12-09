@@ -431,3 +431,44 @@ async fn openai_reasoning_fields_are_decoded() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_server_that_never_answers_times_out_without_retrying() {
+    let server = FakeServer::start(vec![
+        Reply::sse("data: [DONE]\n\n").delayed(std::time::Duration::from_secs(5)),
+    ])
+    .await
+    .expect("server");
+    let cfg = ProviderConfig {
+        kind: ProviderKind::OpenaiCompatible,
+        base_url: Some(server.url.clone()),
+        api_key: None,
+        models: Default::default(),
+    };
+    let opts = HttpOptions {
+        idle_timeout: std::time::Duration::from_millis(300),
+        max_retries: 2,
+        ..HttpOptions::default()
+    };
+    let p = build_provider("p", &cfg, opts, key).expect("provider");
+    let started = std::time::Instant::now();
+    let events = collect(p.stream(request())).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    match &events[..] {
+        [Err(ProviderError::Network(msg))] => assert!(msg.contains("no response"), "{msg}"),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(server.requests().len(), 1, "not retried");
+}
+
+#[tokio::test]
+async fn a_huge_error_body_is_cut() {
+    let server = FakeServer::start(vec![Reply::status(400, &"e".repeat(1_000_000))])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::OpenaiCompatible, &server.url, false);
+    match &collect(p.stream(request())).await[..] {
+        [Err(ProviderError::Http { body, .. })] => assert!(body.len() < 2100, "{}", body.len()),
+        other => panic!("unexpected {other:?}"),
+    }
+}

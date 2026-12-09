@@ -56,6 +56,7 @@ fn session_with(
         system_prompt: "sys".into(),
         limits,
         max_output_tokens: 1000,
+        context_window: None,
         price,
     };
     Session::new(
@@ -789,4 +790,124 @@ async fn tool_call_events_carry_a_summary_and_locations() {
             ),
         ]
     );
+}
+
+/// A session whose model has a small context window (6000 tokens: ~16 KB of input with the default estimate).
+fn windowed(fx: &Fx, provider: Arc<ScriptedProvider>) -> Session {
+    let cfg = SessionConfig {
+        model: "m".into(),
+        system_prompt: "sys".into(),
+        limits: Limits::default(),
+        max_output_tokens: 1000,
+        context_window: Some(6000),
+        price: None,
+    };
+    Session::new(
+        provider,
+        smith_tools::read_only_tools(),
+        fx.ws.clone(),
+        fx.policy.clone(),
+        Arc::new(DenyApprovals),
+        cfg,
+    )
+}
+
+fn write_lines(fx: &Fx, name: &str, lines: usize) {
+    let text: String = (1..=lines)
+        .map(|i| format!("{name} line {i:04} {}\n", "-".repeat(40)))
+        .collect();
+    fs::write(fx.ws.root().join(name), text).expect("write");
+}
+
+fn result_text(block: &ContentBlock) -> Option<&str> {
+    match block {
+        ContentBlock::ToolResult { content, .. } => Some(content),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn old_tool_output_is_elided_to_fit_the_window() {
+    let fx = fixture(ApprovalMode::Ask);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write_lines(&fx, name, 100);
+    }
+    let read = |id: &str, path: &str| Step::tool(id, "read_file", json!({"path": path}));
+    let p = Arc::new(ScriptedProvider::new([
+        read("c1", "a.txt"),
+        read("c2", "b.txt"),
+        read("c3", "c.txt"),
+        Step::text("done"),
+    ]));
+    let mut s = windowed(&fx, p.clone());
+    let (report, events) = run(&mut s, "the question").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    assert_eq!(report.text, "done");
+    assert!(
+        events.iter().any(|e| matches!(e,
+            AgentEvent::Notice { message } if message.contains("elided") && message.contains("context window"))),
+        "{events:?}"
+    );
+
+    let last = &p.requests()[3].messages;
+    assert_eq!(
+        last[0].text(),
+        "the question",
+        "the question is never dropped"
+    );
+    let results: Vec<&str> = last
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(result_text)
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert!(results[0].contains("output elided"), "{}", results[0]);
+    assert!(
+        results[2].contains("c.txt line 0100"),
+        "the newest output stays"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_that_cannot_fit_stops_before_sending_and_is_taken_back() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([Step::text("hello")]));
+    let mut s = windowed(&fx, p.clone());
+    let (report, events) = run(&mut s, &"q".repeat(30_000)).await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "context_window".into()
+        }
+    );
+    assert!(p.requests().is_empty(), "nothing sent");
+    assert!(s.messages().is_empty(), "the prompt was taken back");
+    assert!(
+        events.iter().any(|e| matches!(e,
+            AgentEvent::Notice { message } if message.contains("no longer fits"))),
+        "{events:?}"
+    );
+    let (report, _) = run(&mut s, "hi").await;
+    assert_eq!(report.text, "hello");
+}
+
+#[tokio::test]
+async fn tool_output_is_capped_to_the_window() {
+    let fx = fixture(ApprovalMode::Ask);
+    write_lines(&fx, "long.txt", 400); // ~25 KB as numbered lines; the cap is about 8 KB
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c1", "read_file", json!({"path": "long.txt"})),
+        Step::text("ok"),
+    ]));
+    let mut s = windowed(&fx, p.clone());
+    run(&mut s, "read it").await;
+    let sent = &p.requests()[1].messages;
+    let result = sent
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(result_text)
+        .expect("result");
+    assert!(result.len() < 9000, "{}", result.len());
+    assert!(result.contains("bytes omitted"), "{result}");
+    assert!(result.contains("long.txt line 0001") && result.contains("line 0400"));
 }

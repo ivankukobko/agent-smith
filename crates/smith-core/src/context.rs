@@ -1,0 +1,290 @@
+//! Keeping each request inside the model's context window.
+//!
+//! Servers that receive a prompt larger than their window don't always fail: Ollama, for one, silently drops the
+//! start of the conversation, which is where the user's question is. So the session estimates every request before
+//! sending it and, when it would not fit, makes room by eliding old tool output (the model can call the tool again),
+//! then long old texts, and stops with `context_window` if that is still not enough.
+//!
+//! Token counts are estimated from bytes, calibrated by the input token counts the provider reports. Eliding
+//! instead of summarizing keeps this free and predictable: a local model reads only ~100 tokens a second, so a
+//! summarization pass over a full window would take minutes.
+
+use smith_providers::{ContentBlock, Message, ToolDef};
+
+/// Bytes per token assumed before the provider has reported a count (code tokenizes at ~3.5–4.5 bytes a token).
+const INITIAL_BYTES_PER_TOKEN: f64 = 3.5;
+/// Calibration never assumes more bytes per token than this, so a server that under-reports can't make the
+/// estimate optimistic.
+const MAX_BYTES_PER_TOKEN: f64 = 5.0;
+const MIN_BYTES_PER_TOKEN: f64 = 2.0;
+/// Rough per-message cost of roles and framing, in bytes.
+const MESSAGE_OVERHEAD_BYTES: usize = 16;
+/// Tool results shorter than this are left alone: eliding them frees little and loses a lot.
+const MIN_ELIDED_RESULT_BYTES: usize = 400;
+/// Old texts longer than this are cut to their start when eliding tool results was not enough.
+const MAX_OLD_TEXT_BYTES: usize = 2000;
+/// After making room, aim this far below the budget, so the next few turns don't trim again (each trim changes
+/// the history and so defeats the provider's prompt cache).
+const TARGET_FRACTION: f64 = 0.75;
+/// No tool result is cut below this, however small the window.
+const MIN_RESULT_CAP_BYTES: usize = 2048;
+
+/// The token budget for one model.
+#[derive(Debug, Clone)]
+pub(crate) struct ContextBudget {
+    window: u64,
+    input_budget: u64,
+    bytes_per_token: f64,
+}
+
+/// What [`ContextBudget::make_room`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Trimmed {
+    pub results: usize,
+    pub texts: usize,
+}
+
+impl ContextBudget {
+    /// Leaves room for the answer (up to a quarter of the window) and a 5% safety margin.
+    pub fn new(window: u64, max_output_tokens: u32) -> Self {
+        let reserve = u64::from(max_output_tokens).min(window / 4) + window / 20;
+        Self {
+            window,
+            input_budget: window.saturating_sub(reserve),
+            bytes_per_token: INITIAL_BYTES_PER_TOKEN,
+        }
+    }
+
+    pub fn window(&self) -> u64 {
+        self.window
+    }
+
+    /// Most input tokens a request may have.
+    pub fn input_budget(&self) -> u64 {
+        self.input_budget
+    }
+
+    pub fn tokens(&self, bytes: usize) -> u64 {
+        (bytes as f64 / self.bytes_per_token).ceil() as u64
+    }
+
+    fn bytes(&self, tokens: u64) -> usize {
+        (tokens as f64 * self.bytes_per_token) as usize
+    }
+
+    /// Learns the tokenizer's density from a request of `bytes` that the provider counted as `input_tokens`.
+    pub fn observe(&mut self, bytes: usize, input_tokens: u64) {
+        // Tiny requests are dominated by framing the estimate doesn't model; zero means "not reported".
+        if input_tokens < 200 || bytes < 1000 {
+            return;
+        }
+        self.bytes_per_token =
+            (bytes as f64 / input_tokens as f64).clamp(MIN_BYTES_PER_TOKEN, MAX_BYTES_PER_TOKEN);
+    }
+
+    /// Largest tool result to keep when a turn produced `calls` results: together they may take half the budget.
+    pub fn result_cap(&self, calls: usize) -> usize {
+        (self.bytes(self.input_budget) / (2 * calls.max(1))).max(MIN_RESULT_CAP_BYTES)
+    }
+
+    /// Elides old tool results, then shortens long old texts, until a request of `bytes` would fit with room to
+    /// spare. Never touches the last message (the new prompt or the newest tool results). Returns what changed
+    /// and the new request size.
+    pub fn make_room(&self, messages: &mut [Message], bytes: usize) -> (Trimmed, usize) {
+        let target = self.bytes((self.input_budget as f64 * TARGET_FRACTION) as u64);
+        let mut size = bytes;
+        let mut trimmed = Trimmed::default();
+        let Some((_, older)) = messages.split_last_mut() else {
+            return (trimmed, size);
+        };
+
+        for block in older.iter_mut().flat_map(|m| m.content.iter_mut()) {
+            if size <= target {
+                return (trimmed, size);
+            }
+            if let ContentBlock::ToolResult { content, .. } = block
+                && content.len() >= MIN_ELIDED_RESULT_BYTES
+            {
+                let note = format!(
+                    "[agent-smith: output elided to fit the context window (it was {} lines, {} bytes). \
+                     Call the tool again if you need it.]",
+                    content.lines().count(),
+                    content.len()
+                );
+                size = size.saturating_sub(content.len()) + note.len();
+                *content = note;
+                trimmed.results += 1;
+            }
+        }
+
+        for block in older.iter_mut().flat_map(|m| m.content.iter_mut()) {
+            if size <= target {
+                break;
+            }
+            if let ContentBlock::Text { text } = block
+                && text.len() > MAX_OLD_TEXT_BYTES
+            {
+                let mut cut = MAX_OLD_TEXT_BYTES / 2;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let note = format!(
+                    "\n[agent-smith: the rest ({} bytes) was elided to fit the context window.]",
+                    text.len() - cut
+                );
+                size = size.saturating_sub(text.len() - cut) + note.len();
+                text.truncate(cut);
+                text.push_str(&note);
+                trimmed.texts += 1;
+            }
+        }
+        (trimmed, size)
+    }
+}
+
+/// Approximate size of a request in bytes: what the tokenizer will see, give or take framing.
+pub(crate) fn request_bytes(system: &str, tools: &[ToolDef], messages: &[Message]) -> usize {
+    let tools: usize = tools
+        .iter()
+        .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
+        .sum();
+    system.len() + tools + messages.iter().map(message_bytes).sum::<usize>()
+}
+
+fn message_bytes(m: &Message) -> usize {
+    MESSAGE_OVERHEAD_BYTES
+        + m.content
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Text { text } => text.len(),
+                ContentBlock::ToolUse { id, name, input } => {
+                    id.len() + name.len() + input.to_string().len()
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } => tool_use_id.len() + content.len(),
+            })
+            .sum::<usize>()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use smith_providers::Role;
+
+    use super::*;
+
+    fn result(id: &str, bytes: usize) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: "x".repeat(bytes),
+            is_error: false,
+        }
+    }
+
+    fn history() -> Vec<Message> {
+        let call = |id: &str| Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: "read_file".into(),
+                input: json!({"path": id}),
+            }],
+        };
+        vec![
+            Message::user_text("the question"),
+            call("a"),
+            Message {
+                role: Role::User,
+                content: vec![result("a", 40_000)],
+            },
+            call("b"),
+            Message {
+                role: Role::User,
+                content: vec![result("b", 100)],
+            },
+            call("c"),
+            Message {
+                role: Role::User,
+                content: vec![result("c", 40_000)],
+            },
+        ]
+    }
+
+    #[test]
+    fn budget_reserves_output_and_margin() {
+        let b = ContextBudget::new(32_768, 8192);
+        assert_eq!(b.input_budget(), 32_768 - 8192 - 1638);
+        // A huge max_output_tokens can't eat the whole window.
+        let b = ContextBudget::new(8192, 100_000);
+        assert_eq!(b.input_budget(), 8192 - 2048 - 409);
+    }
+
+    #[test]
+    fn calibration_is_bounded() {
+        let mut b = ContextBudget::new(32_768, 8192);
+        assert_eq!(b.tokens(3500), 1000);
+        b.observe(45_000, 10_000);
+        assert_eq!(b.tokens(4500), 1000);
+        b.observe(100_000, 1000); // a server that under-reports (or truncated)
+        assert_eq!(b.tokens(5000), 1000, "capped at 5 bytes a token");
+        b.observe(10, 0); // not reported
+        assert_eq!(b.tokens(5000), 1000);
+    }
+
+    #[test]
+    fn make_room_elides_oldest_results_first_and_keeps_the_last_message() {
+        let b = ContextBudget::new(20_000, 4000); // budget 15_000 tokens, target ~39 KB
+        let mut messages = history();
+        let bytes = request_bytes("", &[], &messages);
+        assert!(b.tokens(bytes) > b.input_budget() / 2);
+        let (trimmed, size) = b.make_room(&mut messages, bytes);
+        assert_eq!(
+            trimmed,
+            Trimmed {
+                results: 1,
+                texts: 0
+            }
+        );
+        assert_eq!(size, request_bytes("", &[], &messages));
+        let ContentBlock::ToolResult { content, .. } = &messages[2].content[0] else {
+            panic!()
+        };
+        assert!(
+            content.contains("elided") && content.contains("40000 bytes"),
+            "{content}"
+        );
+        let ContentBlock::ToolResult { content, .. } = &messages[6].content[0] else {
+            panic!()
+        };
+        assert_eq!(content.len(), 40_000, "the newest results stay");
+        assert_eq!(messages[0], Message::user_text("the question"));
+    }
+
+    #[test]
+    fn make_room_shortens_long_old_texts_when_results_are_not_enough() {
+        let b = ContextBudget::new(4000, 500); // target ~8.8 KB
+        let mut messages = vec![
+            Message::user_text("y".repeat(20_000)),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: "ok".into() }],
+            },
+            Message::user_text("new question"),
+        ];
+        let bytes = request_bytes("", &[], &messages);
+        let (trimmed, size) = b.make_room(&mut messages, bytes);
+        assert_eq!(trimmed.texts, 1);
+        assert!(size < 2000, "{size}");
+        assert_eq!(messages[2], Message::user_text("new question"));
+    }
+
+    #[test]
+    fn result_cap_shares_half_the_budget() {
+        let b = ContextBudget::new(32_768, 8192);
+        assert_eq!(b.result_cap(1), (22_938.0 * 3.5) as usize / 2);
+        assert_eq!(b.result_cap(1000), MIN_RESULT_CAP_BYTES);
+    }
+}

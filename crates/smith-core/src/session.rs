@@ -15,6 +15,7 @@ use smith_tools::{Tool, Workspace};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::context::{ContextBudget, request_bytes};
 use crate::stuck::{StuckDetector, Verdict};
 use crate::{AgentEvent, ApprovalRequest, Approver, CoreError, StopReason, TurnReport};
 
@@ -40,6 +41,9 @@ pub struct SessionConfig {
     pub system_prompt: String,
     pub limits: Limits,
     pub max_output_tokens: u32,
+    /// Tokens the model takes in, input and output together. Requests are kept inside it by eliding old tool
+    /// output; `None` turns that off.
+    pub context_window: Option<u64>,
     /// Unknown price (e.g. local models) means cost is not tracked and `max_cost_usd` is not enforced.
     pub price: Option<Price>,
 }
@@ -66,6 +70,7 @@ pub struct Session {
     messages: Vec<Message>,
     usage: Usage,
     tool_calls: u64,
+    budget: Option<ContextBudget>,
 }
 
 impl Session {
@@ -77,6 +82,9 @@ impl Session {
         approver: Arc<dyn Approver>,
         config: SessionConfig,
     ) -> Self {
+        let budget = config
+            .context_window
+            .map(|w| ContextBudget::new(w, config.max_output_tokens));
         Self {
             provider,
             tools,
@@ -87,6 +95,7 @@ impl Session {
             messages: Vec::new(),
             usage: Usage::default(),
             tool_calls: 0,
+            budget,
         }
     }
 
@@ -155,6 +164,16 @@ impl Session {
                     limit: limit.into(),
                 };
             }
+            let request_size = match self.fit_context(&tool_defs, on_event) {
+                Ok(size) => size,
+                Err(stop) => {
+                    // Nothing was sent for this prompt: take it back, so the session stays usable.
+                    if turns == 0 {
+                        self.roll_back(rollback);
+                    }
+                    break stop;
+                }
+            };
             turns += 1;
             on_event(AgentEvent::TurnStarted { turn: turns });
 
@@ -211,6 +230,9 @@ impl Session {
                 }
             }
             drop(stream);
+            if let Some(budget) = &mut self.budget {
+                budget.observe(request_size, step_usage.input_tokens);
+            }
             self.usage.add(step_usage);
             on_event(AgentEvent::Usage {
                 usage: self.usage,
@@ -295,6 +317,11 @@ impl Session {
                 break StopReason::EndTurn;
             }
 
+            let bounds = CallBounds {
+                deadline,
+                timeout: Duration::from_secs(limits.tool_timeout_secs),
+                output_cap: self.result_cap(calls.len(), &limits),
+            };
             let mut results = Vec::with_capacity(calls.len());
             let mut stop_after = None;
             for (id, name, input) in calls {
@@ -323,7 +350,7 @@ impl Session {
                     let executed = tokio::select! {
                         biased;
                         () = cancel.cancelled() => None,
-                        r = self.execute(&id, &name, &summary.title, input.clone(), deadline, &limits) => Some(r),
+                        r = self.execute(&id, &name, &summary.title, input.clone(), bounds) => Some(r),
                     };
                     let Some((mut output, is_error)) = executed else {
                         stop_after = Some(StopReason::Cancelled);
@@ -444,6 +471,62 @@ impl Session {
         None
     }
 
+    /// Makes sure the next request fits the context window, trimming old history if needed. Returns the
+    /// request's estimated size in bytes, or the stop reason when it cannot fit.
+    fn fit_context(
+        &mut self,
+        tools: &[ToolDef],
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<usize, StopReason> {
+        let bytes = request_bytes(&self.config.system_prompt, tools, &self.messages);
+        let Some(budget) = &self.budget else {
+            return Ok(bytes);
+        };
+        let available = budget.input_budget();
+        let before = budget.tokens(bytes);
+        if before <= available {
+            return Ok(bytes);
+        }
+        let (trimmed, bytes) = budget.make_room(&mut self.messages, bytes);
+        let after = budget.tokens(bytes);
+        if trimmed.results + trimmed.texts > 0 {
+            let mut what = Vec::new();
+            if trimmed.results > 0 {
+                what.push(format!("elided {} old tool result(s)", trimmed.results));
+            }
+            if trimmed.texts > 0 {
+                what.push(format!("shortened {} old message(s)", trimmed.texts));
+            }
+            on_event(AgentEvent::Notice {
+                message: format!(
+                    "{} to fit the context window (~{before} → ~{after} of {available} input tokens)",
+                    what.join(" and ")
+                ),
+            });
+        }
+        if after <= available {
+            return Ok(bytes);
+        }
+        on_event(AgentEvent::Notice {
+            message: format!(
+                "the conversation no longer fits the model's context window (~{after} tokens, {available} available \
+                 of {}); start a new session, or ask for less at once",
+                budget.window()
+            ),
+        });
+        Err(StopReason::LimitReached {
+            limit: "context_window".into(),
+        })
+    }
+
+    /// Largest tool result to keep when a turn made `calls` calls.
+    fn result_cap(&self, calls: usize, limits: &Limits) -> usize {
+        let configured = usize::try_from(limits.max_tool_output_bytes).unwrap_or(usize::MAX);
+        self.budget
+            .as_ref()
+            .map_or(configured, |b| configured.min(b.result_cap(calls)))
+    }
+
     fn summarize(&self, name: &str, input: &Value) -> smith_tools::CallSummary {
         match self.tools.iter().find(|t| t.name() == name) {
             Some(tool) => tool.summarize(input),
@@ -467,8 +550,7 @@ impl Session {
         name: &str,
         title: &str,
         input: Value,
-        deadline: Instant,
-        limits: &Limits,
+        bounds: CallBounds,
     ) -> (String, bool) {
         let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
             let names: Vec<_> = self.tools.iter().map(|t| t.name()).collect();
@@ -497,22 +579,32 @@ impl Session {
                 }
             }
         }
-        let budget = Duration::from_secs(limits.tool_timeout_secs)
-            .min(deadline.saturating_duration_since(Instant::now()));
+        let budget = bounds
+            .timeout
+            .min(bounds.deadline.saturating_duration_since(Instant::now()));
         match tokio::time::timeout(budget, tool.call(self.workspace.clone(), input)).await {
             Err(_) => (
                 format!("timed out after {:.1}s", budget.as_secs_f64()),
                 true,
             ),
-            Ok(Ok(output)) => (truncate_middle(output, limits.max_tool_output_bytes), false),
+            Ok(Ok(output)) => (truncate_middle(output, bounds.output_cap), false),
             Ok(Err(e)) => (e.to_string(), true),
         }
     }
 }
 
+/// How long one tool call may run and how much of its output is kept.
+#[derive(Debug, Clone, Copy)]
+struct CallBounds {
+    /// The prompt's deadline (`max_duration_secs`).
+    deadline: Instant,
+    /// `tool_timeout_secs`.
+    timeout: Duration,
+    output_cap: usize,
+}
+
 /// Keeps the head and tail of an oversized tool output, marking what was cut.
-pub(crate) fn truncate_middle(s: String, max_bytes: u64) -> String {
-    let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+pub(crate) fn truncate_middle(s: String, max: usize) -> String {
     if s.len() <= max {
         return s;
     }
@@ -526,7 +618,7 @@ pub(crate) fn truncate_middle(s: String, max_bytes: u64) -> String {
     let tail_start = floor(s.len() - (max - max * 2 / 3));
     let tail_start = tail_start.max(head_end);
     format!(
-        "{}\n[... {} bytes omitted (max_tool_output_bytes = {max}) ...]\n{}",
+        "{}\n[... {} bytes omitted: output is limited to {max} bytes; ask for less, e.g. a line range ...]\n{}",
         &s[..head_end],
         tail_start - head_end,
         &s[tail_start..]

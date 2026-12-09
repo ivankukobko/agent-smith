@@ -61,21 +61,27 @@ impl Http {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let mut attempt = 0;
         loop {
-            let sent = self
+            let send = self
                 .client
                 .post(url)
                 .headers(headers.clone())
                 .body(body.clone())
-                .send()
-                .await;
+                .send();
+            // A server can accept the request and then say nothing (an overloaded local server, a dead proxy).
+            // Not retried: a slow server would only be asked to redo the same work.
+            let Ok(sent) = tokio::time::timeout(self.options.idle_timeout, send).await else {
+                return Err(ProviderError::Network(format!(
+                    "no response from {url} within {:.1}s",
+                    self.options.idle_timeout.as_secs_f64()
+                )));
+            };
             let retry_in = match sent {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let retryable = matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529);
                     if !retryable || attempt >= self.options.max_retries {
-                        let mut body = resp.text().await.unwrap_or_default();
-                        truncate(&mut body, MAX_ERROR_BODY);
+                        let body = error_body(resp, self.options.idle_timeout).await;
                         return Err(ProviderError::Http {
                             url: url.to_owned(),
                             status,
@@ -122,6 +128,20 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .parse::<u64>()
         .ok()
         .map(Duration::from_secs)
+}
+
+/// The start of an error response: reads at most `MAX_ERROR_BODY` bytes (an error page can be large or endless).
+async fn error_body(mut resp: reqwest::Response, idle: Duration) -> String {
+    let mut bytes = Vec::new();
+    while bytes.len() <= MAX_ERROR_BODY {
+        match tokio::time::timeout(idle, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    let mut body = String::from_utf8_lossy(&bytes).into_owned();
+    truncate(&mut body, MAX_ERROR_BODY);
+    body
 }
 
 fn truncate(s: &mut String, max: usize) {
