@@ -11,8 +11,8 @@ use serde_json::Value;
 use smith_policy::{Action, ToolKind};
 
 use crate::{
-    Activity, CallSummary, Tool, ToolError, ToolResult, Workspace, blocking, parse_args, schema_of,
-    str_arg,
+    Activity, CallSummary, Tool, ToolError, ToolResult, Workspace, blocking, blocking_preview,
+    parse_args, schema_of, str_arg, unified_diff,
 };
 
 /// The action of a tool that changes the file at `input.path`.
@@ -60,10 +60,26 @@ impl Tool for WriteFile {
         blocking(move || write_file(&ws, parse_args(input)?))
     }
 
+    fn preview(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, Option<String>> {
+        blocking_preview(move || write_preview(&ws, input))
+    }
+
     fn summarize(&self, input: &Value) -> CallSummary {
         let path = str_arg(input, "path");
         CallSummary::new(format!("Write {}", path.unwrap_or("file")), Activity::Edit).path(path)
     }
+}
+
+fn write_preview(ws: &Workspace, input: Value) -> Option<String> {
+    let args: WriteArgs = parse_args(input).ok()?;
+    let resolved = ws.resolve_for_write(&ws.relative(&args.path).ok()?).ok()?;
+    let before = ws.read_existing(&resolved).ok()?.unwrap_or_default();
+    Some(unified_diff(
+        &Workspace::display(&resolved),
+        &before,
+        &args.content,
+    ))
+    .filter(|d| !d.is_empty())
 }
 
 fn write_file(ws: &Workspace, args: WriteArgs) -> ToolResult {
@@ -127,13 +143,47 @@ impl Tool for EditFile {
         blocking(move || edit_file(&ws, parse_args(input)?))
     }
 
+    fn preview(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, Option<String>> {
+        blocking_preview(move || edit_preview(&ws, input))
+    }
+
     fn summarize(&self, input: &Value) -> CallSummary {
         let path = str_arg(input, "path");
         CallSummary::new(format!("Edit {}", path.unwrap_or("file")), Activity::Edit).path(path)
     }
 }
 
+fn edit_preview(ws: &Workspace, input: Value) -> Option<String> {
+    let args: EditArgs = parse_args(input).ok()?;
+    let resolved = ws.resolve_for_write(&ws.relative(&args.path).ok()?).ok()?;
+    let shown = Workspace::display(&resolved);
+    let current = ws.read_existing(&resolved).ok()??;
+    let (updated, _) = replaced(&current, args, &shown).ok()?;
+    Some(unified_diff(&shown, &current, &updated)).filter(|d| !d.is_empty())
+}
+
 fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {
+    let resolved = ws.resolve_for_write(&ws.relative(&args.path)?)?;
+    let shown = Workspace::display(&resolved);
+    let current = ws.read_existing(&resolved)?.ok_or_else(|| {
+        ToolError::NotFound(format!(
+            "{shown} does not exist; use write_file to create it"
+        ))
+    })?;
+    ws.check_fresh(&resolved, &current)?;
+    let (updated, starts) = replaced(&current, args, &shown)?;
+    ws.write_text(&resolved, &updated)?;
+    Ok(format!(
+        "Edited {shown}: replaced {} occurrence{} (line{} {}).",
+        starts.len(),
+        if starts.len() == 1 { "" } else { "s" },
+        if starts.len() == 1 { "" } else { "s" },
+        line_list(&current, &starts)
+    ))
+}
+
+/// `current` with the edit applied, and where the replaced text started.
+fn replaced(current: &str, args: EditArgs, shown: &str) -> Result<(String, Vec<usize>), ToolError> {
     if args.old_string.is_empty() {
         return Err(ToolError::InvalidInput(
             "old_string is empty; to create a file use write_file".into(),
@@ -144,15 +194,6 @@ fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {
             "old_string and new_string are the same; nothing to change".into(),
         ));
     }
-    let resolved = ws.resolve_for_write(&ws.relative(&args.path)?)?;
-    let shown = Workspace::display(&resolved);
-    let current = ws.read_existing(&resolved)?.ok_or_else(|| {
-        ToolError::NotFound(format!(
-            "{shown} does not exist; use write_file to create it"
-        ))
-    })?;
-    ws.check_fresh(&resolved, &current)?;
-
     // read_file shows lines without their `\r`; match CRLF files the way the model saw them.
     let (old, new) = if !current.contains(&args.old_string) && current.contains("\r\n") {
         (
@@ -175,20 +216,12 @@ fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {
             return Err(ToolError::InvalidInput(format!(
                 "old_string occurs {n} times in {shown} (lines {}); include more surrounding text to make it \
                  unique, or set replace_all",
-                line_list(&current, &starts)
+                line_list(current, &starts)
             )));
         }
         _ => {}
     }
-    let updated = current.replace(&old, &new);
-    ws.write_text(&resolved, &updated)?;
-    Ok(format!(
-        "Edited {shown}: replaced {} occurrence{} (line{} {}).",
-        starts.len(),
-        if starts.len() == 1 { "" } else { "s" },
-        if starts.len() == 1 { "" } else { "s" },
-        line_list(&current, &starts)
-    ))
+    Ok((current.replace(&old, &new), starts))
 }
 
 /// 1-based line numbers of byte offsets, as "3, 17, 40".

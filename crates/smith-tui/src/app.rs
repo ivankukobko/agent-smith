@@ -6,6 +6,7 @@ use smith_core::{AgentEvent, ApprovalRequest, StopReason, TurnReport};
 use smith_config::ApprovalMode;
 
 use crate::picker::{Choice, Picked, Picker};
+use crate::viewer::Viewer;
 
 /// How the agent works: plan first (read-only, ends with a plan), or one of the approval modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +106,10 @@ pub enum Entry {
         state: ToolState,
         /// The first lines of the output.
         preview: String,
+        /// What the call changes (a unified diff), when the tool said.
+        diff: String,
+        /// The whole output, for Ctrl+O.
+        output: String,
     },
     Notice(String),
     Error(String),
@@ -135,6 +140,8 @@ pub enum Action {
     SetMode(Mode, Mode),
     /// Switch to the mode, then send the prompt.
     SetModeAndSend(Mode, Mode, String),
+    /// Show the workspace's changes (`git diff`).
+    Diff,
 }
 
 /// An approval waiting for the user.
@@ -166,6 +173,8 @@ pub struct App {
     /// The model picker, when open.
     pub picker: Option<Picker>,
     pub picker_kind: PickerKind,
+    /// A full-screen view over everything, when open.
+    pub viewer: Option<Viewer>,
     /// Lines scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
     history: Vec<String>,
@@ -178,7 +187,7 @@ const PLAN_GO: &str = "Go ahead: carry out the plan.";
 
 pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
 quits · PageUp/PageDown scroll · Up/Down recall earlier prompts\n\
-/mode shows the modes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /clear starts \
+/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /clear starts \
 a new conversation · /help · /quit";
 
 impl App {
@@ -194,7 +203,19 @@ impl App {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.pending.is_some() {
+        if let Some(viewer) = &mut self.viewer {
+            if !viewer.handle_key(key) {
+                self.viewer = None;
+            }
+            return Action::None;
+        }
+        if let Some(pending) = &self.pending {
+            if key.code == KeyCode::Char('v')
+                && let Some(diff) = &pending.request.preview
+            {
+                self.viewer = Some(Viewer::new(pending.request.title.clone()).diff(diff));
+                return Action::None;
+            }
             return match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.answer(true, false),
                 KeyCode::Char('a') if self.always_offered() => self.answer(true, true),
@@ -245,6 +266,10 @@ impl App {
             }
             KeyCode::Char('d') if ctrl && self.input.is_empty() && !self.busy => Action::Quit,
             KeyCode::BackTab => self.change_mode(self.status.mode.next()),
+            KeyCode::Char('o') if ctrl => {
+                self.open_last_tool();
+                Action::None
+            }
             KeyCode::Char('u') if ctrl => {
                 self.set_input(String::new());
                 Action::None
@@ -388,6 +413,7 @@ impl App {
                         Action::None
                     }
                 },
+                "diff" => Action::Diff,
                 "model" if arg.is_empty() => Action::Models,
                 "model" => Action::SwitchModel {
                     id: arg.to_owned(),
@@ -432,6 +458,47 @@ impl App {
         // Shown at once, so a quick second Shift+Tab moves on from here.
         let previous = std::mem::replace(&mut self.status.mode, mode);
         Action::SetMode(mode, previous)
+    }
+
+    /// Opens the latest tool call in the viewer: what it changed and its whole output.
+    fn open_last_tool(&mut self) {
+        let last = self.entries.iter().rev().find_map(|e| match e {
+            Entry::Tool {
+                title,
+                diff,
+                output,
+                state,
+                ..
+            } => Some((title, diff, output, state)),
+            _ => None,
+        });
+        let Some((title, diff, output, state)) = last else {
+            self.entries.push(Entry::Notice(
+                "no tool calls yet; Ctrl+O shows the latest one".into(),
+            ));
+            return;
+        };
+        let mut viewer = Viewer::new(title.clone());
+        if !diff.is_empty() {
+            viewer = viewer.heading("Changes").diff(diff);
+        }
+        viewer = viewer.heading(match state {
+            ToolState::Running => "Output (still running)",
+            ToolState::Done => "Output",
+            ToolState::Failed => "Output (failed)",
+        });
+        viewer = viewer.text(output);
+        self.viewer = Some(viewer);
+    }
+
+    /// Shows `text` in the viewer, or a notice when there's nothing to show.
+    pub fn show(&mut self, title: &str, diff: bool, text: &str) {
+        let viewer = Viewer::new(title);
+        self.viewer = Some(if diff {
+            viewer.diff(text)
+        } else {
+            viewer.text(text)
+        });
     }
 
     /// After a prompt in plan mode: offer to carry the plan out.
@@ -544,11 +611,15 @@ impl App {
                 Some(Entry::Reasoning(s)) => s.push_str(&text),
                 _ => self.entries.push(Entry::Reasoning(text)),
             },
-            AgentEvent::ToolCall { id, title, .. } => self.entries.push(Entry::Tool {
+            AgentEvent::ToolCall {
+                id, title, preview, ..
+            } => self.entries.push(Entry::Tool {
                 id,
                 title,
                 state: ToolState::Running,
                 preview: String::new(),
+                diff: preview.unwrap_or_default(),
+                output: String::new(),
             }),
             AgentEvent::ToolResult {
                 id,
@@ -561,17 +632,19 @@ impl App {
                         id: tool_id,
                         state,
                         preview,
+                        output: full,
                         ..
-                    } if *tool_id == id => Some((state, preview)),
+                    } if *tool_id == id => Some((state, preview, full)),
                     _ => None,
                 });
-                if let Some((state, preview)) = found {
+                if let Some((state, preview, full)) = found {
                     *state = if is_error {
                         ToolState::Failed
                     } else {
                         ToolState::Done
                     };
                     *preview = preview_of(&output);
+                    *full = output;
                 }
             }
             AgentEvent::Usage { usage, cost_usd } => {
@@ -679,6 +752,79 @@ mod tests {
     }
 
     #[test]
+    fn diffs_open_in_the_viewer() {
+        let mut app = App {
+            pending: Some(Pending {
+                request: ApprovalRequest {
+                    id: "1".into(),
+                    tool: "edit_file".into(),
+                    title: "Edit a.rs".into(),
+                    input: json!({}),
+                    reason: "edits ask".into(),
+                    scope: None,
+                    preview: Some("--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n".into()),
+                },
+            }),
+            ..App::default()
+        };
+        assert_eq!(app.handle_key(key(KeyCode::Char('v'))), Action::None);
+        let viewer = app.viewer.as_ref().expect("viewer");
+        assert_eq!(
+            viewer.lines[3],
+            ("-x".to_owned(), crate::viewer::LineKind::Removed)
+        );
+        // The viewer takes the keys; `y` doesn't answer the approval behind it.
+        assert_eq!(app.handle_key(key(KeyCode::Char('y'))), Action::None);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.viewer.is_none() && app.pending.is_some());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'))),
+            Action::Answer {
+                allow: true,
+                always: false
+            }
+        );
+
+        // Ctrl+O: the latest tool call, changes and whole output.
+        app.on_event(AgentEvent::ToolCall {
+            id: "t".into(),
+            name: "edit_file".into(),
+            input: json!({}),
+            title: "Edit a.rs".into(),
+            activity: smith_core::Activity::Edit,
+            locations: vec![],
+            preview: Some("@@ -1 +1 @@\n-x\n+y\n".into()),
+        });
+        app.on_event(AgentEvent::ToolResult {
+            id: "t".into(),
+            name: "edit_file".into(),
+            is_error: false,
+            output: "Edited a.rs".into(),
+        });
+        app.handle_key(ctrl('o'));
+        let lines: Vec<&str> = app
+            .viewer
+            .as_ref()
+            .expect("viewer")
+            .lines
+            .iter()
+            .map(|(l, _)| l.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Changes",
+                "@@ -1 +1 @@",
+                "-x",
+                "+y",
+                "",
+                "Output",
+                "Edited a.rs"
+            ]
+        );
+    }
+
+    #[test]
     fn approvals_take_the_keys() {
         let mut app = App {
             pending: Some(Pending {
@@ -689,6 +835,7 @@ mod tests {
                     input: json!({}),
                     reason: "commands ask".into(),
                     scope: None,
+                    preview: None,
                 },
             }),
             ..App::default()
@@ -761,6 +908,7 @@ mod tests {
             title: "Read a".into(),
             activity: smith_core::Activity::Read,
             locations: vec![],
+            preview: None,
         });
         app.on_event(AgentEvent::ToolResult {
             id: "t".into(),
@@ -776,6 +924,8 @@ mod tests {
                 title: "Read a".into(),
                 state: ToolState::Failed,
                 preview: "1\n2\n3\n4\n… 2 more lines".into(),
+                diff: String::new(),
+                output: "1\n2\n3\n4\n5\n6".into(),
             }
         );
     }

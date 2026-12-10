@@ -12,6 +12,7 @@ use smith_policy::{Action, ToolKind};
 
 mod audit;
 mod checkpoint;
+mod diff;
 mod edit;
 mod editor;
 mod read;
@@ -21,6 +22,7 @@ mod workspace;
 
 pub use audit::{AuditEntry, AuditEvent, AuditLog, error_head};
 pub use checkpoint::{Checkpoint, CheckpointStore, Entry, Manifest, Undone};
+pub use diff::unified_diff;
 pub use edit::{EditFile, WriteFile};
 pub use editor::{Editor, TerminalCommand, TerminalOutput};
 pub use read::ReadFile;
@@ -111,6 +113,18 @@ pub trait Tool: Send + Sync + Debug {
 
     fn call(&self, workspace: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult>;
 
+    /// What the call would change, shown before it runs (in approvals) and with it: a unified diff for the edit
+    /// tools. `None` when there is nothing to show or the input doesn't work out; the call reports the error.
+    /// Async like `call`: reading the file may go through the editor.
+    fn preview(
+        &self,
+        workspace: Arc<Workspace>,
+        input: Value,
+    ) -> BoxFuture<'static, Option<String>> {
+        let _ = (workspace, input);
+        Box::pin(std::future::ready(None))
+    }
+
     /// A short description of one call for frontends. Must not fail: the input may be malformed.
     fn summarize(&self, input: &Value) -> CallSummary {
         let _ = input;
@@ -153,6 +167,14 @@ pub(crate) fn parse_args<T: DeserializeOwned>(input: Value) -> Result<T, ToolErr
 }
 
 /// Runs blocking file work off the async runtime.
+/// Runs a preview on the blocking pool, as [`blocking`] does a call.
+pub(crate) fn blocking_preview<F>(f: F) -> BoxFuture<'static, Option<String>>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    Box::pin(async move { tokio::task::spawn_blocking(f).await.ok().flatten() })
+}
+
 pub(crate) fn blocking<F>(f: F) -> BoxFuture<'static, ToolResult>
 where
     F: FnOnce() -> ToolResult + Send + 'static,

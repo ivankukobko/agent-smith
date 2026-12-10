@@ -311,3 +311,48 @@ async fn undo_restores_each_prompts_changes_newest_first() {
         .expect_err("stale after undo");
     assert!(err.to_string().contains("read src/main.rs"), "{err}");
 }
+
+#[tokio::test]
+async fn previews_are_unified_diffs_of_the_change() {
+    let fx = Fx::new();
+    let edit = EditFile
+        .preview(
+            fx.ws.clone(),
+            json!({"path": "src/main.rs", "old_string": "\"hi\"", "new_string": "\"bye\""}),
+        )
+        .await;
+    let edit = edit.expect("edit preview");
+    assert!(
+        edit.starts_with("--- a/src/main.rs\n+++ b/src/main.rs\n"),
+        "{edit}"
+    );
+    assert!(
+        edit.contains("-    println!(\"hi\");\n+    println!(\"bye\");\n"),
+        "{edit}"
+    );
+    let created = WriteFile
+        .preview(
+            fx.ws.clone(),
+            json!({"path": "new.txt", "content": "one\n"}),
+        )
+        .await;
+    assert!(created.is_some_and(|d| d.contains("+one")));
+    // Nothing to preview when the edit wouldn't apply, or the input is malformed; the file is untouched.
+    assert_eq!(
+        EditFile
+            .preview(
+                fx.ws.clone(),
+                json!({"path": "dup.txt", "old_string": "x", "new_string": "y"})
+            )
+            .await,
+        None
+    );
+    assert_eq!(
+        WriteFile.preview(fx.ws.clone(), json!({"path": 3})).await,
+        None
+    );
+    assert_eq!(
+        fx.text("src/main.rs"),
+        "fn main() {\n    println!(\"hi\");\n}\n"
+    );
+}

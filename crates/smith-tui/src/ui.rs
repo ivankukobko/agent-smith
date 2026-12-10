@@ -9,6 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Entry, ToolState};
 use crate::picker::Picker;
+use crate::viewer::{LineKind, Viewer, diff_kind};
 
 /// Most rows the prompt box grows to, borders included.
 const MAX_INPUT_ROWS: u16 = 10;
@@ -29,7 +30,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_transcript(frame, app, transcript);
     draw_input(frame, app, input);
     draw_status(frame, app, status);
-    if app.pending.is_some() {
+    if let Some(viewer) = &mut app.viewer {
+        draw_viewer(frame, area, viewer);
+    } else if app.pending.is_some() {
         draw_approval(frame, app, area);
     } else if let Some(picker) = &app.picker {
         let width = area.width.saturating_sub(4).clamp(20, 100);
@@ -62,7 +65,7 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
 
 /// Wrapped, styled lines for one transcript entry.
 fn entry_lines(entry: &Entry, width: usize, out: &mut Vec<Line<'static>>) {
-    let mut push = |prefix: Span<'static>, text: &str, style: Style| {
+    let push = |out: &mut Vec<Line<'static>>, prefix: Span<'static>, text: &str, style: Style| {
         let indent = " ".repeat(prefix.width());
         let mut first = true;
         let text = printable(text);
@@ -78,12 +81,14 @@ fn entry_lines(entry: &Entry, width: usize, out: &mut Vec<Line<'static>>) {
     };
     match entry {
         Entry::User(text) => push(
+            out,
             "› ".cyan().bold(),
             text,
             Style::new().add_modifier(Modifier::BOLD),
         ),
-        Entry::Assistant(text) => push(Span::raw(""), text, Style::new()),
+        Entry::Assistant(text) => push(out, Span::raw(""), text, Style::new()),
         Entry::Reasoning(text) => push(
+            out,
             "thinking ".dark_gray(),
             text,
             Style::new()
@@ -94,6 +99,7 @@ fn entry_lines(entry: &Entry, width: usize, out: &mut Vec<Line<'static>>) {
             title,
             state,
             preview,
+            diff,
             ..
         } => {
             let mark = match state {
@@ -101,17 +107,50 @@ fn entry_lines(entry: &Entry, width: usize, out: &mut Vec<Line<'static>>) {
                 ToolState::Done => "✓ ".green(),
                 ToolState::Failed => "✗ ".red(),
             };
-            push(mark, title, Style::new().fg(Color::Blue));
+            push(out, mark, title, Style::new().fg(Color::Blue));
+            if !diff.is_empty() {
+                let rows: Vec<&str> = diff
+                    .lines()
+                    .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
+                    .collect();
+                for row in rows.iter().take(TRANSCRIPT_DIFF_LINES) {
+                    let text = truncate(&printable(row), width.saturating_sub(4));
+                    out.push(Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(text, line_style(diff_kind(row))),
+                    ]));
+                }
+                if rows.len() > TRANSCRIPT_DIFF_LINES {
+                    out.push(
+                        Line::from(format!(
+                            "    … {} more lines (Ctrl+O)",
+                            rows.len() - TRANSCRIPT_DIFF_LINES
+                        ))
+                        .dark_gray(),
+                    );
+                }
+            }
             if !preview.is_empty() {
                 push(
+                    out,
                     "  ⎿ ".dark_gray(),
                     preview,
                     Style::new().fg(Color::DarkGray),
                 );
             }
         }
-        Entry::Notice(text) => push("· ".dark_gray(), text, Style::new().fg(Color::DarkGray)),
-        Entry::Error(text) => push("error: ".red().bold(), text, Style::new().fg(Color::Red)),
+        Entry::Notice(text) => push(
+            out,
+            "· ".dark_gray(),
+            text,
+            Style::new().fg(Color::DarkGray),
+        ),
+        Entry::Error(text) => push(
+            out,
+            "error: ".red().bold(),
+            text,
+            Style::new().fg(Color::Red),
+        ),
     }
 }
 
@@ -136,7 +175,7 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     let skip = (row + 1).saturating_sub(inner.height as usize);
     let text: Vec<Line<'static>> = rows.into_iter().skip(skip).map(Line::from).collect();
     frame.render_widget(Paragraph::new(text).block(block), area);
-    if app.pending.is_none() && app.picker.is_none() {
+    if app.pending.is_none() && app.picker.is_none() && app.viewer.is_none() {
         let x = inner.x + u16::try_from(col).unwrap_or(0);
         let y = inner.y + u16::try_from(row - skip).unwrap_or(0);
         frame.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), y));
@@ -179,7 +218,28 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(l).dark_gray());
     }
     let input = serde_json::to_string_pretty(&request.input).unwrap_or_default();
-    if input != "{}" && input != "null" {
+    let room = (area.height as usize)
+        .saturating_sub(lines.len() + 8)
+        .clamp(3, 24);
+    if let Some(diff) = &request.preview {
+        lines.push(Line::default());
+        let rows: Vec<&str> = diff.lines().collect();
+        for row in rows.iter().take(room) {
+            lines.push(
+                Line::from(truncate(&printable(row), inner_width))
+                    .style(line_style(diff_kind(row))),
+            );
+        }
+        if rows.len() > room {
+            lines.push(
+                Line::from(format!(
+                    "… {} more lines: [v] shows them all",
+                    rows.len() - room
+                ))
+                .dark_gray(),
+            );
+        }
+    } else if input != "{}" && input != "null" {
         lines.push(Line::default());
         let input_lines: Vec<&str> = input.lines().collect();
         for l in input_lines.iter().take(8) {
@@ -191,6 +251,10 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
     }
     lines.push(Line::default());
     let mut keys = vec!["[y] ".green().bold(), Span::raw("allow  ")];
+    if request.preview.is_some() {
+        keys.push("[v] ".cyan().bold());
+        keys.push(Span::raw("view diff  "));
+    }
     if let Some(scope) = &request.scope {
         keys.push("[a] ".green().bold());
         keys.push(Span::raw(format!(
@@ -209,6 +273,48 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::new().fg(Color::Yellow));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// Diff lines shown under an edit in the transcript; Ctrl+O shows the rest.
+const TRANSCRIPT_DIFF_LINES: usize = 12;
+
+fn line_style(kind: LineKind) -> Style {
+    match kind {
+        LineKind::Text => Style::new(),
+        LineKind::Heading => Style::new().fg(Color::Cyan).bold(),
+        LineKind::Added => Style::new().fg(Color::Green),
+        LineKind::Removed => Style::new().fg(Color::Red),
+        LineKind::DiffMeta => Style::new().fg(Color::Cyan),
+    }
+}
+
+/// The viewer over the whole screen; clamps its scroll to the text.
+pub(crate) fn draw_viewer(frame: &mut Frame, area: Rect, viewer: &mut Viewer) {
+    let block = Block::bordered()
+        .title(format!(
+            " {} ",
+            truncate(
+                &printable(&viewer.title),
+                area.width.saturating_sub(6) as usize
+            )
+        ))
+        .title_bottom(Line::from(" ↑↓ PgUp/PgDn scroll · g/G top/end · Esc closes ").dark_gray())
+        .border_style(Style::new().fg(Color::Cyan));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let width = inner.width.max(1) as usize;
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (text, kind) in &viewer.lines {
+        let style = line_style(*kind);
+        for row in wrap_hard(&printable(text), width) {
+            rows.push(Line::from(row).style(style));
+        }
+    }
+    let height = inner.height as usize;
+    viewer.scroll = viewer.scroll.min(rows.len().saturating_sub(height));
+    let shown: Vec<Line<'static>> = rows.into_iter().skip(viewer.scroll).take(height).collect();
+    frame.render_widget(Paragraph::new(shown), inner);
 }
 
 /// `text` in the middle of an empty screen.

@@ -70,6 +70,8 @@ pub enum AgentEvent {
         activity: Activity,
         /// Absolute paths inside the workspace that the call touches.
         locations: Vec<PathBuf>,
+        /// What the call will change (a unified diff for edits), worked out before it runs.
+        preview: Option<String>,
     },
     ToolResult {
         id: String,
@@ -119,6 +121,9 @@ pub struct ApprovalRequest {
     /// What an "always allow" answer may cover for the rest of the session (`cargo test`, `edit_file`), or
     /// `None` when it must not be offered. Approvers that remember answers key them by this.
     pub scope: Option<String>,
+    /// What the call will change (a unified diff for edits), when the tool can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// Decides "ask" verdicts. ACP clients and the TUI will prompt the user; `smith exec` refuses.

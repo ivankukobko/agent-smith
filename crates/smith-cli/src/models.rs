@@ -432,6 +432,10 @@ impl smith_tui::Host for Switcher {
         Ok(format!("saved as default_model in {}", path.display()))
     }
 
+    fn diff(&self, session: &Session) -> Result<String, String> {
+        crate::gitdiff::workspace_diff(session.workspace().root())
+    }
+
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {
         *lock(&self.mode) = mode;
         let model = lock(&self.model).clone();

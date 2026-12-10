@@ -21,6 +21,15 @@ fn session(
     provider: Arc<ScriptedProvider>,
     approver: Arc<dyn Approver>,
 ) -> Session {
+    session_with(dir, provider, approver, smith_tools::read_only_tools())
+}
+
+fn session_with(
+    dir: &std::path::Path,
+    provider: Arc<ScriptedProvider>,
+    approver: Arc<dyn Approver>,
+    tools: Vec<Arc<dyn smith_tools::Tool>>,
+) -> Session {
     fs::write(dir.join("README.md"), "The answer is 42.\n").expect("write");
     let cfg = Config {
         approval: ApprovalMode::Ask,
@@ -30,7 +39,7 @@ fn session(
     let ws = Workspace::open(dir, policy.paths().clone()).expect("workspace");
     Session::new(
         provider,
-        smith_tools::read_only_tools(),
+        tools,
         Arc::new(ws),
         Arc::new(policy),
         approver,
@@ -181,6 +190,9 @@ impl smith_tui::Host for FakeModels {
             .push((id.to_owned(), true));
         Ok("saved".into())
     }
+    fn diff(&self, _: &Session) -> Result<String, String> {
+        Ok("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n".into())
+    }
     fn set_mode(&self, mode: smith_tui::Mode, _: &mut Session) -> Result<(), String> {
         self.modes.lock().expect("lock").push(mode);
         Ok(())
@@ -278,4 +290,71 @@ async fn plan_mode_offers_to_carry_out_the_plan() {
     let picker = app.picker.as_ref().expect("the plan offer");
     assert_eq!(picker.title, "Carry out this plan?");
     assert!(screen(&terminal).contains("plan mode"));
+}
+
+/// An edit's diff shows under it in the transcript (here it is denied: the input ends before anyone answers).
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_show_their_diff() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "w1",
+            "write_file",
+            json!({"path": "notes.txt", "content": "hello\n"}),
+        ),
+        Step::text("ok"),
+    ]));
+    let mut tools = smith_tools::read_only_tools();
+    tools.push(Arc::new(smith_tools::WriteFile));
+    let session = session_with(tmp.path(), provider, approver, tools);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("write notes")),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    let diff = app.entries.iter().find_map(|e| match e {
+        Entry::Tool { diff, .. } => Some(diff.clone()),
+        _ => None,
+    });
+    assert!(
+        diff.is_some_and(|d| d.contains("+hello")),
+        "{:#?}",
+        app.entries
+    );
+    assert!(screen(&terminal).contains("+hello"));
+}
+
+/// `/diff` opens the workspace's changes in the viewer.
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_opens_the_viewer() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let host = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("/diff")),
+        session,
+        inbox,
+        Some(host as Arc<dyn smith_tui::Host>),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    let viewer = app.viewer.as_ref().expect("viewer");
+    assert!(
+        viewer
+            .lines
+            .iter()
+            .any(|(l, k)| l == "+new" && *k == smith_tui::LineKind::Added)
+    );
+    assert!(screen(&terminal).contains("Workspace changes"));
 }

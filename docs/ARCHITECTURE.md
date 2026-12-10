@@ -175,7 +175,11 @@ Rules that hold the shape together:
      `/mode`): `Host::set_mode` rebuilds the policy (`Policy::with_approval`) and the system prompt
      (`Session::set_approval`). Plan mode runs read-only with `prompts/plan.md` appended; a finished answer
      there opens a picker to carry the plan out, which switches mode and sends the go-ahead.
-  4. Next: diffs in approvals and `/diff`; saved sessions (`/resume`, `/new`), then several chats; `@file`,
+  4. *(done)* Diffs. `Tool::preview` works out an edit's unified diff before it runs (`smith_tools::unified_diff`,
+     on `similar`); it rides on `AgentEvent::ToolCall` and `ApprovalRequest`, so approvals and the transcript
+     show it. A full-screen viewer shows long diffs (`v` in an approval), the latest tool call (Ctrl+O) and
+     `/diff`, which runs git with external diff drivers, textconv and fsmonitor off (it runs unsandboxed).
+  5. Next: saved sessions (`/resume`, `/new`), then several chats; `@file`,
      `!command`, queued prompts, full tool output, a context gauge; rewind, a to-do panel, custom commands.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.

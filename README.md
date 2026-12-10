@@ -140,8 +140,9 @@ smith                          # or: smith --model ollama/qwen3-coder --approval
 ```
 
 The model's answer streams into the transcript, with each tool call and the first lines of its output. When a
-call needs approval a popup shows what it is and why: `y` allows it, `n` denies it, and `a` (when offered) allows
-that command or tool for the rest of the session.
+call needs approval a popup shows what it is and why, and for file edits the diff: `y` allows it, `n` denies it,
+`a` (when offered) allows that command or tool for the rest of the session, and `v` shows a long diff in full.
+Edits show their diff in the transcript too.
 
 | Key | |
 |---|---|
@@ -150,13 +151,15 @@ that command or tool for the rest of the session.
 | Shift+Tab | switch mode: ask → auto-edit → auto → plan |
 | Up / Down | earlier prompts |
 | PageUp / PageDown | scroll the transcript |
+| Ctrl+O | the latest tool call in full: its diff and whole output (Esc closes) |
 
 **Plan mode** (Shift+Tab, or `/mode plan`): the agent only reads, then ends its answer with a numbered plan.
 When it finishes, smith asks whether to carry the plan out, in auto-edit or ask mode, or to keep planning.
 `/mode` lists the modes; `/mode read-only` is there too.
 
 Commands: `/model` picks another model (Enter: for this session; `s`: also make it the default), or
-`/model provider/name`; `/undo` reverts the files the last prompt changed; `/clear` starts a new conversation;
+`/model provider/name`; `/diff` shows the workspace's uncommitted changes (`git diff` against `HEAD`, plus
+untracked files); `/undo` reverts the files the last prompt changed; `/clear` starts a new conversation;
 `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
 

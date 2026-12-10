@@ -420,6 +420,10 @@ impl Session {
                     self.tool_calls += 1;
                     calls_this_prompt += 1;
                     let summary = self.summarize(&name, &input);
+                    let preview = match self.find_tool(&name) {
+                        Some(tool) => tool.preview(self.workspace.clone(), input.clone()).await,
+                        None => None,
+                    };
                     on_event(AgentEvent::ToolCall {
                         id: id.clone(),
                         name: name.clone(),
@@ -427,11 +431,12 @@ impl Session {
                         title: summary.title.clone(),
                         activity: summary.activity,
                         locations: self.locations(&summary.paths),
+                        preview: preview.clone(),
                     });
                     let executed = tokio::select! {
                         biased;
                         () = cancel.cancelled() => None,
-                        r = self.execute(&id, &name, &summary.title, input.clone(), bounds) => Some(r),
+                        r = self.execute(&id, &name, &summary.title, input.clone(), preview, bounds) => Some(r),
                     };
                     let Some((mut output, is_error)) = executed else {
                         stop_after = Some(StopReason::Cancelled);
@@ -631,6 +636,7 @@ impl Session {
         name: &str,
         title: &str,
         input: Value,
+        preview: Option<String>,
         bounds: CallBounds,
     ) -> (String, bool) {
         let Some(tool) = self.find_tool(name) else {
@@ -659,6 +665,7 @@ impl Session {
                     input: input.clone(),
                     reason: verdict.reason.clone(),
                     scope: self.policy.approval_scope(name, &action),
+                    preview,
                 };
                 Some(self.approver.approve(request).await)
             }

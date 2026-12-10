@@ -4,6 +4,7 @@
 mod app;
 mod picker;
 mod ui;
+mod viewer;
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -20,6 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use app::{App, Entry, Mode, Status, ToolState};
 pub use picker::{Choice, Picked, Picker};
+pub use viewer::{LineKind, Viewer};
 
 /// What the TUI asks of the program hosting it, which knows the config: models to offer, and rebuilding the
 /// session for another model or mode.
@@ -32,6 +34,8 @@ pub trait Host: Send + Sync {
     fn save_default_model(&self, id: &str) -> Result<String, String>;
     /// Puts `session` in `mode` for the next prompts.
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String>;
+    /// The changes in `session`'s workspace, as a unified diff (`git diff`, untracked files listed).
+    fn diff(&self, session: &Session) -> Result<String, String>;
 }
 
 /// One approval the session is waiting for.
@@ -96,6 +100,7 @@ enum Job {
     ListModels,
     SwitchModel { id: String, save: bool },
     SetMode { mode: Mode, previous: Mode },
+    Diff,
 }
 
 /// What that task reports back.
@@ -112,6 +117,8 @@ enum Report {
     Mode(Mode),
     /// Still in this mode: the switch failed.
     ModeKept(Mode),
+    /// Text for the viewer: title, whether it's a diff, the text.
+    Show(String, bool, String),
     /// A job other than a prompt is done.
     JobDone,
 }
@@ -146,6 +153,19 @@ async fn worker(
                     None => Vec::new(),
                 };
                 let _ = out.send(Report::Models(list));
+            }
+            Job::Diff => {
+                let report = match &models {
+                    None => Report::Failed("diffs aren't available here".into()),
+                    Some(host) => match host.diff(&session) {
+                        Ok(diff) if diff.trim().is_empty() => {
+                            Report::Note("no changes in the workspace".into())
+                        }
+                        Ok(diff) => Report::Show("Workspace changes (git diff)".into(), true, diff),
+                        Err(e) => Report::Failed(e),
+                    },
+                };
+                let _ = out.send(report);
             }
             Job::SetMode { mode, previous } => {
                 let result = match &models {
@@ -420,6 +440,10 @@ where
                         cancel = Some(token.clone());
                         let _ = jobs.send(Job::Prompt(prompt, token));
                     }
+                    app::Action::Diff => {
+                        waiting += 1;
+                        let _ = jobs.send(Job::Diff);
+                    }
                     app::Action::Quit => break,
                 },
                 Some(Ok(Event::Paste(text))) => app.paste(&text),
@@ -453,6 +477,7 @@ where
                     app.entries.push(Entry::Notice(format!("{mode} mode: {}", mode.describe())));
                 }
                 Report::ModeKept(mode) => app.status.mode = mode,
+                Report::Show(title, diff, text) => app.show(&title, diff, &text),
                 Report::JobDone => waiting = waiting.saturating_sub(1),
             },
             Some(ask) = approvals.asks.recv() => {
@@ -525,6 +550,7 @@ mod tests {
             input: json!({}),
             reason: "commands ask".into(),
             scope: scope.map(str::to_owned),
+            preview: None,
         }
     }
 
