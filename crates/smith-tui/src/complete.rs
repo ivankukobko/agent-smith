@@ -31,6 +31,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "mode",
         "list modes · /mode plan|read-only|ask|auto-edit|auto",
     ),
+    (
+        "effort",
+        "how hard the model thinks · /effort off|low|medium|high|default",
+    ),
     ("diff", "the workspace's changes"),
     ("undo", "undo the last prompt's file changes"),
     ("resume", "continue a saved conversation"),

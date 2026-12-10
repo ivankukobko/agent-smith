@@ -85,6 +85,8 @@ pub enum PickerKind {
     Plan,
     /// A saved conversation to resume.
     Session,
+    /// How hard the model thinks: the model's default, then each [`smith_config::Effort`].
+    Effort,
     /// A prompt to go back to before.
     RewindTo,
     /// What goes back (the conversation, the files): for the rewind point at this place in `rewind_points`.
@@ -157,6 +159,8 @@ pub enum Action {
     Sessions,
     /// Resume the saved conversation with this id.
     Resume(String),
+    /// Set how hard the model thinks; `None` goes back to the model's default.
+    SetEffort(Option<smith_config::Effort>),
     /// List the prompts to rewind to.
     RewindPoints,
     /// Go back to before prompt `index`: the conversation, the files, or both.
@@ -195,6 +199,8 @@ pub struct Status {
     pub context: Option<(u64, Option<u64>)>,
     /// How fast the model answered the last request.
     pub speed: Option<Speed>,
+    /// How hard the model thinks; `None` is the model's own default.
+    pub effort: Option<smith_config::Effort>,
 }
 
 /// A chat, as the tab bar shows it.
@@ -257,7 +263,7 @@ quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Op
 earlier prompts\n\
 Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
 in your shell and shows the model its output\n\
-/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /new (or /clear) starts \
+/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /new (or /clear) starts \
 a new conversation · /resume picks up a saved one\n\
 Ctrl+N opens another chat on this workspace · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
 · /help · /quit";
@@ -448,6 +454,12 @@ impl App {
                         PickerKind::Session => match self.session_ids.get(index) {
                             Some(id) => Action::Resume(id.clone()),
                             None => Action::None,
+                        },
+                        PickerKind::Effort => match index {
+                            0 => Action::SetEffort(None),
+                            n => smith_config::Effort::ALL
+                                .get(n - 1)
+                                .map_or(Action::None, |e| Action::SetEffort(Some(*e))),
                         },
                         PickerKind::RewindTo => {
                             self.choose_rewind(index);
@@ -662,7 +674,9 @@ impl App {
                     self.entries.push(Entry::Notice(HELP.to_owned()));
                     Action::None
                 }
-                "model" | "undo" | "clear" | "new" | "resume" | "rewind" if self.busy => {
+                "model" | "undo" | "clear" | "new" | "resume" | "rewind" | "effort"
+                    if self.busy =>
+                {
                     self.entries.push(Entry::Notice(
                         "wait for the prompt to finish, or press Ctrl+C".into(),
                     ));
@@ -710,6 +724,20 @@ impl App {
                     Action::Clear
                 }
                 "rewind" => Action::RewindPoints,
+                "effort" if arg.is_empty() => {
+                    self.open_effort();
+                    Action::None
+                }
+                "effort" if arg == "default" => Action::SetEffort(None),
+                "effort" => match smith_config::Effort::parse(arg) {
+                    Some(effort) => Action::SetEffort(Some(effort)),
+                    None => {
+                        self.entries.push(Entry::Error(format!(
+                            "unknown effort {arg:?}: off, low, medium, high or default"
+                        )));
+                        Action::None
+                    }
+                },
                 "resume" if arg.is_empty() => Action::Sessions,
                 "resume" => Action::Resume(arg.to_owned()),
                 other => {
@@ -899,6 +927,42 @@ impl App {
     }
 
     /// Offers the saved conversations to resume.
+    /// Offers the effort levels, the current one selected.
+    fn open_effort(&mut self) {
+        use smith_config::Effort;
+        let describe = |e: Effort| match e {
+            Effort::Off => "no thinking: answers start at once and use less context",
+            Effort::Low => "a little thinking",
+            Effort::Medium => "more thinking",
+            Effort::High => "the most thinking: slower, for hard problems",
+        };
+        let mut choices = vec![Choice::new(
+            "default",
+            "whatever the model does on its own (smith sends nothing)",
+        )];
+        choices.extend(
+            Effort::ALL
+                .iter()
+                .map(|e| Choice::new(e.as_str(), describe(*e))),
+        );
+        let current = self
+            .status
+            .effort
+            .and_then(|e| Effort::ALL.iter().position(|x| *x == e))
+            .map_or(0, |i| i + 1);
+        self.picker = Some(
+            Picker::new(
+                "How hard the model thinks",
+                "For this chat, from the next request. Each provider gets its own option (reasoning_effort, \
+                 Claude's effort); Claude models can't switch thinking off, so off asks for low. To keep a \
+                 setting, put effort = \"off\" under the model in config.toml.",
+                choices,
+            )
+            .selecting(current),
+        );
+        self.picker_kind = PickerKind::Effort;
+    }
+
     /// Offers `points` (newest first) to rewind to.
     pub fn open_rewind(&mut self, points: Vec<smith_core::RewindPoint>) {
         if points.is_empty() {
@@ -1327,6 +1391,36 @@ mod tests {
         typed(&mut app, "!pwd");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.input, "!pwd");
+    }
+
+    #[test]
+    fn effort_is_picked_or_typed() {
+        use smith_config::Effort;
+        let mut app = App::default();
+        app.status.effort = Some(Effort::Low);
+        typed(&mut app, "/effort");
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Enter));
+        let picker = app.picker.as_ref().expect("picker");
+        assert_eq!(picker.selected, 2, "low, after default and off");
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::SetEffort(Some(Effort::Off))
+        );
+        typed(&mut app, "/effort default");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::SetEffort(None));
+        typed(&mut app, "/effort high");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::SetEffort(Some(Effort::High))
+        );
+        typed(&mut app, "/effort huge");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("huge")));
     }
 
     #[test]

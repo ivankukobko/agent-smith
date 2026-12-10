@@ -50,6 +50,7 @@ pub(crate) fn build_session(
         context_window,
         max_output_tokens,
         price,
+        effort,
     } = model_setup(&config, &model_ref, None)?;
 
     let root = smith_core::find_workspace_root(&opts.cwd);
@@ -130,6 +131,7 @@ pub(crate) fn build_session(
             max_output_tokens,
             context_window: Some(context_window),
             price,
+            effort,
         },
     )
     .with_deferred_tools(deferred);
@@ -392,6 +394,8 @@ pub(crate) struct ModelSetup {
     pub context_window: u64,
     pub max_output_tokens: u32,
     pub price: Option<Price>,
+    /// From the model's config; `None` leaves the model's default.
+    pub effort: Option<smith_config::Effort>,
 }
 
 /// Builds the provider for `model_ref`. `discovered_context` is what a local server reported, used when the
@@ -441,6 +445,7 @@ pub(crate) fn model_setup(
         context_window,
         max_output_tokens,
         price,
+        effort: model_info.and_then(|m| m.effort),
     })
 }
 
@@ -470,5 +475,23 @@ mod tests {
         assert_eq!(warn("/home/u/code/app"), None);
         assert_eq!(warn("/tmp/scratch"), None);
         assert!(broad_workspace_warning(Path::new("/"), None).is_some());
+    }
+
+    #[test]
+    fn a_models_effort_comes_from_its_config() {
+        let config: Config = toml::from_str(
+            r#"
+            version = 1
+            [providers.lm]
+            kind = "openai-compatible"
+            base_url = "http://localhost:1234/v1"
+            [providers.lm.models."google/gemma"]
+            effort = "off"
+            "#,
+        )
+        .expect("config");
+        let effort = |id| model_setup(&config, id, None).expect("setup").effort;
+        assert_eq!(effort("lm/google/gemma"), Some(smith_config::Effort::Off));
+        assert_eq!(effort("lm/other"), None);
     }
 }

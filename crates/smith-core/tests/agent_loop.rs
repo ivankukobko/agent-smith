@@ -59,6 +59,7 @@ fn session_with(
         max_output_tokens: 1000,
         context_window: None,
         price,
+        effort: None,
     };
     Session::new(
         provider,
@@ -821,6 +822,7 @@ fn windowed(fx: &Fx, provider: Arc<ScriptedProvider>) -> Session {
         max_output_tokens: 1000,
         context_window: Some(6000),
         price: None,
+        effort: None,
     };
     Session::new(
         provider,

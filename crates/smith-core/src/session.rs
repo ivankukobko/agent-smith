@@ -48,6 +48,8 @@ pub struct SessionConfig {
     pub context_window: Option<u64>,
     /// Unknown price (e.g. local models) means cost is not tracked and `max_cost_usd` is not enforced.
     pub price: Option<Price>,
+    /// How hard the model thinks; `None` leaves the model's default.
+    pub effort: Option<smith_config::Effort>,
 }
 
 /// Sent once per prompt when the model stops without answering or calling a tool.
@@ -245,6 +247,11 @@ impl Session {
 
     pub fn approval(&self) -> ApprovalMode {
         self.policy.approval()
+    }
+
+    /// Sets how hard the model thinks from the next request on; `None` goes back to the model's default.
+    pub fn set_effort(&mut self, effort: Option<smith_config::Effort>) {
+        self.config.effort = effort;
     }
 
     pub fn config(&self) -> &SessionConfig {
@@ -485,6 +492,7 @@ impl Session {
                 messages: self.messages.clone(),
                 tools: tool_defs.clone(),
                 max_output_tokens: self.config.max_output_tokens,
+                effort: self.config.effort,
             };
             let sent = std::time::Instant::now();
             let mut first_output = None;

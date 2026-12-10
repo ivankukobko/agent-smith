@@ -286,6 +286,7 @@ enum Job {
         id: String,
         save: bool,
     },
+    SetEffort(Option<smith_config::Effort>),
     SetMode {
         mode: Mode,
         previous: Mode,
@@ -316,7 +317,9 @@ enum Report {
     Failed(String),
     Models(Vec<Choice>),
     /// Now on this model.
-    Model(String),
+    /// Now using this model, at this effort.
+    Model(String, Option<smith_config::Effort>),
+    Effort(Option<smith_config::Effort>),
     /// Now in this mode.
     Mode(Mode),
     /// Still in this mode: the switch failed.
@@ -512,6 +515,10 @@ async fn worker(
                     }
                 }
             }
+            Job::SetEffort(effort) => {
+                session.set_effort(effort);
+                let _ = out.send(Report::Effort(effort));
+            }
             Job::SwitchModel { id, save } => {
                 for report in switch_model(models.as_deref(), &mut session, &id, save) {
                     let _ = out.send(report);
@@ -541,7 +548,7 @@ fn switch_model(
     if let Err(e) = host.switch_model(id, session) {
         return vec![Report::Failed(format!("can't switch to {id}: {e}"))];
     }
-    let mut reports = vec![Report::Model(id.to_owned())];
+    let mut reports = vec![Report::Model(id.to_owned(), session.config().effort)];
     let mut note = format!("now using {id}");
     if save {
         match host.save_default_model(id) {
@@ -911,6 +918,7 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         }
         app::Action::Sessions => chat.send(Job::Sessions),
         app::Action::RewindPoints => chat.send(Job::RewindPoints),
+        app::Action::SetEffort(effort) => chat.send(Job::SetEffort(effort)),
         app::Action::Rewind {
             index,
             conversation,
@@ -967,7 +975,20 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
             }
             app.open_models(list);
         }
-        Report::Model(id) => app.status.model = id,
+        Report::Model(id, effort) => {
+            app.status.model = id;
+            app.status.effort = effort;
+        }
+        Report::Effort(effort) => {
+            app.status.effort = effort;
+            app.entries.push(Entry::Notice(match effort {
+                Some(e) => format!(
+                    "effort: {} for this chat, from the next request",
+                    e.as_str()
+                ),
+                None => "effort: the model's default for this chat, from the next request".into(),
+            }));
+        }
         Report::Mode(mode) => {
             app.entries
                 .push(Entry::Notice(format!("{mode} mode: {}", mode.describe())));

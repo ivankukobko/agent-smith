@@ -530,6 +530,7 @@ impl smith_tui::Host for Switcher {
                 max_output_tokens: setup.max_output_tokens,
                 context_window: Some(setup.context_window),
                 price: setup.price,
+                effort: setup.effort,
             },
         );
         *lock(&self.model) = id.to_owned();

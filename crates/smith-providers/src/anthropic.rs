@@ -127,6 +127,14 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
         }
         body["tools"] = Value::Array(tools);
     }
+    if let Some(effort) = req.effort {
+        // Current Claude models can't switch thinking off; the lowest effort is the nearest thing.
+        let level = match effort {
+            smith_config::Effort::Off => "low",
+            other => other.as_str(),
+        };
+        body["output_config"] = json!({"effort": level});
+    }
     body
 }
 

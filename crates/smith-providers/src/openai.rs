@@ -150,6 +150,12 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
             .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}}))
             .collect();
     }
+    if let Some(effort) = req.effort {
+        body["reasoning_effort"] = json!(match effort {
+            smith_config::Effort::Off => "none",
+            other => other.as_str(),
+        });
+    }
     body
 }
 

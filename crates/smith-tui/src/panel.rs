@@ -341,6 +341,14 @@ pub fn lines(
     let fit = |s: &str| truncate(&printable(s), width);
     let mut out = vec![heading("Model")];
     out.push(Line::from(fit(&status.model)));
+    out.push(row(
+        "effort",
+        status
+            .effort
+            .map_or("model default", |e| e.as_str())
+            .to_owned(),
+        Style::default(),
+    ));
     let model = status.model.split_once('/').map_or("", |(_, m)| m);
     let server = match &panel.server {
         Some(Ok(server)) if panel.server_for == status.model => Some(server),

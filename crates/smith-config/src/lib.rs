@@ -18,7 +18,7 @@ pub use load::{
     default_system_file, default_user_dir, find_project, load,
 };
 pub use model::{
-    ApprovalMode, CONFIG_VERSION, CommandRules, Config, Limits, McpConfig, McpOAuthConfig,
+    ApprovalMode, CONFIG_VERSION, CommandRules, Config, Effort, Limits, McpConfig, McpOAuthConfig,
     McpServerConfig, ModelInfo, PathRules, PolicyConfig, ProviderConfig, ProviderKind,
     SandboxConfig, SandboxMode, SessionsConfig, ToolLoading, mcp_url_allowed,
 };

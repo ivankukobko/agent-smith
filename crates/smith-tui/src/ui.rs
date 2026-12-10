@@ -254,7 +254,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         add(Span::raw(format!("${cost:.4}")).dark_gray());
     }
     let right_width: usize = right.iter().map(Span::width).sum::<usize>() + 1;
-    let left = format!(" smith · {} · {} mode · {}", s.model, s.mode, s.root);
+    let effort = s
+        .effort
+        .map(|e| format!(" · effort {}", e.as_str()))
+        .unwrap_or_default();
+    let left = format!(
+        " smith · {}{effort} · {} mode · {}",
+        s.model, s.mode, s.root
+    );
     let room = (area.width as usize).saturating_sub(right_width + 1);
     let left = truncate(&printable(&left), room);
     let gap = (area.width as usize).saturating_sub(left.width() + right_width);

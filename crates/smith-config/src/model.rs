@@ -234,6 +234,40 @@ pub struct ModelInfo {
     pub input_usd_per_mtok: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_usd_per_mtok: Option<f64>,
+    /// How hard the model thinks before answering. Unset: the model's own default (nothing is sent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+}
+
+/// How hard a model thinks before it answers. Each provider translates it into its own option: OpenAI and
+/// OpenAI-compatible servers (Ollama, LM Studio, vLLM, Gemini) get `reasoning_effort` (`off` is `"none"`);
+/// Anthropic gets `output_config.effort` (`off` is `"low"`: current Claude models keep thinking on). A model
+/// without such a control may reject the request; leave it unset for those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// No thinking: the answer starts at once and uses less context.
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 4] = [Effort::Off, Effort::Low, Effort::Medium, Effort::High];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Off => "off",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.as_str() == text)
+    }
 }
 
 /// Session limits. An untrusted project file may lower these, never raise them.

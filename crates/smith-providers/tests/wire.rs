@@ -31,6 +31,7 @@ fn provider(kind: ProviderKind, url: &str, with_key: bool) -> std::sync::Arc<dyn
 
 fn request() -> ChatRequest {
     ChatRequest {
+        effort: None,
         model: "m1".into(),
         system: "be brief".into(),
         messages: vec![
@@ -471,4 +472,51 @@ async fn a_huge_error_body_is_cut() {
         [Err(ProviderError::Http { body, .. })] => assert!(body.len() < 2100, "{}", body.len()),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+/// Effort goes out as each API names it, and not at all when unset (the model's default).
+#[tokio::test]
+async fn effort_is_sent_in_each_providers_own_terms() {
+    use smith_config::Effort;
+    let sent = |kind: ProviderKind, sse: &'static str, effort: Option<Effort>| async move {
+        let server = FakeServer::start(vec![Reply::sse(sse)])
+            .await
+            .expect("server");
+        let p = provider(kind, &format!("{}/v1/", server.url), true);
+        let mut req = request();
+        req.effort = effort;
+        collect(p.stream(req)).await;
+        server.requests()[0].json()
+    };
+    let compatible = ProviderKind::OpenaiCompatible;
+    assert!(
+        sent(compatible, OPENAI_SSE, None)
+            .await
+            .get("reasoning_effort")
+            .is_none()
+    );
+    assert_eq!(
+        sent(compatible, OPENAI_SSE, Some(Effort::Off)).await["reasoning_effort"],
+        "none"
+    );
+    assert_eq!(
+        sent(ProviderKind::Openai, OPENAI_SSE, Some(Effort::High)).await["reasoning_effort"],
+        "high"
+    );
+    let anthropic = ProviderKind::Anthropic;
+    assert!(
+        sent(anthropic, ANTHROPIC_SSE, None)
+            .await
+            .get("output_config")
+            .is_none()
+    );
+    assert_eq!(
+        sent(anthropic, ANTHROPIC_SSE, Some(Effort::Medium)).await["output_config"],
+        json!({"effort": "medium"})
+    );
+    assert_eq!(
+        sent(anthropic, ANTHROPIC_SSE, Some(Effort::Off)).await["output_config"]["effort"],
+        "low",
+        "Claude can't switch thinking off"
+    );
 }

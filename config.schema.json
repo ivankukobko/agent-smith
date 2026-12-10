@@ -245,9 +245,38 @@
             "null"
           ],
           "format": "double"
+        },
+        "effort": {
+          "description": "How hard the model thinks before answering. Unset: the model's own default (nothing is sent).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
+    },
+    "Effort": {
+      "description": "How hard a model thinks before it answers. Each provider translates it into its own option: OpenAI and\nOpenAI-compatible servers (Ollama, LM Studio, vLLM, Gemini) get `reasoning_effort` (`off` is `\"none\"`);\nAnthropic gets `output_config.effort` (`off` is `\"low\"`: current Claude models keep thinking on). A model\nwithout such a control may reject the request; leave it unset for those.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "description": "No thinking: the answer starts at once and uses less context.",
+          "type": "string",
+          "const": "off"
+        }
+      ]
     },
     "Limits": {
       "description": "Session limits. An untrusted project file may lower these, never raise them.",

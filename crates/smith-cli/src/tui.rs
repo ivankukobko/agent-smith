@@ -74,6 +74,7 @@ pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
         model,
         mode: smith_tui::Mode::Approval(approval),
         root: shorten_home(&root.display().to_string()),
+        effort: session.config().effort,
         ..smith_tui::Status::default()
     };
     let models: Arc<dyn smith_tui::Host> = models;

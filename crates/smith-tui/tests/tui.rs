@@ -51,6 +51,7 @@ fn session_with(
             max_output_tokens: 1000,
             context_window: None,
             price: None,
+            effort: None,
         },
     )
 }
@@ -825,6 +826,7 @@ async fn rewind_takes_back_the_conversation_and_the_files() {
             max_output_tokens: 1000,
             context_window: None,
             price: None,
+            effort: None,
         },
     );
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
@@ -867,4 +869,43 @@ async fn rewind_takes_back_the_conversation_and_the_files() {
     assert!(app.entries.iter().any(
         |e| matches!(e, Entry::Notice(n) if n.contains("went back") && n.contains("deleted new.txt"))
     ));
+}
+
+/// `/effort off` reaches the next request, and the status line shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn effort_reaches_the_next_request() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("hi")]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (keys("/effort off"), 0),
+        (keys("hello"), 300),
+        (Vec::new(), 400),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.status.effort, Some(smith_config::Effort::Off));
+    assert_eq!(
+        provider.requests()[0].effort,
+        Some(smith_config::Effort::Off)
+    );
+    assert!(
+        screen(&terminal).contains("effort off"),
+        "{}",
+        screen(&terminal)
+    );
 }

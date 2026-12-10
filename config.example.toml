@@ -19,6 +19,9 @@ base_url = "http://localhost:11434/v1"
 # the model's maximum. Too high and Ollama silently drops the start of long conversations.
 context_window = 32768
 supports_tools = true
+# How hard the model thinks: "off", "low", "medium" or "high". Unset: the model's own default. "off" makes
+# answers start sooner and leaves more of a small context for the work. /effort changes it for one chat.
+# effort = "off"
 
 [providers.lmstudio]
 kind = "openai-compatible"

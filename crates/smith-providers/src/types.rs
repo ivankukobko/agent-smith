@@ -70,6 +70,8 @@ pub struct ChatRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDef>,
     pub max_output_tokens: u32,
+    /// How hard the model thinks; `None` sends nothing, leaving the model's default.
+    pub effort: Option<smith_config::Effort>,
 }
 
 /// Token counts. Events carry increments; the core sums them.

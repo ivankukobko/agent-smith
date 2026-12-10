@@ -87,6 +87,7 @@ impl SessionFactory for Factory {
                 max_output_tokens: 1000,
                 context_window: None,
                 price: None,
+                effort: None,
             },
         )
         .into())
