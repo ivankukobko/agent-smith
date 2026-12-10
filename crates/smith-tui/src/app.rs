@@ -85,6 +85,10 @@ pub enum PickerKind {
     Plan,
     /// A saved conversation to resume.
     Session,
+    /// A prompt to go back to before.
+    RewindTo,
+    /// What goes back (the conversation, the files): for the rewind point at this place in `rewind_points`.
+    RewindHow(usize),
 }
 
 /// Lines of a tool's output shown under it.
@@ -153,6 +157,14 @@ pub enum Action {
     Sessions,
     /// Resume the saved conversation with this id.
     Resume(String),
+    /// List the prompts to rewind to.
+    RewindPoints,
+    /// Go back to before prompt `index`: the conversation, the files, or both.
+    Rewind {
+        index: usize,
+        conversation: bool,
+        files: bool,
+    },
     /// Open a new chat on the same workspace (with this name, if given) and switch to it.
     NewChat(Option<String>),
     /// Switch to the chat at this index.
@@ -214,6 +226,8 @@ pub struct App {
     pub viewer: Option<Viewer>,
     /// The ids of the conversations in the resume picker, in its order.
     pub session_ids: Vec<String>,
+    /// The prompts `/rewind` offers, newest first.
+    pub rewind_points: Vec<smith_core::RewindPoint>,
     /// A saved conversation to resume as the app starts.
     pub resume: Option<String>,
     /// All the chats, for the tab bar (shown with more than one), and which one this is.
@@ -243,7 +257,7 @@ quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Op
 earlier prompts\n\
 Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
 in your shell and shows the model its output\n\
-/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /new (or /clear) starts \
+/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /new (or /clear) starts \
 a new conversation · /resume picks up a saved one\n\
 Ctrl+N opens another chat on this workspace · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
 · /help · /quit";
@@ -433,6 +447,23 @@ impl App {
                         PickerKind::Model => Action::SwitchModel { id, save },
                         PickerKind::Session => match self.session_ids.get(index) {
                             Some(id) => Action::Resume(id.clone()),
+                            None => Action::None,
+                        },
+                        PickerKind::RewindTo => {
+                            self.choose_rewind(index);
+                            Action::None
+                        }
+                        PickerKind::RewindHow(at) => match self.rewind_points.get(at) {
+                            Some(point) => {
+                                let (conversation, files) = rewind_choices(point.files.len())
+                                    .get(index)
+                                    .map_or((false, false), |c| (c.2, c.3));
+                                Action::Rewind {
+                                    index: point.index,
+                                    conversation,
+                                    files,
+                                }
+                            }
                             None => Action::None,
                         },
                         PickerKind::Plan => {
@@ -631,7 +662,7 @@ impl App {
                     self.entries.push(Entry::Notice(HELP.to_owned()));
                     Action::None
                 }
-                "model" | "undo" | "clear" | "new" | "resume" if self.busy => {
+                "model" | "undo" | "clear" | "new" | "resume" | "rewind" if self.busy => {
                     self.entries.push(Entry::Notice(
                         "wait for the prompt to finish, or press Ctrl+C".into(),
                     ));
@@ -678,6 +709,7 @@ impl App {
                     self.status.context = None;
                     Action::Clear
                 }
+                "rewind" => Action::RewindPoints,
                 "resume" if arg.is_empty() => Action::Sessions,
                 "resume" => Action::Resume(arg.to_owned()),
                 other => {
@@ -867,6 +899,88 @@ impl App {
     }
 
     /// Offers the saved conversations to resume.
+    /// Offers `points` (newest first) to rewind to.
+    pub fn open_rewind(&mut self, points: Vec<smith_core::RewindPoint>) {
+        if points.is_empty() {
+            self.entries
+                .push(Entry::Notice("no earlier prompts to go back to".into()));
+            return;
+        }
+        let choices = points
+            .iter()
+            .map(|p| {
+                let first = p.text.lines().next().unwrap_or_default();
+                let detail = match p.files.len() {
+                    0 => "no files changed since".to_owned(),
+                    n => {
+                        let shown: Vec<&str> = p.files.iter().take(3).map(String::as_str).collect();
+                        let more = if n > 3 { ", …" } else { "" };
+                        let files = if n == 1 { "file" } else { "files" };
+                        format!("{n} {files} changed since: {}{more}", shown.join(", "))
+                    }
+                };
+                Choice::new(first, detail)
+            })
+            .collect();
+        self.rewind_points = points;
+        self.picker = Some(Picker::new(
+            "Rewind to before a prompt",
+            "The conversation goes back to before the prompt you pick, and it comes back to the input to edit. \
+             Next you choose whether the files the agent changed since go back too.",
+            choices,
+        ));
+        self.picker_kind = PickerKind::RewindTo;
+    }
+
+    /// Asks what goes back for the rewind point at `at`.
+    fn choose_rewind(&mut self, at: usize) {
+        let Some(point) = self.rewind_points.get(at) else {
+            return;
+        };
+        let n = point.files.len();
+        let choices = rewind_choices(n)
+            .iter()
+            .map(|(label, detail, _, _)| Choice::new(*label, detail.replace("{n}", &n.to_string())))
+            .collect();
+        let first = point.text.lines().next().unwrap_or_default();
+        self.picker = Some(Picker::new(
+            "What goes back?",
+            format!("To before: {first}"),
+            choices,
+        ));
+        self.picker_kind = PickerKind::RewindHow(at);
+    }
+
+    /// A rewind finished: `entries` is the conversation now, when it went back; `files`, whether files did.
+    pub fn rewound(
+        &mut self,
+        entries: Option<Vec<Entry>>,
+        files: bool,
+        rewound: &smith_core::Rewound,
+    ) {
+        let mut note = if let Some(entries) = entries {
+            self.entries = entries;
+            self.scroll = 0;
+            self.status.context = None;
+            self.set_input(rewound.prompt.clone());
+            "went back to before that prompt; it's in the input to edit and send again".to_owned()
+        } else {
+            "put the files back; the conversation stays as it is".to_owned()
+        };
+        if files && rewound.restored.is_empty() && rewound.removed.is_empty() {
+            note.push_str("\nno files needed putting back");
+        } else if !files {
+            note.push_str("; the files stay as they are now");
+        }
+        for path in &rewound.restored {
+            note.push_str(&format!("\n  restored {path}"));
+        }
+        for path in &rewound.removed {
+            note.push_str(&format!("\n  deleted {path} (the agent had created it)"));
+        }
+        self.entries.push(Entry::Notice(note));
+    }
+
     pub fn open_sessions(&mut self, sessions: Vec<smith_core::SessionInfo>, now: u64) {
         if sessions.is_empty() {
             self.entries.push(Entry::Notice(
@@ -1063,6 +1177,35 @@ impl App {
 }
 
 /// How long before `now` the unix time `then` was, roughly.
+/// What `/rewind` offers to take back, after a prompt with `files` files changed since, in order: the picker's
+/// label and detail, and whether the conversation and the files go back.
+fn rewind_choices(files: usize) -> Vec<(&'static str, &'static str, bool, bool)> {
+    if files == 0 {
+        vec![("The conversation", "no files changed since", true, false)]
+    } else {
+        vec![
+            (
+                "The conversation and the files",
+                "puts back the {n} changed files too",
+                true,
+                true,
+            ),
+            (
+                "The conversation only",
+                "the files stay as they are now",
+                true,
+                false,
+            ),
+            (
+                "The files only",
+                "the conversation stays as it is",
+                false,
+                true,
+            ),
+        ]
+    }
+}
+
 pub(crate) fn ago(now: u64, then: u64) -> String {
     let secs = now.saturating_sub(then);
     match secs {

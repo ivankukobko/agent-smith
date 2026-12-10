@@ -217,31 +217,34 @@ impl smith_tui::Host for FakeModels {
     fn resume_session(&self, id: &str, session: &mut Session) -> Result<String, String> {
         assert_eq!(id, "1-a");
         *self.conversation.lock().expect("lock") = Some(id.to_owned());
-        session.restore(vec![
-            Message::user_text("where is the answer"),
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::ToolUse {
-                    id: "r1".into(),
-                    name: "read_file".into(),
-                    input: json!({"path": "README.md"}),
-                }],
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "r1".into(),
-                    content: "1\tThe answer is 42.".into(),
-                    is_error: false,
-                }],
-            },
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "It's 42.".into(),
-                }],
-            },
-        ]);
+        session.restore(
+            vec![
+                Message::user_text("where is the answer"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: "r1".into(),
+                        name: "read_file".into(),
+                        input: json!({"path": "README.md"}),
+                    }],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "r1".into(),
+                        content: "1\tThe answer is 42.".into(),
+                        is_error: false,
+                    }],
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: "It's 42.".into(),
+                    }],
+                },
+            ],
+            Vec::new(),
+        );
         Ok("resumed it".into())
     }
     fn fork(&self) -> Option<Arc<dyn smith_tui::Host>> {
@@ -777,4 +780,91 @@ async fn the_panel_opens_saved_conversations_once() {
     assert!(app.entries.contains(&Entry::Notice(
         "that conversation is open in this chat".into()
     )));
+}
+
+/// `/rewind` picks an earlier prompt, then what goes back: here the conversation and the file the agent made.
+/// The prompt comes back to the input.
+#[tokio::test(flavor = "multi_thread")]
+async fn rewind_takes_back_the_conversation_and_the_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir");
+    let cfg = Config {
+        approval: ApprovalMode::AutoEdit,
+        ..Config::default()
+    };
+    let policy = Policy::new(&cfg, None).expect("policy").with_sandbox(true);
+    let ws = Workspace::open(&root, policy.paths().clone())
+        .expect("workspace")
+        .with_checkpoints(smith_tools::CheckpointStore::new(
+            &tmp.path().join("state"),
+            &root,
+        ));
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "w",
+            "write_file",
+            json!({"path": "new.txt", "content": "hi\n"}),
+        ),
+        Step::text("made it"),
+        Step::text("second answer"),
+    ]));
+    let mut tools = smith_tools::read_only_tools();
+    tools.push(Arc::new(smith_tools::WriteFile));
+    let session = Session::new(
+        provider,
+        tools,
+        Arc::new(ws),
+        Arc::new(policy),
+        approver,
+        SessionConfig {
+            model: "m".into(),
+            system_prompt: "sys".into(),
+            limits: Limits::default(),
+            max_output_tokens: 1000,
+            context_window: None,
+            price: None,
+        },
+    );
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let key =
+        |code| -> io::Result<Event> { Ok(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))) };
+    // The picker lists the newest prompt first: Down picks "make a file"; Enter takes the first choice,
+    // the conversation and the files.
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (keys("make a file"), 0),
+        (keys("second"), 400),
+        (keys("/rewind"), 400),
+        (vec![key(KeyCode::Down), key(KeyCode::Enter)], 300),
+        (vec![key(KeyCode::Enter)], 100),
+        (Vec::new(), 400),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert!(
+        !root.join("new.txt").exists(),
+        "the file the agent made is gone"
+    );
+    assert_eq!(app.input, "make a file", "the prompt is back to edit");
+    assert!(
+        !app.entries.iter().any(|e| matches!(e, Entry::User(_))),
+        "{:#?}",
+        app.entries
+    );
+    assert!(app.entries.iter().any(
+        |e| matches!(e, Entry::Notice(n) if n.contains("went back") && n.contains("deleted new.txt"))
+    ));
 }

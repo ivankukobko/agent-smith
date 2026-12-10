@@ -14,12 +14,14 @@ use serde_json::Value;
 
 mod context;
 mod prompt;
+mod rewind;
 mod session;
 mod store;
 mod stuck;
 mod tool_search;
 
 pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
+pub use rewind::{PromptMark, RewindPoint, Rewound};
 pub use session::{Price, Session, SessionConfig, SessionTemplate};
 pub use smith_providers::Usage;
 pub use store::{

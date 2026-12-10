@@ -100,14 +100,41 @@ impl CheckpointStore {
         all
     }
 
+    /// The checkpoint `id`, if it exists (a prompt that changed nothing leaves none).
+    pub fn get(&self, id: &str) -> Option<Checkpoint> {
+        if id.contains(['/', '\\']) || id.starts_with('.') {
+            return None;
+        }
+        let text = fs::read_to_string(self.dir.join(id).join(MANIFEST)).ok()?;
+        let manifest = serde_json::from_str(&text).ok()?;
+        Some(Checkpoint {
+            id: id.to_owned(),
+            manifest,
+        })
+    }
+
     /// Restores the files of the newest checkpoint that hasn't been undone, through `workspace` (so its write
     /// rules still apply), and marks it undone. `None` if there is nothing to undo.
     pub fn undo_latest(&self, workspace: &Workspace) -> Result<Option<Undone>, ToolError> {
-        let Some(Checkpoint { id, mut manifest }) =
-            self.list().into_iter().find(|c| !c.manifest.undone)
-        else {
-            return Ok(None);
-        };
+        match self.list().into_iter().find(|c| !c.manifest.undone) {
+            Some(checkpoint) => self.undo_checkpoint(checkpoint, workspace).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// [`CheckpointStore::undo_latest`] for checkpoint `id`; `None` if it doesn't exist or was undone already.
+    pub fn undo(&self, id: &str, workspace: &Workspace) -> Result<Option<Undone>, ToolError> {
+        match self.get(id).filter(|c| !c.manifest.undone) {
+            Some(checkpoint) => self.undo_checkpoint(checkpoint, workspace).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn undo_checkpoint(
+        &self,
+        Checkpoint { id, mut manifest }: Checkpoint,
+        workspace: &Workspace,
+    ) -> Result<Undone, ToolError> {
         let dir = self.dir.join(&id);
         let mut undone = Undone {
             label: manifest.label.clone(),
@@ -134,7 +161,7 @@ impl CheckpointStore {
         manifest.undone = true;
         write_manifest(&dir, &manifest)
             .map_err(|e| ToolError::Io(format!("checkpoint {id}: {e}")))?;
-        Ok(Some(undone))
+        Ok(undone)
     }
 }
 
@@ -142,6 +169,8 @@ impl CheckpointStore {
 /// change nothing leave nothing behind.
 #[derive(Debug)]
 pub(crate) struct Recorder {
+    /// The checkpoint's id, chosen when the prompt starts.
+    pub id: String,
     store: CheckpointStore,
     root: PathBuf,
     label: String,
@@ -158,6 +187,7 @@ impl Recorder {
         }
         let label = short;
         Self {
+            id: new_id(),
             store,
             root: root.to_owned(),
             label,
@@ -175,7 +205,7 @@ impl Recorder {
         let dir = match &self.dir {
             Some(dir) => dir.clone(),
             None => {
-                let dir = self.store.dir.join(new_id());
+                let dir = self.store.dir.join(&self.id);
                 fs::create_dir_all(&dir)?;
                 // Copies of project files: private to the user, like the files they came from should be.
                 #[cfg(unix)]

@@ -12,6 +12,8 @@ use smith_providers::{
     Usage,
 };
 use smith_tools::{AuditEvent, AuditLog, Tool, Workspace};
+
+use crate::rewind::{PromptMark, RewindPoint, Rewound};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -79,6 +81,10 @@ pub struct Session {
     /// change the workspace and keeps it to the end, so only one chat changes files or runs commands at a time.
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     edit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Where each prompt of the conversation starts, for rewinding.
+    marks: Vec<PromptMark>,
+    /// What the next prompt is called in `marks` and its checkpoint, when that isn't the prompt itself.
+    next_label: Option<String>,
 }
 
 /// A session's settings without its conversation: makes new sibling sessions (see [`Session::sibling`]).
@@ -117,6 +123,8 @@ impl SessionTemplate {
             audit: self.audit.clone(),
             edit_lock: self.edit_lock.clone(),
             edit_guard: None,
+            marks: Vec::new(),
+            next_label: None,
         })
     }
 }
@@ -157,6 +165,8 @@ impl Session {
             audit: None,
             edit_lock: Arc::default(),
             edit_guard: None,
+            marks: Vec::new(),
+            next_label: None,
         }
     }
 
@@ -244,12 +254,112 @@ impl Session {
     /// Starts a new conversation: the history goes, the totals (usage, tool calls) and loaded tools stay.
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.marks.clear();
+    }
+
+    /// The next prompt is shown (and rewound to) as `label`: the prompt as typed, when what's sent adds to it
+    /// (attached files).
+    pub fn label_next_prompt(&mut self, label: &str) {
+        self.next_label = Some(label.to_owned());
+    }
+
+    /// Where each prompt starts, for saving with the conversation.
+    pub fn prompt_marks(&self) -> &[PromptMark] {
+        &self.marks
+    }
+
+    /// The prompts the conversation can go back to, newest first, each with the files changed since.
+    pub fn rewind_points(&self) -> Vec<RewindPoint> {
+        let store = self.workspace.checkpoints();
+        let mut files: Vec<String> = Vec::new();
+        let mut points = Vec::new();
+        for (index, mark) in self.marks.iter().enumerate().rev() {
+            for id in mark.checkpoints.iter().rev() {
+                let Some(checkpoint) = store.and_then(|s| s.get(id)) else {
+                    continue;
+                };
+                if checkpoint.manifest.undone {
+                    continue;
+                }
+                for entry in checkpoint.manifest.files {
+                    if !files.contains(&entry.path) {
+                        files.push(entry.path);
+                    }
+                }
+            }
+            points.push(RewindPoint {
+                index,
+                text: mark.text.clone(),
+                files: files.clone(),
+            });
+        }
+        points
+    }
+
+    /// Goes back to before prompt `index` (see [`Session::rewind_points`]): the conversation as it was then
+    /// (`conversation`), and the files the agent changed since put back (`files`). Changing files waits for no
+    /// one: if another chat is changing the workspace, this fails.
+    pub fn rewind(
+        &mut self,
+        index: usize,
+        conversation: bool,
+        files: bool,
+    ) -> Result<Rewound, String> {
+        let mark = self
+            .marks
+            .get(index)
+            .cloned()
+            .ok_or_else(|| format!("there's no prompt {index} to go back to"))?;
+        let mut rewound = Rewound {
+            prompt: mark.text.clone(),
+            ..Rewound::default()
+        };
+        if files {
+            let store = self.workspace.checkpoints().cloned().ok_or(
+                "there are no checkpoints (no state directory), so files can't be put back",
+            )?;
+            let _turn = self.edit_lock.clone().try_lock_owned().map_err(|_| {
+                "another chat is changing the workspace; rewind when it's done".to_owned()
+            })?;
+            let ids: Vec<&String> = self.marks[index..]
+                .iter()
+                .flat_map(|m| &m.checkpoints)
+                .collect();
+            for id in ids.into_iter().rev() {
+                if let Some(undone) = store.undo(id, &self.workspace).map_err(|e| e.to_string())? {
+                    for path in undone.restored {
+                        if !rewound.restored.contains(&path) {
+                            rewound.restored.push(path);
+                        }
+                    }
+                    rewound.removed.extend(undone.removed);
+                }
+            }
+            rewound.restored.retain(|p| !rewound.removed.contains(p));
+        }
+        if conversation {
+            self.roll_back((mark.messages, mark.blocks));
+            // Changes made by the prompts dropped here came after the prompt before them: rewinding to that one
+            // later still puts them back.
+            let dropped: Vec<String> = self
+                .marks
+                .drain(index..)
+                .flat_map(|m| m.checkpoints)
+                .collect();
+            if let Some(before) = self.marks.last_mut() {
+                before.checkpoints.extend(dropped);
+            }
+        }
+        Ok(rewound)
     }
 
     /// Picks up a saved conversation: its messages replace the history. Files the model read before aren't
     /// remembered as read, so it reads them again before changing them.
-    pub fn restore(&mut self, messages: Vec<Message>) {
+    pub fn restore(&mut self, messages: Vec<Message>, marks: Vec<PromptMark>) {
+        let len = messages.len();
         self.messages = messages;
+        // Marks past the conversation (a file edited by hand) can't be gone back to.
+        self.marks = marks.into_iter().filter(|m| m.messages <= len).collect();
     }
 
     /// Adds `text` to the conversation for the model to see with the next prompt (say, a command the user ran).
@@ -325,8 +435,15 @@ impl Session {
             self.messages.len(),
             self.messages.last().map_or(0, |m| m.content.len()),
         );
+        let label = self.next_label.take().unwrap_or_else(|| prompt.to_owned());
         self.push_user_text(prompt);
-        self.workspace.begin_checkpoint(prompt);
+        let checkpoint = self.workspace.begin_checkpoint(&label);
+        self.marks.push(PromptMark {
+            text: label,
+            messages: rollback.0,
+            blocks: rollback.1,
+            checkpoints: checkpoint.into_iter().collect(),
+        });
 
         let limits = self.config.limits.clone();
         let mut tool_defs = self.tool_defs();
@@ -354,7 +471,7 @@ impl Session {
                 Err(stop) => {
                     // Nothing was sent for this prompt: take it back, so the session stays usable.
                     if turns == 0 {
-                        self.roll_back(rollback);
+                        self.take_back_prompt(rollback);
                     }
                     break stop;
                 }
@@ -397,7 +514,7 @@ impl Session {
                     Ok(Some(Err(e))) => {
                         // Leave history as it was before a failed first request, so the prompt can be retried.
                         if turns == 1 {
-                            self.roll_back(rollback);
+                            self.take_back_prompt(rollback);
                         }
                         return Err(e.into());
                     }
@@ -673,6 +790,12 @@ impl Session {
     /// Adds text to the conversation as the user, merging into a trailing user message (tool results) so roles
     /// keep alternating, as Anthropic requires.
     /// Undoes everything after the `(message count, content count of the last message)` taken earlier.
+    /// Takes back the prompt just sent (nothing was answered): its messages and its mark.
+    fn take_back_prompt(&mut self, rollback: (usize, usize)) {
+        self.roll_back(rollback);
+        self.marks.pop();
+    }
+
     fn roll_back(&mut self, (len, last_content): (usize, usize)) {
         self.messages.truncate(len);
         if let Some(last) = self.messages.last_mut() {

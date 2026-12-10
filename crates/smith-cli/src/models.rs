@@ -563,7 +563,13 @@ impl smith_tui::Host for Switcher {
         let (id, created) = lock(&self.conversation).clone();
         let model = lock(&self.model).clone();
         store
-            .save(&id, created, &model, session.messages())
+            .save(
+                &id,
+                created,
+                &model,
+                session.messages(),
+                session.prompt_marks(),
+            )
             .map_err(|e| format!("{}: {e}", store.dir().display()))
     }
 
@@ -579,7 +585,7 @@ impl smith_tui::Host for Switcher {
             return Err("saving conversations is off ([sessions] save = false) or there is no state directory".into());
         };
         let saved = store.load(id).map_err(|e| e.to_string())?;
-        session.restore(saved.messages);
+        session.restore(saved.messages, saved.marks);
         *lock(&self.conversation) = (saved.id, saved.created);
         let model = lock(&self.model).clone();
         let used = if saved.model == model {

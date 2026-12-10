@@ -200,8 +200,11 @@ Rules that hold the shape together:
      `Host::server` asks the current model's loopback server (LM Studio's `/api/v1/models`, Ollama's
      `/api/ps`, llama.cpp's `/props`); `sysinfo` plus `ioreg`/`nvidia-smi`/sysfs read the machine. Its Chats section lists the chats and
      `Host::saved_sessions` minus those open (`Host::conversation`); clicks map to rows via `panel::target_at`.
-  8. Next: rewind to an earlier prompt (checkpoints per prompt already exist), a to-do panel, custom commands
-     from `.agent-smith/commands/*.md`.
+  8. *(done)* Rewind. `Session` keeps a `PromptMark` per prompt (where it starts in the conversation, as
+     typed, and its checkpoints; saved with the conversation). `Session::rewind` truncates the conversation
+     and/or undoes those checkpoints newest first, under the edit lock; marks a conversation-only rewind
+     drops hand their checkpoints to the prompt before, so earlier rewinds still reach those changes.
+  9. Next: a to-do panel, custom commands from `.agent-smith/commands/*.md`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

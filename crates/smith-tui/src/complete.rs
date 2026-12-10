@@ -34,6 +34,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("diff", "the workspace's changes"),
     ("undo", "undo the last prompt's file changes"),
     ("resume", "continue a saved conversation"),
+    (
+        "rewind",
+        "go back to before an earlier prompt: conversation, files or both",
+    ),
     ("new", "start a new conversation"),
     ("clear", "clear the screen and start a new conversation"),
     (

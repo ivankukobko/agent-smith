@@ -32,6 +32,9 @@ pub struct SavedSession {
     /// The first prompt, shortened.
     pub title: String,
     pub messages: Vec<Message>,
+    /// Where each prompt starts, for rewinding (absent in files saved before rewind existed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<crate::PromptMark>,
 }
 
 /// A saved conversation without its messages, for listing.
@@ -86,6 +89,7 @@ impl SessionStore {
         created: u64,
         model: &str,
         messages: &[Message],
+        marks: &[crate::PromptMark],
     ) -> io::Result<()> {
         let path = self.path(id)?;
         if messages.is_empty() {
@@ -100,6 +104,7 @@ impl SessionStore {
             updated: unix_now(),
             title: title_of(messages),
             messages: messages.to_vec(),
+            marks: marks.to_vec(),
         };
         let json = serde_json::to_vec(&saved).map_err(io::Error::other)?;
         self.make_dir()?;
@@ -260,26 +265,55 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SessionStore::new(tmp.path(), Path::new("/repo"), 2);
         assert!(store.list().is_empty());
-        store.save("1-a", 5, "m/x", &[]).expect("empty");
+        store.save("1-a", 5, "m/x", &[], &[]).expect("empty");
         assert!(store.list().is_empty(), "empty conversations aren't saved");
 
         let long = format!("fix   the\nbug {}", "x".repeat(100));
-        store.save("1-a", 5, "m/x", &convo(&long)).expect("save");
+        store
+            .save("1-a", 5, "m/x", &convo(&long), &[])
+            .expect("save");
         let saved = store.load("1-a").expect("load");
         assert_eq!(saved.messages, convo(&long));
         assert_eq!(saved.created, 5);
         assert!(saved.title.starts_with("fix the bug xxx") && saved.title.ends_with('…'));
         assert_eq!(saved.title.chars().count(), TITLE_CHARS + 1);
 
-        store.save("2-b", 6, "m/y", &convo("second")).expect("save");
-        store.save("3-c", 7, "m/y", &convo("third")).expect("save");
+        store
+            .save("2-b", 6, "m/y", &convo("second"), &[])
+            .expect("save");
+        store
+            .save("3-c", 7, "m/y", &convo("third"), &[])
+            .expect("save");
         let ids: Vec<String> = store.list().into_iter().map(|s| s.id).collect();
         assert_eq!(ids.len(), 2, "keep = 2: {ids:?}");
         assert!(ids.contains(&"3-c".to_owned()));
         assert_eq!(store.latest().map(|s| s.prompts), Some(1));
 
         assert!(store.load("../etc/passwd").is_err());
-        assert!(store.save("a/b", 1, "m", &convo("x")).is_err());
+        assert!(store.save("a/b", 1, "m", &convo("x"), &[]).is_err());
+    }
+
+    #[test]
+    fn prompt_marks_are_saved_and_older_files_still_load() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::new(tmp.path(), Path::new("/w"), 10);
+        let mark = crate::PromptMark {
+            text: "hi".into(),
+            messages: 0,
+            blocks: 0,
+            checkpoints: vec!["123-1-0".into()],
+        };
+        store
+            .save("1-a", 1, "m", &convo("hi"), std::slice::from_ref(&mark))
+            .expect("save");
+        assert_eq!(store.load("1-a").expect("load").marks, [mark]);
+        // Saved before rewind existed: no marks.
+        let path = store.dir.join("1-a.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        json.as_object_mut().expect("object").remove("marks");
+        std::fs::write(&path, json.to_string()).expect("write");
+        assert!(store.load("1-a").expect("load").marks.is_empty());
     }
 
     #[cfg(unix)]
@@ -288,7 +322,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SessionStore::new(tmp.path(), Path::new("/repo"), 5);
-        store.save("1-a", 1, "m", &convo("hi")).expect("save");
+        store.save("1-a", 1, "m", &convo("hi"), &[]).expect("save");
         let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode(&store.dir().join("1-a.json")), 0o600);
         assert_eq!(mode(store.dir()), 0o700);

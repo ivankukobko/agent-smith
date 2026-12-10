@@ -292,6 +292,12 @@ enum Job {
     },
     Diff,
     Sessions,
+    RewindPoints,
+    Rewind {
+        index: usize,
+        conversation: bool,
+        files: bool,
+    },
     Resume(String),
     /// A sibling session and host for a new chat, asking `Arc<dyn Approver>`.
     /// A command the user typed after `!`.
@@ -320,6 +326,9 @@ enum Report {
     Sessions(Vec<SessionInfo>),
     /// A conversation was resumed: its transcript, and what to say about it.
     Resumed(Vec<Entry>, String),
+    RewindPoints(Vec<smith_core::RewindPoint>),
+    /// The conversation now (when it went back), whether files went back, and what happened.
+    Rewound(Result<(Option<Vec<Entry>>, bool, smith_core::Rewound), String>),
     /// A `!command` finished.
     ShellDone,
     /// The workspace's files, for `@` completion.
@@ -344,7 +353,12 @@ async fn worker(
         let prompt = matches!(job, Job::Prompt(..) | Job::Shell(..));
         match job {
             Job::Prompt(prompt, cancel) => {
-                let (prompt, attached) = attach_mentions(&session, &prompt);
+                let (sent, attached) = attach_mentions(&session, &prompt);
+                if !attached.is_empty() {
+                    // Rewinding brings back what was typed, not the attached files.
+                    session.label_next_prompt(&prompt);
+                }
+                let prompt = sent;
                 if !attached.is_empty() {
                     let _ = out.send(Report::Note(format!("attached {}", attached.join(", "))));
                 }
@@ -427,6 +441,30 @@ async fn worker(
                     output,
                 });
                 let _ = out.send(Report::ShellDone);
+            }
+            Job::RewindPoints => {
+                let _ = out.send(Report::RewindPoints(session.rewind_points()));
+            }
+            Job::Rewind {
+                index,
+                conversation,
+                files,
+            } => {
+                let report = match session.rewind(index, conversation, files) {
+                    Ok(rewound) => {
+                        if let Some(host) = &models
+                            && let Err(e) = host.save_session(&session)
+                        {
+                            let _ = out.send(Report::Failed(format!(
+                                "couldn't save the conversation: {e}"
+                            )));
+                        }
+                        let entries = conversation.then(|| transcript(&session));
+                        Report::Rewound(Ok((entries, files, rewound)))
+                    }
+                    Err(e) => Report::Rewound(Err(e)),
+                };
+                let _ = out.send(report);
             }
             Job::Sessions => {
                 let list = models
@@ -872,6 +910,16 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
             chat.prompt(prompt);
         }
         app::Action::Sessions => chat.send(Job::Sessions),
+        app::Action::RewindPoints => chat.send(Job::RewindPoints),
+        app::Action::Rewind {
+            index,
+            conversation,
+            files,
+        } => chat.send(Job::Rewind {
+            index,
+            conversation,
+            files,
+        }),
         app::Action::Resume(id) => return Control::Resume(id),
         app::Action::Diff => chat.send(Job::Diff),
         app::Action::Shell(command) => chat.send(Job::Shell(command, CancellationToken::new())),
@@ -927,6 +975,9 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
         Report::ModeKept(mode) => app.status.mode = mode,
         Report::Show(title, diff, text) => app.show(&title, diff, &text),
         Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
+        Report::RewindPoints(points) => app.open_rewind(points),
+        Report::Rewound(Ok((entries, files, rewound))) => app.rewound(entries, files, &rewound),
+        Report::Rewound(Err(e)) => app.entries.push(Entry::Error(format!("can't rewind: {e}"))),
         Report::Resumed(entries, note) => {
             app.entries = entries;
             app.entries.push(Entry::Notice(note));

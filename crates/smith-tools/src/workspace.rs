@@ -98,10 +98,13 @@ impl Workspace {
     }
 
     /// Starts a new checkpoint (one per prompt): the next change to each file saves its original first.
-    pub fn begin_checkpoint(&self, label: &str) {
-        if let Some(store) = &self.checkpoints {
-            *lock(&self.recorder) = Some(Recorder::new(store.clone(), &self.root, label));
-        }
+    /// Returns its id, when there's a checkpoint store.
+    pub fn begin_checkpoint(&self, label: &str) -> Option<String> {
+        let store = self.checkpoints.as_ref()?;
+        let recorder = Recorder::new(store.clone(), &self.root, label);
+        let id = recorder.id.clone();
+        *lock(&self.recorder) = Some(recorder);
+        Some(id)
     }
 
     /// Canonical absolute root.

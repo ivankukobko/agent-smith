@@ -168,8 +168,10 @@ When it finishes, smith asks whether to carry the plan out, in auto-edit or ask 
 
 Commands: `/model` picks another model (Enter: for this session; `s`: also make it the default), or
 `/model provider/name`; `/diff` shows the workspace's uncommitted changes (`git diff` against `HEAD`, plus
-untracked files); `/undo` reverts the files the last prompt changed; `/new` (or `/clear`) starts a new
-conversation; `/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
+untracked files); `/undo` reverts the files the last prompt changed; `/rewind` goes back to before an
+earlier prompt (pick it, then whether the conversation, the files the agent changed since, or both go back;
+the prompt returns to the input to edit and send again); `/new` (or `/clear`) starts a new conversation;
+`/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
 
 **The side panel** (F2 or `/panel`, in windows at least 100 columns wide) lists the chats (● working, ? waiting
