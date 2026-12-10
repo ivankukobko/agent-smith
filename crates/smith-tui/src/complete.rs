@@ -1,16 +1,83 @@
-//! `@file` completion: fuzzy matching of workspace paths.
+//! Completion popups: `@file` (fuzzy matching of workspace paths) and `/command`.
 
 /// Matches shown at most.
 pub const MAX_MATCHES: usize = 8;
 
-/// The completion popup: the `@` being completed and the paths that match it.
+/// What a popup completes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    File,
+    Command,
+}
+
+/// The completion popup: the `@` or `/` being completed and what matches it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Completion {
-    /// Char index of the `@` in the input.
+    pub kind: Kind,
+    /// Char index of the `@` or `/` in the input.
     pub start: usize,
     pub query: String,
     pub matches: Vec<String>,
+    /// What each match is (commands' descriptions); empty for files.
+    pub details: Vec<String>,
     pub selected: usize,
+}
+
+/// The slash commands and what they do. Each works without an argument; the description says what one adds.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("model", "pick a model · /model <provider/model>"),
+    (
+        "mode",
+        "list modes · /mode plan|read-only|ask|auto-edit|auto",
+    ),
+    ("diff", "the workspace's changes"),
+    ("undo", "undo the last prompt's file changes"),
+    ("resume", "continue a saved conversation"),
+    ("new", "start a new conversation"),
+    ("clear", "clear the screen and start a new conversation"),
+    (
+        "chat",
+        "list chats · /chat new [name] · /chat <n> · /chat close",
+    ),
+    ("panel", "show or hide the side panel (F2)"),
+    ("help", "keys and commands"),
+    ("quit", "leave smith"),
+];
+
+/// The commands matching `query` (what's typed after `/`): the one it names exactly, then those starting with it,
+/// then fuzzy matches.
+pub fn commands(query: &str) -> Vec<(&'static str, &'static str)> {
+    let query = query.to_lowercase();
+    let mut scored: Vec<(bool, i64, usize)> = COMMANDS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (name, _))| {
+            let prefix = name.starts_with(&query);
+            score(&query, name).map(|s| (prefix, s, i))
+        })
+        .collect();
+    // Exactly the name, then prefix matches in the table's order, then the rest by score.
+    scored.sort_by(|a, b| {
+        let (exact_a, exact_b) = (COMMANDS[a.2].0 == query, COMMANDS[b.2].0 == query);
+        if exact_a != exact_b {
+            return exact_b.cmp(&exact_a);
+        }
+        b.0.cmp(&a.0).then(if a.0 && b.0 {
+            a.2.cmp(&b.2)
+        } else {
+            b.1.cmp(&a.1).then(a.2.cmp(&b.2))
+        })
+    });
+    scored.into_iter().map(|(_, _, i)| COMMANDS[i]).collect()
+}
+
+/// The `/command` being typed: the text after the `/` up to the cursor, when the input starts with `/` and the
+/// cursor is still in its first word.
+pub fn command_at(input: &str, cursor: usize) -> Option<String> {
+    let typed: String = input.chars().take(cursor).collect();
+    let name = typed.strip_prefix('/')?;
+    (!name.contains(char::is_whitespace) && !name.contains('/')).then(|| name.to_owned())
 }
 
 /// How well `path` matches `query`: every query char in order (case-insensitive), more for runs of chars, for
@@ -136,5 +203,21 @@ mod tests {
             mentions("compare @src/a.rs, @b.md and @src/a.rs. a@b.c @"),
             ["src/a.rs", "b.md"]
         );
+    }
+
+    #[test]
+    fn commands_match_by_prefix_then_fuzzily() {
+        let names = |q: &str| commands(q).iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(names("").len(), COMMANDS.len());
+        assert_eq!(names("")[0], "model");
+        assert_eq!(names("m")[..2], ["model", "mode"], "prefix matches first");
+        assert_eq!(names("mode"), ["mode", "model"], "the exact name first");
+        assert_eq!(names("re")[0], "resume");
+        assert_eq!(names("pnl"), ["panel"]);
+        assert!(names("zz").is_empty());
+        assert_eq!(command_at("/mo", 3), Some("mo".into()));
+        assert_eq!(command_at("/model x", 8), None, "past the command's name");
+        assert_eq!(command_at("/usr/bin", 8), None, "a path, not a command");
+        assert_eq!(command_at("hi /mo", 6), None);
     }
 }

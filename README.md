@@ -148,6 +148,7 @@ Edits show their diff in the transcript too.
 | Key | |
 |---|---|
 | Enter / Alt+Enter | send / new line (pasted text keeps its newlines); while a prompt runs, Enter queues the next |
+| `/` | list the commands with what each does (Enter runs one, Tab completes it to add an argument) |
 | `@` | complete a workspace file path (fuzzy; Tab or Enter takes it, Esc closes) |
 | Ctrl+C | cancel the running prompt; when idle, clear the input, then quit |
 | Shift+Tab | switch mode: ask → auto-edit → auto → plan |

@@ -326,24 +326,46 @@ fn draw_completion(
     input: Rect,
     above: Rect,
 ) {
+    let commands = completion.kind == crate::complete::Kind::Command;
     let rows: Vec<Line<'static>> = if completion.matches.is_empty() {
-        let note = if loading {
+        let note = if commands {
+            " no matching command; /help lists them"
+        } else if loading {
             " loading files…"
         } else {
             " no matching files"
         };
         vec![Line::from(note).dark_gray()]
     } else {
+        let name_width = completion
+            .matches
+            .iter()
+            .map(|m| m.width())
+            .max()
+            .unwrap_or(0);
         completion
             .matches
             .iter()
             .enumerate()
-            .map(|(i, path)| {
-                let text = format!(" {} ", printable(path));
-                if i == completion.selected {
-                    Line::from(text).style(Style::new().fg(Color::Black).bg(Color::Cyan))
+            .map(|(i, name)| {
+                let selected = i == completion.selected;
+                let mut spans = if commands {
+                    vec![Span::raw(format!(" /{name:<name_width$}  "))]
                 } else {
-                    Line::from(text)
+                    vec![Span::raw(format!(" {} ", printable(name)))]
+                };
+                if let Some(what) = completion.details.get(i) {
+                    spans.push(if selected {
+                        Span::raw(format!("{what} "))
+                    } else {
+                        Span::styled(format!("{what} "), Style::new().fg(Color::DarkGray))
+                    });
+                }
+                let line = Line::from(spans);
+                if selected {
+                    line.style(Style::new().fg(Color::Black).bg(Color::Cyan))
+                } else {
+                    line
                 }
             })
             .collect()
@@ -368,7 +390,14 @@ fn draw_completion(
         height: height as u16,
     };
     let block = Block::bordered()
-        .title_bottom(Line::from(" Tab takes · Esc closes ").dark_gray())
+        .title_bottom(
+            Line::from(if commands {
+                " Enter runs · Tab completes · Esc closes "
+            } else {
+                " Tab takes · Esc closes "
+            })
+            .dark_gray(),
+        )
         .border_style(Style::new().fg(Color::Cyan));
     let inner = block.inner(area);
     frame.render_widget(Clear, area);

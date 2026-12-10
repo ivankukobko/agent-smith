@@ -236,7 +236,7 @@ pub struct App {
 /// Sent when the user accepts a plan.
 const PLAN_GO: &str = "Go ahead: carry out the plan.";
 
-pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · F2 or /panel shows the side panel · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
+pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · / lists commands · F2 or /panel shows the side panel · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
 quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Option- or Shift-drag) · Up/Down recall \
 earlier prompts\n\
 Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
@@ -265,7 +265,10 @@ impl App {
         let action = self.handle_key_inner(key);
         self.update_completion();
         if action == Action::None
-            && self.completion.is_some()
+            && self
+                .completion
+                .as_ref()
+                .is_some_and(|c| c.kind == complete::Kind::File)
             && self.files.is_none()
             && !self.files_requested
         {
@@ -275,9 +278,26 @@ impl App {
         action
     }
 
-    /// Keys for the `@file` popup when it shows matches: Tab or Enter takes one, Up/Down move, Esc closes it.
+    /// Keys for a popup that shows matches: Tab or Enter takes one (Enter runs a command), Up/Down move, Esc
+    /// closes it.
     fn complete_key(&mut self, key: KeyEvent) -> Option<Action> {
         let completion = self.completion.as_mut().filter(|c| !c.matches.is_empty())?;
+        if completion.kind == complete::Kind::Command {
+            let name = completion.matches[completion.selected].clone();
+            match key.code {
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    self.completion = None;
+                    self.set_input(format!("/{name}"));
+                    return Some(self.submit());
+                }
+                KeyCode::Tab if key.modifiers.is_empty() => {
+                    self.completion = None;
+                    self.set_input(format!("/{name} "));
+                    return Some(Action::None);
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
                 let path = completion.matches[completion.selected].clone();
@@ -303,6 +323,35 @@ impl App {
 
     /// Opens, updates or closes the `@file` popup for where the cursor is.
     pub fn update_completion(&mut self) {
+        if !self.input.contains('\n')
+            && let Some(query) = complete::command_at(&self.input, self.cursor)
+        {
+            if self.dismissed == Some(0) {
+                return;
+            }
+            let (matches, details) = complete::commands(&query)
+                .into_iter()
+                .map(|(name, what)| (name.to_owned(), what.to_owned()))
+                .unzip();
+            let selected = match &self.completion {
+                Some(c) if c.kind == complete::Kind::Command && c.query == query => c.selected,
+                _ => 0,
+            };
+            let completion = Completion {
+                kind: complete::Kind::Command,
+                start: 0,
+                query,
+                matches,
+                details,
+                selected,
+            };
+            let last = completion.matches.len().saturating_sub(1);
+            self.completion = Some(Completion {
+                selected: completion.selected.min(last),
+                ..completion
+            });
+            return;
+        }
         let Some((start, query)) = complete::mention_at(&self.input, self.cursor) else {
             self.completion = None;
             self.dismissed = None;
@@ -323,9 +372,11 @@ impl App {
             _ => 0,
         };
         self.completion = Some(Completion {
+            kind: complete::Kind::File,
             start,
             query,
             matches,
+            details: Vec::new(),
             selected,
         });
     }
@@ -1131,6 +1182,55 @@ mod tests {
         typed(&mut app, "!pwd");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.input, "!pwd");
+    }
+
+    #[test]
+    fn slash_lists_commands() {
+        let mut app = App::default();
+        typed(&mut app, "/");
+        let names = |app: &App| {
+            app.completion
+                .as_ref()
+                .map(|c| c.matches.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(names(&app).len(), complete::COMMANDS.len());
+        assert_eq!(
+            app.completion.as_ref().map(|c| c.details.len()),
+            Some(complete::COMMANDS.len())
+        );
+        typed(&mut app, "mo");
+        assert_eq!(names(&app), ["model", "mode"]);
+        // Down, then Enter runs the selected command.
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(app.input.is_empty() && app.completion.is_none());
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(n)) if n.starts_with("mode:")));
+        // The whole name typed: Enter runs that one, not a longer one.
+        typed(&mut app, "/mode");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(n)) if n.starts_with("mode:")));
+        // Tab completes the name, to type an argument; the popup closes past the name.
+        typed(&mut app, "/pa");
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), Action::None);
+        assert_eq!(app.input, "/panel ");
+        typed(&mut app, "x");
+        assert!(app.completion.is_none());
+        // Esc closes it; Enter then sends what's typed.
+        app.set_input(String::new());
+        typed(&mut app, "/zz");
+        assert_eq!(names(&app), Vec::<String>::new());
+        app.set_input("/u".into());
+        app.update_completion();
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.completion.is_none());
+        typed(&mut app, "x");
+        assert!(
+            app.completion.is_none(),
+            "stays closed while typing the same command"
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("/ux")));
     }
 
     #[test]
