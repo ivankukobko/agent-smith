@@ -155,7 +155,7 @@ Edits show their diff in the transcript too.
 | PageUp / PageDown, Shift+↑ / ↓, mouse wheel | scroll the transcript (on a Mac without PageUp: Fn+↑ in iTerm2, Shift+Fn+↑ in Terminal.app) |
 | Ctrl+O | the latest tool call in full: its diff and whole output (Esc closes) |
 | Ctrl+N | open another chat on the same workspace |
-| Alt+1…9, Alt+← / → | switch chats (or `/chat <n>`, for terminals where Option isn't Meta) |
+| Alt+1…9, Alt+← / →, a click on its tab | switch chats (or `/chat <n>`, for terminals where Option isn't Meta) |
 
 smith takes the mouse for wheel scrolling, so to select text hold Option while dragging (iTerm2), Fn
 (Terminal.app) or Shift (most other terminals).

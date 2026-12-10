@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, MouseEventKind,
+    EventStream, MouseButton, MouseEventKind,
 };
 use futures_util::future::{self, BoxFuture};
 use futures_util::{Stream, StreamExt};
@@ -910,14 +910,23 @@ where
                     chats[active].app.paste(&text);
                     Control::Stay
                 }
-                Some(Ok(Event::Mouse(mouse))) => {
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => chats[active].app.scroll_lines(WHEEL_LINES),
-                        MouseEventKind::ScrollDown => chats[active].app.scroll_lines(-WHEEL_LINES),
-                        _ => {}
+                Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        chats[active].app.scroll_lines(WHEEL_LINES);
+                        Control::Stay
                     }
-                    Control::Stay
-                }
+                    MouseEventKind::ScrollDown => {
+                        chats[active].app.scroll_lines(-WHEEL_LINES);
+                        Control::Stay
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if mouse.row == 0 => {
+                        match ui::tab_at(&chats[active].app.tabs, mouse.column) {
+                            Some(i) => Control::Select(i),
+                            None => Control::Stay,
+                        }
+                    }
+                    _ => Control::Stay,
+                },
                 Some(Ok(_)) => Control::Stay,
                 Some(Err(e)) => return Err(e),
                 None => {

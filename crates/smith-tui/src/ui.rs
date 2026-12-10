@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Entry, ToolState};
+use crate::app::{App, Entry, Tab, ToolState};
 use crate::complete::Completion;
 use crate::picker::Picker;
 use crate::viewer::{LineKind, Viewer, diff_kind};
@@ -369,17 +369,37 @@ fn draw_completion(
 }
 
 /// The chats, one per tab: number, name, and whether each is working (●) or waiting for an approval (?).
+/// A chat's label in the tab row.
+fn tab_label(i: usize, tab: &Tab) -> String {
+    let mark = if tab.asking {
+        " ?"
+    } else if tab.busy {
+        " ●"
+    } else {
+        ""
+    };
+    format!(" {} {}{mark} ", i + 1, printable(&tab.name))
+}
+
+/// The chat whose tab is at `column` of the tab row (the top row, shown with more than one chat).
+pub(crate) fn tab_at(tabs: &[Tab], column: u16) -> Option<usize> {
+    if tabs.len() < 2 {
+        return None;
+    }
+    let mut end = 0usize;
+    for (i, tab) in tabs.iter().enumerate() {
+        end += tab_label(i, tab).width();
+        if usize::from(column) < end {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     for (i, tab) in app.tabs.iter().enumerate() {
-        let mark = if tab.asking {
-            " ?"
-        } else if tab.busy {
-            " ●"
-        } else {
-            ""
-        };
-        let label = format!(" {} {}{mark} ", i + 1, printable(&tab.name));
+        let label = tab_label(i, tab);
         spans.push(if i == app.active_tab {
             Span::styled(label, Style::new().fg(Color::Black).bg(Color::Cyan).bold())
         } else if tab.asking {
@@ -670,6 +690,23 @@ fn cursor_at(text: &str, cursor: usize, width: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_find_their_tab() {
+        let tab = |name: &str, busy| Tab {
+            name: name.into(),
+            busy,
+            asking: false,
+        };
+        // " 1 one ● " is 9 columns, " 2 two " 7.
+        let tabs = [tab("one", true), tab("two", false)];
+        assert_eq!(tab_at(&tabs, 0), Some(0));
+        assert_eq!(tab_at(&tabs, 8), Some(0));
+        assert_eq!(tab_at(&tabs, 9), Some(1));
+        assert_eq!(tab_at(&tabs, 15), Some(1));
+        assert_eq!(tab_at(&tabs, 16), None);
+        assert_eq!(tab_at(&tabs[..1], 0), None, "no tab row with one chat");
+    }
 
     #[test]
     fn wraps_at_spaces_and_breaks_long_words() {

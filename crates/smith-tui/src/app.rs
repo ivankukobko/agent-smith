@@ -239,7 +239,7 @@ Enter while a prompt runs queues the next one · @path attaches a file (Tab comp
 in your shell and shows the model its output\n\
 /mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /new (or /clear) starts \
 a new conversation · /resume picks up a saved one\n\
-Ctrl+N opens another chat on this workspace · Alt+1…9 or Alt+←/→ switch chats · /chat lists them · /chat close \
+Ctrl+N opens another chat on this workspace · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
 · /help · /quit";
 
 impl App {
@@ -784,7 +784,7 @@ impl App {
                     })
                     .collect();
                 self.entries.push(Entry::Notice(format!(
-                    "chats:\n{}\nCtrl+N or /chat new opens one; Alt+1…9, Alt+←/→ or /chat <n> switch; /chat close \
+                    "chats:\n{}\nCtrl+N or /chat new opens one; Alt+1…9, Alt+←/→, a click on a tab or /chat <n> switch; /chat close \
                      closes this one",
                     list.join("\n")
                 )));

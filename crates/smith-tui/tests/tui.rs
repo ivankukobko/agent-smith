@@ -473,7 +473,7 @@ async fn resuming_rebuilds_the_transcript() {
 }
 
 /// Ctrl+N opens a second chat on the same workspace and switches to it; a prompt there stays in its transcript;
-/// Alt+←/→ move between the chats.
+/// Alt+←/→ and a click on a tab move between the chats.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_chat_has_its_own_transcript() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -484,12 +484,23 @@ async fn a_second_chat_has_its_own_transcript() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
     let key =
         |code, modifiers| -> io::Result<Event> { Ok(Event::Key(KeyEvent::new(code, modifiers))) };
+    let click = |column, row| -> io::Result<Event> {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        Ok(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
     // Paced: the new chat exists once its session arrives, and the prompt has to finish before switching.
     let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
         (vec![key(KeyCode::Char('n'), KeyModifiers::CONTROL)], 300),
         (keys("hello in two"), 500),
         (vec![key(KeyCode::Left, KeyModifiers::ALT)], 50),
-        (vec![key(KeyCode::Right, KeyModifiers::ALT)], 0),
+        // " 1 chat 1 " is ten columns, so column 12 is chat 2's tab; a click below the tab row switches nothing.
+        (vec![click(12, 0)], 50),
+        (vec![click(2, 5)], 0),
     ];
     let input = stream::iter(steps).then(|(events, pause)| async move {
         tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
