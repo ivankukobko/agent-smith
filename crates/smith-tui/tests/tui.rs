@@ -661,3 +661,51 @@ async fn the_wheel_scrolls_the_transcript() {
         screen(&terminal)
     );
 }
+
+/// Ctrl+N opens a chat at once, even while this one's prompt is still running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_chat_opens_while_a_prompt_runs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(
+        tmp.path(),
+        Arc::new(ScriptedProvider::new([Step::Hang])),
+        approver,
+    );
+    let host = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let key =
+        |code, modifiers| -> io::Result<Event> { Ok(Event::Key(KeyEvent::new(code, modifiers))) };
+    // If the new chat waited for the prompt, it would open only after Ctrl+C, and be the one shown at the end.
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (keys("wait"), 0),
+        (vec![key(KeyCode::Char('n'), KeyModifiers::CONTROL)], 300),
+        (vec![key(KeyCode::Left, KeyModifiers::ALT)], 300),
+        (vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)], 100),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_app(
+            &mut terminal,
+            Box::pin(input.flatten()),
+            session,
+            inbox,
+            Some(host as Arc<dyn smith_tui::Host>),
+            App::new(Status::default()),
+        ),
+    )
+    .await
+    .expect("finishes")
+    .expect("run");
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(
+        app.active_tab, 0,
+        "back on the first chat, whose prompt was cancelled"
+    );
+    assert!(app.entries.contains(&Entry::User("wait".into())));
+    assert!(!app.busy);
+}

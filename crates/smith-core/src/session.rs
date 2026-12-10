@@ -81,6 +81,46 @@ pub struct Session {
     edit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
+/// A session's settings without its conversation: makes new sibling sessions (see [`Session::sibling`]).
+#[derive(Debug, Clone)]
+pub struct SessionTemplate {
+    provider: Arc<dyn LlmProvider>,
+    tools: Vec<Arc<dyn Tool>>,
+    deferred: Vec<Arc<dyn Tool>>,
+    loaded: crate::tool_search::Loaded,
+    workspace: Arc<Workspace>,
+    policy: Arc<Policy>,
+    config: SessionConfig,
+    audit: Option<Arc<AuditLog>>,
+    edit_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl SessionTemplate {
+    /// A new, empty session with these settings, asking `approver`.
+    pub fn session(&self, approver: Arc<dyn Approver>) -> std::io::Result<Session> {
+        Ok(Session {
+            provider: self.provider.clone(),
+            tools: self.tools.clone(),
+            deferred: self.deferred.clone(),
+            loaded: self.loaded.clone(),
+            workspace: Arc::new(self.workspace.sibling()?),
+            policy: self.policy.clone(),
+            approver,
+            config: self.config.clone(),
+            messages: Vec::new(),
+            usage: Usage::default(),
+            tool_calls: 0,
+            budget: self
+                .config
+                .context_window
+                .map(|w| ContextBudget::new(w, self.config.max_output_tokens)),
+            audit: self.audit.clone(),
+            edit_lock: self.edit_lock.clone(),
+            edit_guard: None,
+        })
+    }
+}
+
 /// Whether calls of this kind can change the workspace (and so take the edit lock).
 fn changes_workspace(kind: ToolKind) -> bool {
     matches!(
@@ -124,26 +164,23 @@ impl Session {
     /// checkpoints, an empty conversation, and its own record of which files it has read. The two share the
     /// edit lock, so their changes to the workspace take turns.
     pub fn sibling(&self, approver: Arc<dyn Approver>) -> std::io::Result<Self> {
-        Ok(Self {
+        self.template().session(approver)
+    }
+
+    /// What [`Session::sibling`] copies, to make siblings later without this session (say, while it runs a
+    /// prompt).
+    pub fn template(&self) -> SessionTemplate {
+        SessionTemplate {
             provider: self.provider.clone(),
             tools: self.tools.clone(),
             deferred: self.deferred.clone(),
             loaded: self.loaded.clone(),
-            workspace: Arc::new(self.workspace.sibling()?),
+            workspace: self.workspace.clone(),
             policy: self.policy.clone(),
-            approver,
             config: self.config.clone(),
-            messages: Vec::new(),
-            usage: Usage::default(),
-            tool_calls: 0,
-            budget: self
-                .config
-                .context_window
-                .map(|w| ContextBudget::new(w, self.config.max_output_tokens)),
             audit: self.audit.clone(),
             edit_lock: self.edit_lock.clone(),
-            edit_guard: None,
-        })
+        }
     }
 
     /// Records every tool call's decision and outcome in `log`. A call whose decision can't be recorded

@@ -20,7 +20,7 @@ mod stuck;
 mod tool_search;
 
 pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
-pub use session::{Price, Session, SessionConfig};
+pub use session::{Price, Session, SessionConfig, SessionTemplate};
 pub use smith_providers::Usage;
 pub use store::{
     SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, unix_now,

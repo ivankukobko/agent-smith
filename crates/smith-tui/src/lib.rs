@@ -24,7 +24,8 @@ use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use smith_core::{
-    AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, SessionInfo, TurnReport,
+    AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, SessionInfo,
+    SessionTemplate, TurnReport,
 };
 use smith_providers::{ContentBlock, Role};
 use tokio::sync::{mpsc, oneshot};
@@ -287,7 +288,6 @@ enum Job {
     Sessions,
     Resume(String),
     /// A sibling session and host for a new chat, asking `Arc<dyn Approver>`.
-    Fork(Arc<dyn Approver>),
     /// A command the user typed after `!`.
     Shell(String, CancellationToken),
     ListFiles,
@@ -327,6 +327,7 @@ enum Report {
 async fn worker(
     mut session: Session,
     models: Option<Arc<dyn Host>>,
+    template: Arc<std::sync::Mutex<SessionTemplate>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
     out: mpsc::UnboundedSender<Report>,
 ) {
@@ -421,13 +422,6 @@ async fn worker(
                 });
                 let _ = out.send(Report::ShellDone);
             }
-            Job::Fork(approver) => {
-                let forked = session
-                    .sibling(approver)
-                    .map(|sibling| Box::new((sibling, models.as_ref().and_then(|h| h.fork()))))
-                    .map_err(|e| format!("can't open another chat: {e}"));
-                let _ = out.send(Report::Forked(forked));
-            }
             Job::Sessions => {
                 let list = models
                     .as_ref()
@@ -480,6 +474,8 @@ async fn worker(
                 }
             }
         }
+        // Model and mode changes reach new chats opened from here on.
+        *template.lock().unwrap_or_else(PoisonError::into_inner) = session.template();
         if !prompt {
             let _ = out.send(Report::JobDone);
         }
@@ -677,6 +673,8 @@ struct Chat {
     forking: Option<(Approvals, Option<String>)>,
     /// Its host, asked about the model's server for the side panel while prompts run.
     host: Option<Arc<dyn Host>>,
+    /// Its session's settings as of the last job, to open new chats from while a prompt runs.
+    template: Arc<std::sync::Mutex<SessionTemplate>>,
 }
 
 /// Merged reports and approval requests of all chats, tagged with the chat's id.
@@ -697,7 +695,14 @@ impl Chat {
     ) -> Self {
         let (jobs, job_rx) = mpsc::unbounded_channel();
         let (report_tx, mut report_rx) = mpsc::unbounded_channel();
-        let worker = tokio::spawn(worker(session, host.clone(), job_rx, report_tx));
+        let template = Arc::new(std::sync::Mutex::new(session.template()));
+        let worker = tokio::spawn(worker(
+            session,
+            host.clone(),
+            template.clone(),
+            job_rx,
+            report_tx,
+        ));
         let reports = inbox.reports.clone();
         tokio::spawn(async move {
             while let Some(report) = report_rx.recv().await {
@@ -730,6 +735,7 @@ impl Chat {
             waiting: 0,
             forking: None,
             host,
+            template,
         }
     }
 
@@ -1036,11 +1042,32 @@ where
             Control::Stay => {}
             Control::Quit => break,
             Control::New(name) => {
+                // From the chat's settings, not its session: that may be busy with a prompt.
                 let chat = &mut chats[active];
-                if chat.forking.is_none() {
-                    let (approver, inbox) = crate::approvals();
-                    chat.forking = Some((inbox, name));
-                    chat.send(Job::Fork(approver));
+                let template = chat
+                    .template
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let (approver, approvals) = crate::approvals();
+                chat.forking = Some((approvals, name));
+                let forked = template
+                    .session(approver)
+                    .map(|s| Box::new((s, chat.host.as_ref().and_then(|h| h.fork()))))
+                    .map_err(|e| format!("can't open another chat: {e}"));
+                // A mode change queued behind a running prompt isn't in the settings yet.
+                let stale = chat.app.busy || chat.waiting > 0;
+                let mode = chat.app.status.mode;
+                if let Some(mut new) = on_report(chat, Report::Forked(forked), &inbox, &mut next_id)
+                {
+                    if stale && new.host.is_some() {
+                        new.send(Job::SetMode {
+                            mode,
+                            previous: mode,
+                        });
+                    }
+                    chats.push(new);
+                    active = chats.len() - 1;
                 }
             }
             Control::TogglePanel => {
