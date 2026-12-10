@@ -69,11 +69,13 @@ deny = [["git", "push", "--force"], ["sudo"]]
 [policy.paths]
 read_deny = ["~/Documents/private/**"]
 
-# MCP servers run sandboxed; their tools appear as "<name>__<tool>".
+# MCP servers run sandboxed; their tools appear as "<name>__<tool>". Tool descriptions are pinned on first use;
+# `smith mcp list` shows them, `smith mcp pin <name>` accepts changes.
 [mcp_servers.filesystem-docs]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "./docs"]
+network = true   # only so npx can download the package; install it globally and drop this
 
-[mcp_servers.remote-example]
+[mcp_servers.remote-example]   # remote (HTTP) servers: not supported yet
 url = "https://mcp.example.com/mcp"
 enabled = false

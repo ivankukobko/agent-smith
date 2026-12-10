@@ -499,7 +499,16 @@ struct Group(Option<u32>);
 
 impl Group {
     fn kill(&self) {
-        let Some(pid) = self.0 else { return };
+        if let Some(pid) = self.0 {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+/// Kills a process started in its own process group (Unix) and everything it started; on Windows the process
+/// tree.
+pub fn kill_process_tree(pid: u32) {
+    {
         #[cfg(unix)]
         {
             use rustix::process::{Pid, Signal, kill_process_group};

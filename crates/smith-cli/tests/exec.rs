@@ -395,3 +395,79 @@ async fn commands_run_when_a_rule_allows_them_and_are_refused_otherwise() {
         "{text}"
     );
 }
+
+/// A configured MCP server starts in the sandbox: its tool runs without asking in auto mode, can't read a
+/// denied file, and the call is audited.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_server_tools_run_sandboxed_and_audited() {
+    // Outside the temp dir, which the sandbox lets commands read and write.
+    let secrets = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let secrets_dir = secrets.path().canonicalize().expect("canonical");
+    let key = secrets_dir.join("id_test");
+    fs::write(&key, "PRIVATE-MCP-KEY-7c1e").expect("write");
+    // A copy in the temp dir, which the sandbox can always read (Landlock rules don't attach to files on some
+    // shared filesystems, such as Docker Desktop's mounts of macOS folders).
+    let scripts = tempfile::tempdir().expect("tempdir");
+    let script = scripts
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join("fake-server.sh");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../smith-mcp/tests/fake-server.sh"),
+        &script,
+    )
+    .expect("copy the fake server");
+
+    let server = FakeServer::start(vec![
+        Reply::sse(&tool_call("m1", "fake__read", &serde_json::json!({}))),
+        Reply::sse(ANSWER),
+    ])
+    .await
+    .expect("server");
+    let fx = fixture(
+        &server.url,
+        &format!(
+            "approval = \"auto\"\n[policy.paths]\nread_deny = [\"{}/**\"]\n\
+             [mcp_servers.fake]\ncommand = \"bash\"\nargs = [\"{}\"]\nenv = {{ FAKE_PATH = \"{}\" }}\n",
+            secrets_dir.display(),
+            script.display(),
+            key.display()
+        ),
+    );
+    let out = smith(&fx.work, &fx.user, &["exec", "--json", "go"]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("no OS sandbox is available") {
+        eprintln!("skipping: no sandbox here");
+        return;
+    }
+    assert!(out.status.success(), "{out:?}");
+    assert!(stderr.contains("mcp server fake (fake 1.0)"), "{stderr}");
+    let result: Value = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "tool_result")
+        .expect("a tool result");
+    let output = result["output"].as_str().unwrap_or_default();
+    assert!(
+        output.starts_with("read: "),
+        "the tool ran without asking: {output}"
+    );
+    assert!(
+        !output.contains("PRIVATE-MCP-KEY"),
+        "the sandbox kept the server out: {output}"
+    );
+
+    let audit = smith(&fx.work, &fx.user, &["audit", "--json"]).await;
+    let first: Value = serde_json::from_str(
+        String::from_utf8_lossy(&audit.stdout)
+            .lines()
+            .next()
+            .expect("an entry"),
+    )
+    .expect("json");
+    assert_eq!(first["tool"], "fake__read");
+    assert_eq!(first["decision"], "allow");
+    assert_eq!(first["reason"], "auto mode, sandboxed");
+}

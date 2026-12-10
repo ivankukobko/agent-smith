@@ -519,7 +519,7 @@ async fn execute_tools_go_through_policy_and_approval() {
         (
             ApprovalMode::Auto,
             Arc::new(DenyApprovals),
-            "not approved (no sandbox is active, so commands would run with your full permissions)",
+            "not approved (no sandbox is active, so this would run with your full permissions)",
         ),
     ];
     for (i, (mode, approver, expected)) in cases.into_iter().enumerate() {

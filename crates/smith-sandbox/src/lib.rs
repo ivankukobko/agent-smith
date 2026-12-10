@@ -146,6 +146,14 @@ impl Sandbox {
         }
     }
 
+    /// The same sandbox with network access turned on or off.
+    #[must_use]
+    pub fn with_network(&self, network: bool) -> Self {
+        let mut sb = self.clone();
+        sb.spec.network = network;
+        sb
+    }
+
     pub fn backend(&self) -> Backend {
         self.backend
     }

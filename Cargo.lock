@@ -2160,6 +2160,7 @@ dependencies = [
  "smith-acp",
  "smith-config",
  "smith-core",
+ "smith-mcp",
  "smith-policy",
  "smith-providers",
  "smith-sandbox",
@@ -2203,6 +2204,19 @@ dependencies = [
 [[package]]
 name = "smith-mcp"
 version = "0.0.1"
+dependencies = [
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smith-config",
+ "smith-policy",
+ "smith-sandbox",
+ "smith-tools",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "smith-policy"

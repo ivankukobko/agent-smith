@@ -50,7 +50,7 @@ policy, and secrets are kept out of the sandbox entirely.
 | Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |
 | ACP editor I/O: paths are resolved and checked by smith before the editor reads or writes them; editor terminals run the same sandbox-wrapped command through `env -i` with the allowlisted environment, and are released (killed) when the call ends | Unsaved work clobbered; the editor's environment (its tokens) leaking to commands | all OSes (terminals: Unix) |
 | ACP: stdout carries protocol frames only; permission prompts go to the editor; "always allow" is per session and per tool, never persisted; MCP servers sent by the editor are ignored until Phase 4 | Log lines corrupting the protocol, silent approvals outliving the session, unvetted servers | all OSes |
-| MCP servers sandboxed like commands; tools namespaced `server__tool`; descriptions pinned by hash, re-approval on change | Malicious MCP servers, tool poisoning, shadowing | Linux, macOS |
+| Local MCP servers run in the command sandbox (network only per server opt-in) with the command environment plus their own configured variables; tools namespaced `server__tool` and approved like commands; name, description and schema pinned by hash on first use, new or changed tools withheld until `smith mcp pin`; project-config servers ignored until trusted | Malicious or compromised MCP servers, tool poisoning and rug pulls, shadowing built-in tools | Linux, macOS (elsewhere servers run unsandboxed, with a warning) |
 | Best-effort secret redaction on tool output and logs | Accidental secret exposure to the model/provider | all OSes |
 | Audit log of every tool call: input (long strings as length + hash), decision, reason, approval, outcome; `0600`, appended per line; no decision record, no call | Undetected misuse; not knowing what an agent did | all OSes |
 | cargo-deny / cargo-audit / pinned toolchain / signed, attested releases | Supply chain | build |
@@ -117,3 +117,6 @@ the sandbox; on Windows v1 it does not.
   editor, unlike smith's own process-group kill.
 - The audit log is append-only by convention, not enforced: anything running as you can edit it. Sandboxed
   commands can't (the state directory isn't writable for them). It has no retention limit yet.
+- Pinning is trust on first use: a server that is malicious from the start gets pinned as it is. Tool *results*
+  are not pinned or filtered and can carry prompt injection like any file content; a server with `network = true`
+  is a way out for data, so give network only to servers that need it.

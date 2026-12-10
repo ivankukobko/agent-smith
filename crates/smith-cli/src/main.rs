@@ -82,8 +82,22 @@ enum Command {
     },
     /// Diagnose config, keys, sandbox support and MCP servers (not yet implemented).
     Doctor,
-    /// Manage MCP servers (Phase 4).
-    Mcp,
+    /// List the configured MCP servers and their tools, or accept changed tool descriptions.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCommand {
+    /// Start each server (sandboxed) and show its tools, marking ones that changed since they were pinned.
+    List,
+    /// Accept a server's current tools and descriptions; changed ones are withheld until you do.
+    Pin {
+        /// The server's name in `mcp_servers`.
+        server: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -188,7 +202,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Sandbox { command }) => return sandbox(&mut out, &opts, command),
         Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
         Some(Command::Doctor) => return not_yet("doctor", 3),
-        Some(Command::Mcp) => return not_yet("mcp", 4),
+        Some(Command::Mcp { command }) => mcp(&mut out, &opts, command)?,
         None => return not_yet("the interactive TUI", 5),
     }
     Ok(ExitCode::SUCCESS)
@@ -274,6 +288,100 @@ fn sandbox(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     writeln!(out, "{output}")?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<()> {
+    let config = smith_config::load(opts)?.config;
+    let root = smith_core::find_workspace_root(&opts.cwd);
+    let policy = smith_policy::Policy::new(&config, smith_policy::home_dir().as_deref())?;
+    let workspace = setup::open_workspace(&root, &policy)?;
+    let (sandbox, _) = setup::command_sandbox(&config, &workspace, &policy);
+    let (servers, notices) = setup::mcp_servers(&config);
+    for notice in notices {
+        writeln!(out, "{notice}")?;
+    }
+    let servers: Vec<_> = match &command {
+        McpCommand::List => servers,
+        McpCommand::Pin { server } => {
+            let found: Vec<_> = servers.into_iter().filter(|s| &s.name == server).collect();
+            if found.is_empty() {
+                bail!("no enabled local MCP server named {server:?} in mcp_servers");
+            }
+            found
+        }
+    };
+    if servers.is_empty() {
+        writeln!(
+            out,
+            "no MCP servers configured (add [mcp_servers.<name>] to config.toml)"
+        )?;
+        return Ok(());
+    }
+    let pins = setup::state_dir().map(|s| smith_mcp::PinStore::new(&s));
+    for server in &servers {
+        let options = smith_mcp::StartOptions {
+            cwd: workspace.root(),
+            sandbox: sandbox.as_deref(),
+            base_env: smith_tools::command_env(std::env::vars()),
+            pins: None,
+            timeout: smith_mcp::START_TIMEOUT,
+        };
+        let listed = smith_mcp::list_server(server, &options);
+        let (info, defs) = match listed {
+            Ok(x) => x,
+            Err(e) => {
+                writeln!(out, "{}: did not start: {e}", server.name)?;
+                continue;
+            }
+        };
+        match (&command, &pins) {
+            (McpCommand::Pin { .. }, Some(pins)) => {
+                pins.pin(server, &defs)?;
+                writeln!(
+                    out,
+                    "{} ({info}): pinned {} tool(s)",
+                    server.name,
+                    defs.len()
+                )?;
+            }
+            (McpCommand::Pin { .. }, None) => bail!("no state directory to keep pins in"),
+            (McpCommand::List, _) => {
+                let status = match &pins {
+                    Some(p) => p.status(server, &defs)?,
+                    None => None,
+                };
+                let how = match (&sandbox, server.network) {
+                    (None, _) => "no sandbox",
+                    (Some(_), false) => "sandboxed, no network",
+                    (Some(_), true) => "sandboxed, with network",
+                };
+                writeln!(
+                    out,
+                    "{} ({info}; {how}){}",
+                    server.name,
+                    if status.is_none() {
+                        " — not pinned yet"
+                    } else {
+                        ""
+                    }
+                )?;
+                for (i, def) in defs.iter().enumerate() {
+                    let mark = match status.as_ref().map(|s| s[i]) {
+                        Some(true) | None => "",
+                        Some(false) => "  [new or changed: withheld until `smith mcp pin`]",
+                    };
+                    let first = def.description.lines().next().unwrap_or_default();
+                    writeln!(
+                        out,
+                        "  {}{mark}\n      {}",
+                        smith_mcp::qualified_name(&server.name, &def.name),
+                        first.chars().take(160).collect::<String>()
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn audit(out: &mut impl Write, opts: &LoadOptions, lines: usize, json: bool) -> Result<()> {

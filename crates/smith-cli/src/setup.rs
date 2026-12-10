@@ -91,7 +91,10 @@ pub(crate) fn build_session(
         );
     }
     let sandbox_note = sandbox.as_ref().map(|sb| sandbox_prompt(sb.spec().network));
-    let tools = smith_tools::default_tools(sandbox);
+    let mcp = start_mcp(&config, &workspace, sandbox.as_deref());
+    notices.extend(mcp.notices);
+    let mut tools = smith_tools::default_tools(sandbox);
+    tools.extend(mcp.tools);
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     let mut system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
     system_prompt.extend(sandbox_note);
@@ -175,6 +178,92 @@ pub(crate) fn command_sandbox(
         config.sandbox.network,
     );
     (Some(Arc::new(Sandbox::new(backend, spec, helper))), None)
+}
+
+/// The configured local MCP servers, ready to start: enabled ones with a `command`, environment references
+/// resolved. Notices say what was skipped and why.
+pub(crate) fn mcp_servers(config: &Config) -> (Vec<smith_mcp::ServerConfig>, Vec<String>) {
+    let mut servers = Vec::new();
+    let mut notices = Vec::new();
+    for (name, s) in &config.mcp_servers {
+        if !s.enabled {
+            continue;
+        }
+        let Some(command) = &s.command else {
+            notices.push(format!(
+                "mcp server {name}: remote (url) servers are not supported yet; skipped"
+            ));
+            continue;
+        };
+        let mut env = Vec::new();
+        let mut bad = None;
+        for (k, v) in &s.env {
+            let value = if v.starts_with("${env:") || v.starts_with("keyring:") {
+                match v
+                    .parse::<smith_config::SecretRef>()
+                    .and_then(|r| r.resolve())
+                {
+                    Ok(secret) => secret.expose().to_owned(),
+                    Err(e) => {
+                        bad = Some(format!("{k}: {e}"));
+                        break;
+                    }
+                }
+            } else {
+                v.clone()
+            };
+            env.push((k.clone(), value));
+        }
+        if let Some(why) = bad {
+            notices.push(format!("mcp server {name}: skipped, its env {why}"));
+            continue;
+        }
+        servers.push(smith_mcp::ServerConfig {
+            name: name.clone(),
+            command: command.clone(),
+            args: s.args.clone(),
+            env,
+            network: s.network,
+        });
+    }
+    (servers, notices)
+}
+
+/// Starts the configured MCP servers for a session in `workspace`.
+pub(crate) fn start_mcp(
+    config: &Config,
+    workspace: &Workspace,
+    sandbox: Option<&Sandbox>,
+) -> smith_mcp::Started {
+    let (servers, mut notices) = mcp_servers(config);
+    if servers.is_empty() {
+        return smith_mcp::Started {
+            tools: Vec::new(),
+            notices,
+        };
+    }
+    let pins = state_dir().map(|s| smith_mcp::PinStore::new(&s));
+    if pins.is_none() {
+        notices.push(
+            "warning: no state directory, so MCP tool descriptions are not pinned and changes go unnoticed"
+                .into(),
+        );
+    }
+    if sandbox.is_none() {
+        notices
+            .push("warning: MCP servers run without a sandbox, with your full permissions".into());
+    }
+    let options = smith_mcp::StartOptions {
+        cwd: workspace.root(),
+        sandbox,
+        base_env: smith_tools::command_env(std::env::vars()),
+        pins: pins.as_ref(),
+        timeout: smith_mcp::START_TIMEOUT,
+    };
+    let mut started = smith_mcp::start_servers(&servers, &options);
+    notices.append(&mut started.notices);
+    started.notices = notices;
+    started
 }
 
 /// What the model should know about the sandbox, so it doesn't fight it.

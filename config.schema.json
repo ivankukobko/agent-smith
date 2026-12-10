@@ -458,7 +458,7 @@
       "additionalProperties": false
     },
     "McpServerConfig": {
-      "description": "An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP).",
+      "description": "An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP, not supported yet).\nLocal servers run in the command sandbox.",
       "type": "object",
       "properties": {
         "command": {
@@ -489,6 +489,10 @@
         "enabled": {
           "type": "boolean",
           "default": true
+        },
+        "network": {
+          "description": "Let the server use the network from inside the sandbox (needed by servers that call web APIs, and by\n`npx` when the package isn't cached). Off by default.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false

@@ -16,8 +16,8 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 > **Status: Phase 3 (acting safely), in progress.** `smith exec` works on a codebase from the command line, and
 > `smith acp` serves the same agent to editors (Zed, Neovim's CodeCompanion, …) over the Agent Client Protocol.
 > Tools: `read_file`, `glob`, `grep`, `edit_file` / `write_file` with checkpoints and `smith undo`, and `shell`;
-> works with any OpenAI-compatible or Anthropic model, under enforced limits. Commands run in an OS sandbox on
-> Linux and macOS. MCP and the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> works with any OpenAI-compatible or Anthropic model, under enforced limits. Commands and local MCP servers
+> run in an OS sandbox on Linux and macOS. Remote MCP servers and the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -187,6 +187,33 @@ smith first. Commands run in the editor's terminal and show there live, still in
 same clean environment (smith starts them as `env -i … <sandbox> bash -c …`).
 
 Not yet: MCP servers passed by the editor are ignored (with a notice), no `session/load`, no images.
+
+## MCP servers
+
+Local [MCP](https://modelcontextprotocol.io) servers add tools. They start with each session, **inside the same
+sandbox as commands** (no network unless you allow it, no access to `read_deny` paths), with the command
+environment plus the variables you give them:
+
+```toml
+[mcp_servers.github]
+command = "github-mcp-server"
+args = ["stdio"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${env:GITHUB_TOKEN}" }
+network = true            # it calls api.github.com
+```
+
+Their tools are offered as `server__tool` (`github__get_issue`), so they can't pose as built-in tools, and they
+are approved like commands: asked in `ask` and `auto-edit` mode, run without asking in `auto` mode when sandboxed.
+The first time a server is used, the name, description and input schema of each tool are pinned. If a server
+later changes them (a description rewritten to instruct the model), those tools are withheld until you accept:
+
+```bash
+smith mcp list            # each server's tools; changed ones are marked
+smith mcp pin github      # accept github's current tools
+```
+
+MCP servers in a project's `.agent-smith/config.toml` are ignored until you `smith trust` the workspace. Remote
+(HTTP) servers and servers passed by editors over ACP are not supported yet.
 
 ## Configuration
 

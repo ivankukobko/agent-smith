@@ -25,7 +25,7 @@ pub use edit::{EditFile, WriteFile};
 pub use editor::{Editor, TerminalCommand, TerminalOutput};
 pub use read::ReadFile;
 pub use search::{GlobTool, GrepTool};
-pub use shell::{Shell, command_action, command_env};
+pub use shell::{Shell, command_action, command_env, kill_process_tree};
 pub use workspace::{MAX_FILE_BYTES, Workspace};
 
 /// Errors are returned to the model as the tool result, so their text should help it recover.
@@ -39,6 +39,9 @@ pub enum ToolError {
     NotFound(String),
     #[error("i/o error: {0}")]
     Io(String),
+    /// The tool ran and reported a failure (an MCP tool's `isError`).
+    #[error("{0}")]
+    Failed(String),
 }
 
 pub type ToolResult = Result<String, ToolError>;
@@ -92,8 +95,8 @@ impl CallSummary {
 }
 
 pub trait Tool: Send + Sync + Debug {
-    fn name(&self) -> &'static str;
-    fn description(&self) -> &'static str;
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
     /// JSON Schema of the input object.
     fn input_schema(&self) -> Value;
     fn kind(&self) -> ToolKind;

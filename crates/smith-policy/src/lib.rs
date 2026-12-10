@@ -24,6 +24,8 @@ pub enum ToolKind {
     Execute,
     /// Talks to the network from the agent process (e.g. web fetch).
     Network,
+    /// Calls a tool of an MCP server, which runs in the sandbox like a command. Approved like commands.
+    External,
 }
 
 /// What one tool call would do, described by the tool before it runs. [`Policy::authorize`] decides on it as a
@@ -343,12 +345,15 @@ impl Policy {
             (ToolKind::Execute, M::Ask | M::AutoEdit) => {
                 Verdict::new(Ask, format!("commands need approval in {mode} mode"))
             }
-            (ToolKind::Execute, M::Auto) if self.sandboxed => {
+            (ToolKind::External, M::Ask | M::AutoEdit) => {
+                Verdict::new(Ask, format!("MCP tools need approval in {mode} mode"))
+            }
+            (ToolKind::Execute | ToolKind::External, M::Auto) if self.sandboxed => {
                 Verdict::new(Allow, "auto mode, sandboxed")
             }
-            (ToolKind::Execute, M::Auto) => Verdict::new(
+            (ToolKind::Execute | ToolKind::External, M::Auto) => Verdict::new(
                 Ask,
-                "no sandbox is active, so commands would run with your full permissions",
+                "no sandbox is active, so this would run with your full permissions",
             ),
             (ToolKind::Network, _) => Verdict::new(Ask, "network access always needs approval"),
         }

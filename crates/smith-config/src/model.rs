@@ -337,7 +337,8 @@ impl Default for PathRules {
     }
 }
 
-/// An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP).
+/// An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP, not supported yet).
+/// Local servers run in the command sandbox.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
@@ -352,6 +353,10 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Let the server use the network from inside the sandbox (needed by servers that call web APIs, and by
+    /// `npx` when the package isn't cached). Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
 }
 
 fn default_true() -> bool {

@@ -134,7 +134,16 @@ Rules that hold the shape together:
   Still open: argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git",
   "push", "--force"]]`: keep rules at program + subcommand level and rely on the sandbox, or add flag-aware
   matching.
-- **Phase 4 — MCP:** stdio + HTTP, sandboxed servers, namespaced tools, description pinning, output caps, lazy tool loading.
+- **Phase 4 — MCP:**
+  1. *(done)* `smith-mcp`: a small synchronous JSON-RPC client for the stdio transport (reader thread routing
+     responses by id; server requests answered "method not found"; paged `tools/list`; `tools/call` text
+     content). Servers start in parallel per session, wrapped in the command sandbox (`network` per server),
+     with the command environment plus their configured `env` (secret references resolved). Tools are
+     `server__tool`, kind `External` (approved like commands), descriptions capped. Name + description + schema
+     are pinned by SHA-256 in `<state>/mcp-pins.json` on first use; new or changed tools are withheld until
+     `smith mcp pin`. `smith mcp list`. Output size is capped by the session like any tool.
+  2. Remote servers: streamable HTTP, OAuth.
+  3. Lazy tool loading / tool search when many servers are configured; servers passed by editors over ACP.
 - **Phase 5 — TUI.**
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.

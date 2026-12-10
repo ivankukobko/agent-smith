@@ -1,0 +1,381 @@
+//! A minimal MCP client for the stdio transport: newline-delimited JSON-RPC 2.0 on the server's stdin/stdout.
+//!
+//! Synchronous on purpose: a reader thread routes responses to waiting callers by request id, so calls can come
+//! from any thread (the tool wraps them in `spawn_blocking`) and time out without an async runtime. Only what
+//! tools need is implemented: `initialize`, `tools/list` (paged), `tools/call`, `notifications/cancelled`.
+//! Requests from the server (sampling, roots, elicitation) are answered "method not found": the client
+//! advertises no capabilities.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+/// The protocol revision requested; the server may answer with another one it supports.
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+/// Lines of the server's stderr kept for error messages.
+const STDERR_LINES: usize = 20;
+/// Largest message accepted from a server.
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpError {
+    #[error("cannot start the server: {0}")]
+    Spawn(String),
+    #[error("the server exited{0}")]
+    Exited(String),
+    #[error("no answer within {0:?}")]
+    Timeout(Duration),
+    #[error("the server answered with an error: {0}")]
+    Rpc(String),
+    #[error("unexpected answer from the server: {0}")]
+    Protocol(String),
+}
+
+/// How to start a server: the final argv (already wrapped in the sandbox, if any) and its whole environment.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+}
+
+/// A tool as the server describes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+/// What a `tools/call` returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallOutput {
+    pub text: String,
+    pub is_error: bool,
+}
+
+/// Callers waiting for a response, by request id. `None` once the server's stdout has closed, so a request
+/// made after that fails at once instead of waiting for its timeout.
+type Pending = Arc<Mutex<Option<HashMap<u64, Sender<Result<Value, McpError>>>>>>;
+
+/// A running server. Dropping it kills the server and everything it started.
+#[derive(Debug)]
+pub struct Client {
+    stdin: Arc<Mutex<ChildStdin>>,
+    child: Mutex<Child>,
+    pending: Pending,
+    next_id: AtomicU64,
+    stderr: Arc<Mutex<VecDeque<String>>>,
+    /// `serverInfo.name` and `.version` from `initialize`.
+    pub server_info: String,
+    /// The server's `instructions`, if any.
+    pub instructions: Option<String>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Client {
+    /// Starts the server and runs the `initialize` handshake within `timeout`.
+    pub fn start(launch: &Launch, timeout: Duration) -> Result<Self, McpError> {
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.args)
+            .current_dir(&launch.cwd)
+            .env_clear()
+            .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| McpError::Spawn(format!("{}: {e}", launch.program.display())))?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            smith_tools::kill_process_tree(child.id());
+            return Err(McpError::Spawn("no pipes".into()));
+        };
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let stdin = Arc::new(Mutex::new(stdin));
+        spawn_stderr(stderr, stderr_tail.clone());
+        spawn_reader(stdout, pending.clone(), stderr_tail.clone(), stdin.clone());
+        let mut client = Self {
+            stdin,
+            child: Mutex::new(child),
+            pending: pending.clone(),
+            next_id: AtomicU64::new(1),
+            stderr: stderr_tail.clone(),
+            server_info: String::new(),
+            instructions: None,
+        };
+
+        let init = client.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "agent-smith", "version": env!("CARGO_PKG_VERSION")},
+            }),
+            timeout,
+        )?;
+        let info = &init["serverInfo"];
+        client.server_info = format!(
+            "{} {}",
+            info["name"].as_str().unwrap_or("?"),
+            info["version"].as_str().unwrap_or("")
+        )
+        .trim()
+        .to_owned();
+        client.instructions = init["instructions"].as_str().map(str::to_owned);
+        if init
+            .get("capabilities")
+            .and_then(|c| c.get("tools"))
+            .is_none()
+        {
+            return Err(McpError::Protocol("the server offers no tools".into()));
+        }
+        client.notify("notifications/initialized", json!({}))?;
+        Ok(client)
+    }
+
+    /// Every tool the server offers (following `nextCursor`).
+    pub fn list_tools(&self, timeout: Duration) -> Result<Vec<ToolDef>, McpError> {
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..100 {
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let page = self.request("tools/list", params, timeout)?;
+            let Some(items) = page["tools"].as_array() else {
+                return Err(McpError::Protocol("tools/list without `tools`".into()));
+            };
+            for t in items {
+                let Some(name) = t["name"].as_str() else {
+                    continue;
+                };
+                tools.push(ToolDef {
+                    name: name.to_owned(),
+                    description: t["description"].as_str().unwrap_or_default().to_owned(),
+                    input_schema: t
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object"})),
+                });
+            }
+            match page["nextCursor"].as_str() {
+                Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
+                _ => return Ok(tools),
+            }
+        }
+        Err(McpError::Protocol("tools/list never ended".into()))
+    }
+
+    /// Calls a tool. Text content is returned as is; other content is described.
+    pub fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<CallOutput, McpError> {
+        let result = self.request(
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+            timeout,
+        )?;
+        let mut text = String::new();
+        for item in result["content"].as_array().into_iter().flatten() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            match item["type"].as_str() {
+                Some("text") => text.push_str(item["text"].as_str().unwrap_or_default()),
+                Some("resource") => match item["resource"]["text"].as_str() {
+                    Some(t) => text.push_str(t),
+                    None => text.push_str("[binary resource omitted]"),
+                },
+                Some("resource_link") => text.push_str(&format!(
+                    "[resource link: {}]",
+                    item["uri"].as_str().unwrap_or("?")
+                )),
+                Some(other) => text.push_str(&format!("[{other} content omitted]")),
+                None => {}
+            }
+        }
+        if text.is_empty()
+            && let Some(structured) = result.get("structuredContent")
+        {
+            text = structured.to_string();
+        }
+        Ok(CallOutput {
+            text,
+            is_error: result["isError"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        match lock(&self.pending).as_mut() {
+            Some(pending) => pending.insert(id, tx),
+            None => return Err(self.exited()),
+        };
+        let sent =
+            self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        if let Err(e) = sent {
+            self.forget(id);
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.forget(id);
+                let _ = self.notify(
+                    "notifications/cancelled",
+                    json!({"requestId": id, "reason": "timed out"}),
+                );
+                Err(McpError::Timeout(timeout))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.exited()),
+        }
+    }
+
+    fn forget(&self, id: u64) {
+        if let Some(pending) = lock(&self.pending).as_mut() {
+            pending.remove(&id);
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
+        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+    }
+
+    fn send(&self, message: &Value) -> Result<(), McpError> {
+        write_line(&self.stdin, message).map_err(|_| self.exited())
+    }
+
+    fn exited(&self) -> McpError {
+        exited_error(&self.stderr)
+    }
+
+    /// The last lines the server wrote to stderr.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        lock(&self.stderr).iter().cloned().collect()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let mut child = lock(&self.child);
+        smith_tools::kill_process_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn write_line(stdin: &Mutex<ChildStdin>, message: &Value) -> std::io::Result<()> {
+    let mut line = message.to_string();
+    line.push('\n');
+    let mut stdin = lock(stdin);
+    stdin.write_all(line.as_bytes())?;
+    stdin.flush()
+}
+
+fn exited_error(stderr: &Mutex<VecDeque<String>>) -> McpError {
+    let tail: Vec<String> = lock(stderr).iter().cloned().collect();
+    if tail.is_empty() {
+        McpError::Exited(String::new())
+    } else {
+        McpError::Exited(format!("; its last output: {}", tail.join(" | ")))
+    }
+}
+
+fn spawn_stderr(stderr: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<String>>>) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let mut tail = lock(&tail);
+            if tail.len() == STDERR_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line.chars().take(500).collect());
+        }
+    });
+}
+
+/// Routes responses to their callers and answers the server's own requests. When stdout closes, every waiting
+/// caller gets "exited".
+fn spawn_reader(
+    stdout: impl Read + Send + 'static,
+    pending: Pending,
+    stderr: Arc<Mutex<VecDeque<String>>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match (&mut reader)
+                .take(MAX_LINE_BYTES as u64)
+                .read_line(&mut line)
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            let id = message.get("id").and_then(Value::as_u64);
+            if message.get("method").is_some() {
+                // A request from the server (it has an id) gets "method not found"; notifications are ignored.
+                if let Some(id) = message.get("id").cloned() {
+                    let _ = write_line(
+                        &stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32601, "message": "not supported by agent-smith"},
+                        }),
+                    );
+                }
+                continue;
+            }
+            let Some(id) = id else { continue };
+            let Some(tx) = lock(&pending).as_mut().and_then(|p| p.remove(&id)) else {
+                continue;
+            };
+            let result = match (message.get("result"), message.get("error")) {
+                (Some(r), _) => Ok(r.clone()),
+                (None, Some(e)) => Err(McpError::Rpc(
+                    e["message"].as_str().unwrap_or("unknown error").to_owned(),
+                )),
+                (None, None) => Err(McpError::Protocol("neither result nor error".into())),
+            };
+            let _ = tx.send(result);
+        }
+        // Give the stderr thread a moment to catch the last words of a server that died.
+        std::thread::sleep(Duration::from_millis(100));
+        let error = exited_error(&stderr);
+        let waiting = lock(&pending).take().unwrap_or_default();
+        for (_, tx) in waiting {
+            let _ = tx.send(Err(error.clone()));
+        }
+    });
+}
