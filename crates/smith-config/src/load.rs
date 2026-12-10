@@ -277,6 +277,19 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                     ignored.push(format!("limits.{key}"));
                 }
             }
+            "mcp" => {
+                for mk in sub("mcp").into_iter().flat_map(Table::keys) {
+                    match mk.as_str() {
+                        // How tools are offered changes nothing about what may run.
+                        "tool_loading" => config.mcp.tool_loading = project.mcp.tool_loading,
+                        "lazy_over" => config.mcp.lazy_over = project.mcp.lazy_over,
+                        "editor_servers" if !project.mcp.editor_servers => {
+                            config.mcp.editor_servers = false;
+                        }
+                        _ => ignored.push(format!("mcp.{mk}")),
+                    }
+                }
+            }
             "sandbox" => {
                 for sk in sub("sandbox").into_iter().flat_map(Table::keys) {
                     if sk == "network" && !project.sandbox.network {

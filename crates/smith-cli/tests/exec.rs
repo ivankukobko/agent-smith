@@ -570,3 +570,65 @@ async fn remote_mcp_tools_ask_unless_the_server_is_auto_approved() {
     assert_eq!(decisions[1]["decision"], "ask");
     assert_eq!(decisions[1]["approved"], false);
 }
+
+/// With `tool_loading = "lazy"`, MCP tools are left out of requests until `tool_search` loads them.
+#[tokio::test(flavor = "multi_thread")]
+async fn lazy_mcp_tools_load_through_tool_search() {
+    let mcp = FakeServer::start(vec![
+        Reply::status(
+            200,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "tracker", "version": "1"},
+            }})
+            .to_string(),
+        ),
+        Reply::status(202, ""),
+        Reply::status(
+            200,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+                {"name": "create_issue", "description": "Opens an issue", "inputSchema": {"type": "object"}},
+            ]}})
+            .to_string(),
+        ),
+    ])
+    .await
+    .expect("server");
+    let model = FakeServer::start(vec![
+        Reply::sse(&tool_call(
+            "s1",
+            "tool_search",
+            &serde_json::json!({"query": "issue"}),
+        )),
+        Reply::sse(ANSWER),
+    ])
+    .await
+    .expect("server");
+    let fx = fixture(
+        &model.url,
+        &format!(
+            "[mcp]\ntool_loading = \"lazy\"\n[mcp_servers.tracker]\nurl = \"{}/mcp\"\n",
+            mcp.url
+        ),
+    );
+    let out = smith(&fx.work, &fx.user, &["exec", "--json", "go"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mcp: 1 tool(s) load on demand"), "{stderr}");
+    let offered = |i: usize| -> Vec<String> {
+        model.requests()[i].json()["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let first = offered(0);
+    assert!(first.contains(&"tool_search".to_owned()), "{first:?}");
+    assert!(
+        !first.contains(&"tracker__create_issue".to_owned()),
+        "{first:?}"
+    );
+    assert!(offered(1).contains(&"tracker__create_issue".to_owned()));
+}

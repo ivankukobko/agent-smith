@@ -238,8 +238,18 @@ when they expire. Remote servers run outside the sandbox and every call sends it
 `auto_approve = true` on it. Their tool descriptions are pinned like local ones. URLs must be `https://`
 (`http://` only on this machine), and redirects aren't followed.
 
-MCP servers in a project's `.agent-smith/config.toml` are ignored until you `smith trust` the workspace. Servers
-passed by editors over ACP are not supported yet.
+### Many tools, and servers from your editor
+
+When servers offer more than 30 tools, their schemas aren't sent with every request: the model gets a
+`tool_search` tool that finds MCP tools by keyword and loads them for the rest of the session. Change this in
+`[mcp]` (`tool_loading = "auto" | "eager" | "lazy"`, `lazy_over = 30`).
+
+Editors that pass their own MCP servers over ACP (Zed's context servers, for example) get them started too: local
+ones sandboxed **without network**, remote ones asking before each call, all pinned like configured servers. A
+server you configured under the same name wins; to give an editor's server network access, configure it in smith
+with `network = true`. Turn this off with `[mcp] editor_servers = false`.
+
+MCP servers in a project's `.agent-smith/config.toml` are ignored until you `smith trust` the workspace.
 
 ## Configuration
 

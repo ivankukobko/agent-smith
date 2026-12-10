@@ -923,3 +923,77 @@ async fn tool_output_is_capped_to_the_window() {
     assert!(result.contains("bytes omitted"), "{result}");
     assert!(result.contains("long.txt line 0001") && result.contains("line 0400"));
 }
+
+/// A read-only stand-in for an MCP tool.
+#[derive(Debug)]
+struct Remote(&'static str, &'static str);
+
+impl Tool for Remote {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn description(&self) -> &str {
+        self.1
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Read
+    }
+    fn call(&self, _: Arc<Workspace>, _: Value) -> BoxFuture<'static, ToolResult> {
+        let name = self.0;
+        Box::pin(async move { Ok(format!("{name} ran")) })
+    }
+}
+
+#[tokio::test]
+async fn deferred_tools_are_offered_once_tool_search_loads_them() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("s1", "tool_search", json!({"query": "issue"})),
+        Step::tool("c1", "tracker__create_issue", json!({})),
+        Step::text("done"),
+    ]));
+    let mut s = session(&fx, provider.clone(), Limits::default()).with_deferred_tools(vec![
+        Arc::new(Remote("tracker__create_issue", "Opens an issue")),
+        Arc::new(Remote("docs__read", "Reads a page")),
+    ]);
+    let (report, _) = run(&mut s, "file it").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+
+    let offered = |i: usize| -> Vec<String> {
+        provider.requests()[i]
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    };
+    let first = offered(0);
+    assert!(first.contains(&"tool_search".to_owned()), "{first:?}");
+    assert!(
+        !first.iter().any(|n| n.contains("__")),
+        "deferred: {first:?}"
+    );
+    let search = provider.requests()[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "tool_search")
+        .map(|t| t.description.clone())
+        .unwrap_or_default();
+    assert!(
+        search.contains("2 tools") && search.contains("tracker (1)"),
+        "{search}"
+    );
+    let second = offered(1);
+    assert!(
+        second.contains(&"tracker__create_issue".to_owned()),
+        "{second:?}"
+    );
+    assert!(!second.contains(&"docs__read".to_owned()), "{second:?}");
+    let ran = s.messages().iter().flat_map(|m| &m.content).any(|b| {
+        matches!(b, ContentBlock::ToolResult { content, is_error: false, .. }
+            if content == "tracker__create_issue ran")
+    });
+    assert!(ran, "{:?}", s.messages());
+}

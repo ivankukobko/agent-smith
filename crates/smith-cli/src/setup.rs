@@ -31,6 +31,7 @@ pub(crate) fn build_session(
     opts: &LoadOptions,
     approver: Arc<dyn Approver>,
     editor: Option<Arc<dyn smith_tools::Editor>>,
+    editor_servers: Vec<smith_mcp::ServerConfig>,
 ) -> Result<Built> {
     let loaded = smith_config::load(opts)?;
     let mut notices: Vec<String> = ignored_notice(&loaded).into_iter().collect();
@@ -91,10 +92,24 @@ pub(crate) fn build_session(
         );
     }
     let sandbox_note = sandbox.as_ref().map(|sb| sandbox_prompt(sb.spec().network));
-    let mcp = start_mcp(&config, &workspace, sandbox.as_deref());
+    let mcp = start_mcp(&config, &workspace, sandbox.as_deref(), editor_servers);
     notices.extend(mcp.notices);
     let mut tools = smith_tools::default_tools(sandbox);
-    tools.extend(mcp.tools);
+    let on_demand = match config.mcp.tool_loading {
+        smith_config::ToolLoading::Eager => false,
+        smith_config::ToolLoading::Lazy => true,
+        smith_config::ToolLoading::Auto => mcp.tools.len() > config.mcp.lazy_over,
+    };
+    let deferred = if on_demand && !mcp.tools.is_empty() {
+        notices.push(format!(
+            "mcp: {} tool(s) load on demand: the model finds them with tool_search",
+            mcp.tools.len()
+        ));
+        mcp.tools
+    } else {
+        tools.extend(mcp.tools);
+        Vec::new()
+    };
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     let mut system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
     system_prompt.extend(sandbox_note);
@@ -114,7 +129,8 @@ pub(crate) fn build_session(
             context_window: Some(context_window),
             price,
         },
-    );
+    )
+    .with_deferred_tools(deferred);
     let session = match audit {
         Some(log) => session.with_audit(log),
         None => session,
@@ -245,8 +261,37 @@ pub(crate) fn start_mcp(
     config: &Config,
     workspace: &Workspace,
     sandbox: Option<&Sandbox>,
+    editor_servers: Vec<smith_mcp::ServerConfig>,
 ) -> smith_mcp::Started {
-    let (servers, mut notices) = mcp_servers(config);
+    let (mut servers, mut notices) = mcp_servers(config);
+    if !editor_servers.is_empty() {
+        if config.mcp.editor_servers {
+            let mut added = Vec::new();
+            for server in editor_servers {
+                if servers.iter().any(|s| s.name == server.name) {
+                    notices.push(format!(
+                        "mcp server {}: the editor passed one too; using the configured one",
+                        server.name
+                    ));
+                } else {
+                    added.push(server.name.clone());
+                    servers.push(server);
+                }
+            }
+            if !added.is_empty() {
+                notices.push(format!(
+                    "mcp: server(s) from the editor: {} (local ones sandboxed without network; remote ones ask \
+                     before each call)",
+                    added.join(", ")
+                ));
+            }
+        } else {
+            notices.push(format!(
+                "mcp: ignored {} server(s) from the editor (mcp.editor_servers = false)",
+                editor_servers.len()
+            ));
+        }
+    }
     if servers.is_empty() {
         return smith_mcp::Started {
             tools: Vec::new(),

@@ -39,7 +39,8 @@ impl SessionFactory for CliFactory {
             cwd: cwd.to_owned(),
             ..self.base.clone()
         };
-        let built = build_session(&opts, client.approver, client.editor)?;
+        let servers = client.mcp_servers.into_iter().map(editor_server).collect();
+        let built = build_session(&opts, client.approver, client.editor, servers)?;
         eprintln!(
             "smith acp: new session · {} · {} · {}",
             built.model,
@@ -53,5 +54,35 @@ impl SessionFactory for CliFactory {
             session: built.session,
             notices: built.notices,
         })
+    }
+}
+
+/// An editor's server as smith runs it: local ones sandboxed without network, remote ones never auto-approved.
+fn editor_server(server: smith_acp::EditorMcpServer) -> smith_mcp::ServerConfig {
+    match server {
+        smith_acp::EditorMcpServer::Stdio {
+            name,
+            command,
+            args,
+            env,
+        } => smith_mcp::ServerConfig {
+            name,
+            transport: smith_mcp::ServerTransport::Stdio {
+                command,
+                args,
+                env,
+                network: false,
+            },
+        },
+        smith_acp::EditorMcpServer::Http { name, url, headers } => smith_mcp::ServerConfig {
+            name,
+            transport: smith_mcp::ServerTransport::Http {
+                url,
+                headers,
+                client_id: None,
+                scopes: Vec::new(),
+                auto_approve: false,
+            },
+        },
     }
 }

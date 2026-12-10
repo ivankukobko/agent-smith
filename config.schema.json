@@ -100,6 +100,15 @@
         "$ref": "#/$defs/McpServerConfig"
       },
       "default": {}
+    },
+    "mcp": {
+      "description": "How MCP tools reach the model, and whether editors may add servers.",
+      "$ref": "#/$defs/McpConfig",
+      "default": {
+        "tool_loading": "auto",
+        "lazy_over": 30,
+        "editor_servers": true
+      }
     }
   },
   "additionalProperties": false,
@@ -540,6 +549,38 @@
         }
       },
       "additionalProperties": false
+    },
+    "McpConfig": {
+      "description": "How MCP tools reach the model, and whether editors may add servers.",
+      "type": "object",
+      "properties": {
+        "tool_loading": {
+          "description": "`auto`: offer MCP tools on demand once the servers have more than `lazy_over` of them; `eager`: send\nevery tool's schema with every request; `lazy`: always on demand. On demand, the model gets a\n`tool_search` tool that finds and loads MCP tools, which saves context with many servers.",
+          "$ref": "#/$defs/ToolLoading",
+          "default": "auto"
+        },
+        "lazy_over": {
+          "description": "In `auto`, the number of MCP tools above which they load on demand.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 30
+        },
+        "editor_servers": {
+          "description": "Start the MCP servers an editor passes over ACP: local ones sandboxed without network, remote ones asking\nbefore each call, all pinned. A configured server of the same name wins.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "ToolLoading": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "eager",
+        "lazy"
+      ]
     }
   }
 }

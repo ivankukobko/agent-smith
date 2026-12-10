@@ -16,6 +16,7 @@ mod context;
 mod prompt;
 mod session;
 mod stuck;
+mod tool_search;
 
 pub use prompt::{AGENTS_MD_MAX_BYTES, system_prompt};
 pub use session::{Price, Session, SessionConfig};

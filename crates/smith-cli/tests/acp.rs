@@ -150,3 +150,120 @@ async fn acp_session_over_stdio() {
         .expect("timed out")
         .expect("test thread");
 }
+
+/// MCP servers the editor passes in `session/new` start with the session (HTTP here; SSE is reported as skipped).
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_mcp_servers_start_with_the_session() {
+    let mcp = FakeServer::start(vec![
+        Reply::status(
+            200,
+            &json!({"jsonrpc": "2.0", "id": 1, "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "tracker", "version": "1"},
+            }})
+            .to_string(),
+        ),
+        Reply::status(202, ""),
+        Reply::status(
+            200,
+            &json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+                {"name": "echo", "description": "Echoes", "inputSchema": {"type": "object"}},
+            ]}})
+            .to_string(),
+        ),
+    ])
+    .await
+    .expect("server");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(
+        user.join("config.toml"),
+        "default_model = \"fake/m\"\n[providers.fake]\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+    )
+    .expect("write");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
+    let url = format!("{}/mcp", mcp.url);
+
+    let (frames, stderr) =
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_smith"))
+                .arg("acp")
+                .current_dir(tmp.path())
+                .env("AGENT_SMITH_CONFIG_DIR", &user)
+                .env("AGENT_SMITH_STATE_DIR", user.join("state"))
+                .env_remove("AGENT_SMITH_MODEL")
+                .env_remove("AGENT_SMITH_APPROVAL")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn smith acp");
+            let mut agent = Agent {
+                stdin: child.stdin.take().expect("stdin"),
+                stdout: BufReader::new(child.stdout.take().expect("stdout")),
+                child,
+                frames: Vec::new(),
+            };
+            agent.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+            let init = agent.response(1);
+            assert_eq!(
+                init["result"]["agentCapabilities"]["mcpCapabilities"]["http"], true,
+                "{init}"
+            );
+            agent.send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {
+            "cwd": work,
+            "mcpServers": [
+                {"type": "http", "name": "tracker", "url": url,
+                 "headers": [{"name": "x-api-key", "value": "k3y"}]},
+                {"type": "sse", "name": "old", "url": "https://old.example/sse", "headers": []},
+            ],
+        }}));
+            let session = agent.response(2);
+            assert!(session["result"]["sessionId"].is_string(), "{session}");
+            drop(agent.stdin);
+            let out = agent.child.wait_with_output().expect("wait");
+            // The notices follow the response; read what is left of stdout.
+            let mut frames = agent.frames;
+            let mut rest = String::new();
+            let _ = std::io::Read::read_to_string(&mut agent.stdout, &mut rest);
+            frames.extend(
+                rest.lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok()),
+            );
+            (frames, String::from_utf8_lossy(&out.stderr).into_owned())
+        })
+        .await
+        .expect("join");
+
+    assert!(
+        stderr.contains("mcp: server(s) from the editor: tracker"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("mcp server tracker (tracker 1): 1 tool(s), remote, asks before each call"),
+        "{stderr}"
+    );
+    let notices: Vec<&str> = frames
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter_map(|f| f["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("old") && n.contains("SSE")),
+        "{notices:?}"
+    );
+    let requests = mcp.requests();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.header("x-api-key") == Some("k3y"))
+    );
+}

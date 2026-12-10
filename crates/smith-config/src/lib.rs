@@ -18,9 +18,9 @@ pub use load::{
     default_system_file, default_user_dir, find_project, load,
 };
 pub use model::{
-    ApprovalMode, CONFIG_VERSION, CommandRules, Config, Limits, McpOAuthConfig, McpServerConfig,
-    ModelInfo, PathRules, PolicyConfig, ProviderConfig, ProviderKind, SandboxConfig, SandboxMode,
-    mcp_url_allowed,
+    ApprovalMode, CONFIG_VERSION, CommandRules, Config, Limits, McpConfig, McpOAuthConfig,
+    McpServerConfig, ModelInfo, PathRules, PolicyConfig, ProviderConfig, ProviderKind,
+    SandboxConfig, SandboxMode, ToolLoading, mcp_url_allowed,
 };
 pub use secret::{Secret, SecretError, SecretRef, expand_secrets};
 pub use trust::{TRUST_FILE, TrustStore, TrustedWorkspace, sha256_hex};

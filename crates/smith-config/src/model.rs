@@ -34,6 +34,42 @@ pub struct Config {
     pub policy: PolicyConfig,
     /// MCP servers that provide extra tools, keyed by name (tools are exposed as `name__tool`).
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// How MCP tools reach the model, and whether editors may add servers.
+    pub mcp: McpConfig,
+}
+
+/// How MCP tools reach the model, and whether editors may add servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// `auto`: offer MCP tools on demand once the servers have more than `lazy_over` of them; `eager`: send
+    /// every tool's schema with every request; `lazy`: always on demand. On demand, the model gets a
+    /// `tool_search` tool that finds and loads MCP tools, which saves context with many servers.
+    pub tool_loading: ToolLoading,
+    /// In `auto`, the number of MCP tools above which they load on demand.
+    pub lazy_over: usize,
+    /// Start the MCP servers an editor passes over ACP: local ones sandboxed without network, remote ones asking
+    /// before each call, all pinned. A configured server of the same name wins.
+    pub editor_servers: bool,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            tool_loading: ToolLoading::Auto,
+            lazy_over: 30,
+            editor_servers: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolLoading {
+    #[default]
+    Auto,
+    Eager,
+    Lazy,
 }
 
 impl Default for Config {
@@ -57,6 +93,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             policy: PolicyConfig::default(),
             mcp_servers: BTreeMap::new(),
+            mcp: McpConfig::default(),
         }
     }
 }

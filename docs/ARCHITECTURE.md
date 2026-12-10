@@ -151,7 +151,12 @@ Rules that hold the shape together:
      listener; tokens in `<state>/mcp-auth.json` (0600) per server name + URL, refreshed on expiry or a 401.
      Remote tools are `ToolKind::Network` (always ask), or `RemoteAutoApproved` with `auto_approve` (auto mode
      runs them).
-  3. Lazy tool loading / tool search when many servers are configured; servers passed by editors over ACP.
+  3. *(done)* On-demand tools: `Session::with_deferred_tools` keeps tools out of requests and adds a
+     `tool_search` tool (keyword or `select:` names, read-only) that loads matches for the rest of the session;
+     the tool list is rebuilt each turn. `[mcp] tool_loading` (`auto` past `lazy_over` tools). Servers passed in
+     ACP `session/new` (stdio and HTTP; `mcpCapabilities.http` advertised; SSE reported as skipped) start with the
+     configured ones: stdio sandboxed without network, HTTP never auto-approved, configured names win,
+     `[mcp] editor_servers` to turn off (an untrusted project may only turn it off).
 - **Phase 5 — TUI.**
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.

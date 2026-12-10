@@ -69,6 +69,13 @@ deny = [["git", "push", "--force"], ["sudo"]]
 [policy.paths]
 read_deny = ["~/Documents/private/**"]
 
+# How MCP tools reach the model: past `lazy_over` tools they load on demand through a `tool_search` tool.
+# Servers that an editor passes over ACP start too (sandboxed, no network) unless `editor_servers = false`.
+[mcp]
+tool_loading = "auto"     # or "eager", "lazy"
+lazy_over = 30
+editor_servers = true
+
 # MCP servers run sandboxed; their tools appear as "<name>__<tool>". Tool descriptions are pinned on first use;
 # `smith mcp list` shows them, `smith mcp pin <name>` accepts changes.
 [mcp_servers.filesystem-docs]

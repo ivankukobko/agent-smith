@@ -63,6 +63,9 @@ const EVENT_OUTPUT_CHARS: usize = 2000;
 pub struct Session {
     provider: Arc<dyn LlmProvider>,
     tools: Vec<Arc<dyn Tool>>,
+    /// Tools left out of requests until `tool_search` loads them.
+    deferred: Vec<Arc<dyn Tool>>,
+    loaded: crate::tool_search::Loaded,
     workspace: Arc<Workspace>,
     policy: Arc<Policy>,
     approver: Arc<dyn Approver>,
@@ -89,6 +92,8 @@ impl Session {
         Self {
             provider,
             tools,
+            deferred: Vec::new(),
+            loaded: Arc::default(),
             workspace,
             policy,
             approver,
@@ -109,6 +114,27 @@ impl Session {
         self
     }
 
+    /// Offers `tools` on demand: they are left out of requests until the model finds them with a
+    /// `tool_search` tool, which is added. Loaded tools stay for the rest of the session.
+    #[must_use]
+    pub fn with_deferred_tools(mut self, tools: Vec<Arc<dyn Tool>>) -> Self {
+        if tools.is_empty() {
+            return self;
+        }
+        let search = crate::tool_search::ToolSearch::new(&tools, self.loaded.clone());
+        self.tools.push(Arc::new(search));
+        self.deferred.extend(tools);
+        self
+    }
+
+    /// A tool by name: a regular one, or a deferred one (loaded or not).
+    fn find_tool(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools
+            .iter()
+            .chain(&self.deferred)
+            .find(|t| t.name() == name)
+    }
+
     pub fn audit(&self) -> Option<&AuditLog> {
         self.audit.as_deref()
     }
@@ -126,9 +152,15 @@ impl Session {
         self.config.price.map(|p| p.cost(self.usage))
     }
 
+    /// What the model is offered now: the regular tools and the deferred ones loaded so far.
     fn tool_defs(&self) -> Vec<ToolDef> {
         self.tools
             .iter()
+            .chain(
+                self.deferred
+                    .iter()
+                    .filter(|t| crate::tool_search::is_loaded(&self.loaded, t.name())),
+            )
             .map(|t| ToolDef {
                 name: t.name().to_owned(),
                 description: t.description().to_owned(),
@@ -163,7 +195,7 @@ impl Session {
         self.workspace.begin_checkpoint(prompt);
 
         let limits = self.config.limits.clone();
-        let tool_defs = self.tool_defs();
+        let mut tool_defs = self.tool_defs();
         let mut stuck = StuckDetector::new(limits.stuck_repeat_threshold);
         let mut turns = 0u64;
         let mut calls_this_prompt = 0u64;
@@ -178,6 +210,10 @@ impl Session {
                 break StopReason::LimitReached {
                     limit: limit.into(),
                 };
+            }
+            // `tool_search` may have loaded tools in the last step.
+            if !self.deferred.is_empty() {
+                tool_defs = self.tool_defs();
             }
             let request_size = match self.fit_context(&tool_defs, on_event) {
                 Ok(size) => size,
@@ -543,7 +579,7 @@ impl Session {
     }
 
     fn summarize(&self, name: &str, input: &Value) -> smith_tools::CallSummary {
-        match self.tools.iter().find(|t| t.name() == name) {
+        match self.find_tool(name) {
             Some(tool) => tool.summarize(input),
             None => smith_tools::CallSummary::new(name, smith_tools::Activity::Other),
         }
@@ -567,7 +603,7 @@ impl Session {
         input: Value,
         bounds: CallBounds,
     ) -> (String, bool) {
-        let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
+        let Some(tool) = self.find_tool(name) else {
             let names: Vec<_> = self.tools.iter().map(|t| t.name()).collect();
             return (
                 format!(

@@ -43,6 +43,63 @@ pub struct ClientIo {
     pub approver: Arc<dyn Approver>,
     /// File and terminal I/O, when the client offers any; give it to the session's workspace.
     pub editor: Option<Arc<dyn Editor>>,
+    /// MCP servers the client asked the session to use.
+    pub mcp_servers: Vec<EditorMcpServer>,
+}
+
+/// An MCP server passed in `session/new`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorMcpServer {
+    Stdio {
+        name: String,
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    Http {
+        name: String,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+}
+
+/// The servers smith can use, and a notice for the ones it can't.
+fn editor_mcp_servers(servers: &[acp::McpServer]) -> (Vec<EditorMcpServer>, Option<String>) {
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    for server in servers {
+        match server {
+            acp::McpServer::Stdio(s) => out.push(EditorMcpServer::Stdio {
+                name: s.name.clone(),
+                command: s.command.display().to_string(),
+                args: s.args.clone(),
+                env: s
+                    .env
+                    .iter()
+                    .map(|e| (e.name.clone(), e.value.clone()))
+                    .collect(),
+            }),
+            acp::McpServer::Http(s) => out.push(EditorMcpServer::Http {
+                name: s.name.clone(),
+                url: s.url.clone(),
+                headers: s
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect(),
+            }),
+            acp::McpServer::Sse(s) => skipped.push(s.name.clone()),
+            #[allow(unreachable_patterns)]
+            _ => skipped.push("(an unknown kind)".to_owned()),
+        }
+    }
+    let notice = (!skipped.is_empty()).then(|| {
+        format!(
+            "MCP server(s) {} from the editor use a transport smith doesn't support (SSE); skipped",
+            skipped.join(", ")
+        )
+    });
+    (out, notice)
 }
 
 /// A new session, and anything the user should be told about how it was set up.
@@ -171,7 +228,8 @@ impl Shared {
         self.notices.store(notices, Ordering::Relaxed);
         *lock(&self.capabilities) = req.client_capabilities.clone();
         let capabilities = acp::AgentCapabilities::new()
-            .prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
+            .prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true))
+            .mcp_capabilities(acp::McpCapabilities::new().http(true));
         responder.respond(
             // We speak v1 only. The spec: echo the client's version if supported, else answer with ours and
             // let the client decide whether to go on.
@@ -211,7 +269,12 @@ impl Shared {
             terminals.clone(),
         )
         .map(|e| Arc::new(e) as Arc<dyn Editor>);
-        let client = ClientIo { approver, editor };
+        let (mcp_servers, skipped) = editor_mcp_servers(&req.mcp_servers);
+        let client = ClientIo {
+            approver,
+            editor,
+            mcp_servers,
+        };
         let NewSession { session, notices } = match self.factory.create(&req.cwd, client) {
             Ok(created) => created,
             Err(e) => {
@@ -240,11 +303,8 @@ impl Shared {
         for notice in &notices {
             updates.notice(notice);
         }
-        if !req.mcp_servers.is_empty() {
-            updates.notice(&format!(
-                "{} MCP server(s) from the editor were ignored: MCP support arrives in a later version.",
-                req.mcp_servers.len()
-            ));
+        if let Some(skipped) = skipped {
+            updates.notice(&skipped);
         }
         Ok(())
     }

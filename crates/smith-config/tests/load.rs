@@ -286,6 +286,32 @@ fn bad_env_approval_is_reported() {
 }
 
 #[test]
+fn untrusted_project_can_turn_editor_mcp_servers_off_but_not_on() {
+    let f = Fixture::new();
+    f.user("[mcp]\neditor_servers = false");
+    f.project("[mcp]\neditor_servers = true\ntool_loading = \"lazy\"");
+    let loaded = f.load();
+    assert!(!loaded.config.mcp.editor_servers);
+    assert_eq!(
+        loaded.config.mcp.tool_loading,
+        smith_config::ToolLoading::Lazy
+    );
+    assert!(
+        loaded
+            .ignored_project_keys
+            .contains(&"mcp.editor_servers".to_owned()),
+        "{:?}",
+        loaded.ignored_project_keys
+    );
+
+    let f = Fixture::new();
+    f.project("[mcp]\neditor_servers = false");
+    let loaded = f.load();
+    assert!(!loaded.config.mcp.editor_servers);
+    assert!(loaded.ignored_project_keys.is_empty());
+}
+
+#[test]
 fn policy_lists_concatenate_across_layers() {
     let f = Fixture::new();
     f.system("[policy.commands]\ndeny = [[\"sudo\"]]");
