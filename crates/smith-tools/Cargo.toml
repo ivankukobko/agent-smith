@@ -19,7 +19,7 @@ sha2.workspace = true
 smith-policy.workspace = true
 smith-sandbox.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process", "io-util"] }
+tokio = { workspace = true, features = ["process", "io-util", "rt-multi-thread"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }

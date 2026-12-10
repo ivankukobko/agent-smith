@@ -10,15 +10,19 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smith_policy::{Action, ToolKind};
 
+mod audit;
 mod checkpoint;
 mod edit;
+mod editor;
 mod read;
 mod search;
 mod shell;
 mod workspace;
 
+pub use audit::{AuditEntry, AuditEvent, AuditLog, error_head};
 pub use checkpoint::{Checkpoint, CheckpointStore, Entry, Manifest, Undone};
 pub use edit::{EditFile, WriteFile};
+pub use editor::{Editor, TerminalCommand, TerminalOutput};
 pub use read::ReadFile;
 pub use search::{GlobTool, GrepTool};
 pub use shell::{Shell, command_action, command_env};
@@ -38,6 +42,12 @@ pub enum ToolError {
 }
 
 pub type ToolResult = Result<String, ToolError>;
+
+tokio::task_local! {
+    /// The id of the tool call running in this task, set by the session around [`Tool::call`]. Lets a tool tie
+    /// what it shows the user (an editor terminal) to the call.
+    pub static CALL_ID: String;
+}
 
 /// What a tool call does, for frontends (ACP maps it to its tool kinds). Finer-grained than the policy's
 /// [`ToolKind`], which only decides approval.

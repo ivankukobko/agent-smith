@@ -4,14 +4,15 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cap_std::fs::Dir;
 use smith_policy::PathGuard;
 
 use crate::ToolError;
 use crate::checkpoint::{CheckpointStore, Recorder};
+use crate::editor::Editor;
 
 /// Files larger than this are refused by `read_file` and skipped by `grep`.
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -29,6 +30,8 @@ pub struct Workspace {
     seen: Mutex<HashMap<PathBuf, u64>>,
     checkpoints: Option<CheckpointStore>,
     recorder: Mutex<Option<Recorder>>,
+    /// The editor doing file and terminal I/O for the agent, and the runtime its requests run on.
+    editor: Option<(Arc<dyn Editor>, tokio::runtime::Handle)>,
 }
 
 impl Workspace {
@@ -42,7 +45,31 @@ impl Workspace {
             seen: Mutex::new(HashMap::new()),
             checkpoints: None,
             recorder: Mutex::new(None),
+            editor: None,
         })
+    }
+
+    /// Reads and writes files through `editor` where it can (see [`Editor`]). Must be called inside a Tokio
+    /// runtime, which runs the editor's requests; outside one, the editor is not used.
+    #[must_use]
+    pub fn with_editor(mut self, editor: Arc<dyn Editor>) -> Self {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.editor = Some((editor, handle));
+        }
+        self
+    }
+
+    pub fn editor(&self) -> Option<&Arc<dyn Editor>> {
+        self.editor.as_ref().map(|(e, _)| e)
+    }
+
+    /// Waits for an editor request from synchronous file code (the tools run it on blocking threads).
+    fn wait<T>(handle: &tokio::runtime::Handle, f: impl Future<Output = T>) -> T {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| handle.block_on(f))
+        } else {
+            handle.block_on(f)
+        }
     }
 
     /// Saves the original of every changed file in `store`, per [`Workspace::begin_checkpoint`].
@@ -230,9 +257,32 @@ impl Workspace {
         }
     }
 
-    /// The current text of a resolved path, or `None` if it doesn't exist.
+    /// The text the model should see for `rel`: the editor's (unsaved changes included) when it reads files,
+    /// else the file's. All of [`Workspace::read_text`]'s checks apply either way.
+    pub fn read_current(&self, rel: &Path) -> Result<String, ToolError> {
+        let text = self.read_text(rel)?;
+        let Some((editor, handle)) = self.editor.as_ref().filter(|(e, _)| e.reads()) else {
+            return Ok(text);
+        };
+        let shown = Self::display(rel);
+        let resolved = self
+            .dir
+            .canonicalize(rel)
+            .map_err(|e| io_error(&shown, e))?;
+        let text = Self::wait(handle, editor.read_text(self.absolute(&resolved)))
+            .map_err(|e| ToolError::Io(format!("{shown}: the editor could not read it: {e}")))?;
+        if text.len() as u64 > MAX_FILE_BYTES {
+            return Err(ToolError::InvalidInput(format!(
+                "{shown} is {} bytes in the editor; files over {MAX_FILE_BYTES} bytes are not read",
+                text.len()
+            )));
+        }
+        Ok(text)
+    }
+
+    /// The current text of a resolved path (as [`Workspace::read_current`]), or `None` if it doesn't exist.
     pub fn read_existing(&self, resolved: &Path) -> Result<Option<String>, ToolError> {
-        match self.read_text(resolved) {
+        match self.read_current(resolved) {
             Ok(text) => Ok(Some(text)),
             Err(ToolError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
@@ -263,11 +313,29 @@ impl Workspace {
     }
 
     /// Writes `text` to a path from [`Workspace::resolve_for_write`]: saves the original to the current
-    /// checkpoint, creates missing directories, replaces the file atomically keeping its permissions.
+    /// checkpoint, creates missing directories, then has the editor write it (when it writes files) or replaces
+    /// the file atomically, keeping its permissions.
     pub fn write_text(&self, resolved: &Path, text: &str) -> Result<(), ToolError> {
         self.check_write(resolved)?;
         self.record_original(resolved)?;
-        self.write_atomic(resolved, text.as_bytes())?;
+        match self.editor.as_ref().filter(|(e, _)| e.writes()) {
+            Some((editor, handle)) => {
+                let shown = Self::display(resolved);
+                if let Some(parent) = resolved.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    self.dir
+                        .create_dir_all(parent)
+                        .map_err(|e| ToolError::Io(format!("{shown}: {e}")))?;
+                }
+                Self::wait(
+                    handle,
+                    editor.write_text(self.absolute(resolved), text.to_owned()),
+                )
+                .map_err(|e| {
+                    ToolError::Io(format!("{shown}: the editor could not write it: {e}"))
+                })?;
+            }
+            None => self.write_atomic(resolved, text.as_bytes())?,
+        }
         lock(&self.seen).insert(resolved.to_owned(), content_hash(text));
         Ok(())
     }

@@ -61,6 +61,15 @@ enum Command {
     Acp,
     /// Undo the agent's file changes from the latest prompt that changed files, restoring the files as they were
     /// before it. Run again to go further back. Changes you made to those files since are overwritten.
+    /// Show the audit log: the tool calls agents made in this workspace and what was decided.
+    Audit {
+        /// How many of the latest entries to show.
+        #[arg(short = 'n', long, default_value_t = 40)]
+        lines: usize,
+        /// Print the raw JSON lines.
+        #[arg(long)]
+        json: bool,
+    },
     Undo {
         /// List the checkpoints instead, newest first.
         #[arg(long)]
@@ -175,6 +184,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Some(Command::Trust { revoke }) => trust(&mut out, &opts, revoke)?,
         Some(Command::Undo { list }) => undo(&mut out, &opts, list)?,
+        Some(Command::Audit { lines, json }) => audit(&mut out, &opts, lines, json)?,
         Some(Command::Sandbox { command }) => return sandbox(&mut out, &opts, command),
         Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
         Some(Command::Doctor) => return not_yet("doctor", 3),
@@ -264,6 +274,89 @@ fn sandbox(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     writeln!(out, "{output}")?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn audit(out: &mut impl Write, opts: &LoadOptions, lines: usize, json: bool) -> Result<()> {
+    let root = smith_core::find_workspace_root(&opts.cwd);
+    let root = root.canonicalize().unwrap_or(root);
+    let Some(state) = setup::state_dir() else {
+        bail!("no state directory: set HOME or AGENT_SMITH_STATE_DIR");
+    };
+    let path = smith_tools::AuditLog::path_for(&state, &root);
+    let entries = smith_tools::AuditLog::tail(&path, lines)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if entries.is_empty() {
+        writeln!(
+            out,
+            "no tool calls recorded for {} (log: {})",
+            root.display(),
+            path.display()
+        )?;
+        return Ok(());
+    }
+    for entry in entries {
+        if json {
+            writeln!(out, "{}", serde_json::to_string(&entry)?)?;
+        } else {
+            writeln!(out, "{}", audit_line(&entry))?;
+        }
+    }
+    Ok(())
+}
+
+/// One entry as `time  session  tool  what`.
+fn audit_line(entry: &smith_tools::AuditEntry) -> String {
+    use smith_tools::AuditEvent;
+    let secs = entry.ts_unix_ms / 1000;
+    let time = format!(
+        "{:02}:{:02}:{:02}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    );
+    let what = match &entry.event {
+        AuditEvent::Decision {
+            input,
+            decision,
+            reason,
+            approved,
+        } => {
+            let shown = input
+                .get("command")
+                .or_else(|| input.get("path"))
+                .or_else(|| input.get("pattern"))
+                .map_or_else(
+                    || input.to_string(),
+                    |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                );
+            let decided = match (decision.as_str(), approved) {
+                ("ask", Some(true)) => "approved".to_owned(),
+                ("ask", Some(false)) => "rejected".to_owned(),
+                (d, _) => d.to_owned(),
+            };
+            format!("{decided:<8} {shown}  ({reason})")
+        }
+        AuditEvent::Result {
+            ok,
+            duration_ms,
+            output_bytes,
+            error,
+        } => {
+            let status = if *ok { "ok" } else { "failed" };
+            let mut s = format!(
+                "  -> {status} in {:.1}s, {output_bytes} bytes",
+                *duration_ms as f64 / 1000.0
+            );
+            if let Some(e) = error {
+                s.push_str(&format!(": {}", e.lines().next().unwrap_or_default()));
+            }
+            s
+        }
+    };
+    format!(
+        "{time} UTC  {:<14} {:<10} {what}",
+        entry.session, entry.tool
+    )
 }
 
 fn undo(out: &mut impl Write, opts: &LoadOptions, list: bool) -> Result<()> {

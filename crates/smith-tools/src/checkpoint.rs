@@ -20,6 +20,12 @@ use crate::{ToolError, Workspace};
 const MANIFEST: &str = "manifest.json";
 const LABEL_CHARS: usize = 200;
 
+/// Names a workspace's state (checkpoints, audit log): a hash of its canonical root.
+pub(crate) fn workspace_key(root: &Path) -> String {
+    let digest = Sha256::digest(root.to_string_lossy().as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Where the checkpoints of one workspace live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointStore {
@@ -67,10 +73,8 @@ pub struct Undone {
 impl CheckpointStore {
     /// The store for `root` (canonical) under `state_dir`.
     pub fn new(state_dir: &Path, root: &Path) -> Self {
-        let digest = Sha256::digest(root.to_string_lossy().as_bytes());
-        let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         Self {
-            dir: state_dir.join("checkpoints").join(key),
+            dir: state_dir.join("checkpoints").join(workspace_key(root)),
         }
     }
 

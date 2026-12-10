@@ -124,8 +124,13 @@ Rules that hold the shape together:
      line in it. Adversarial suite in `crates/smith-cli/tests/sandbox.rs` (`SMITH_REQUIRE_SANDBOX=1` in CI).
      Later: resource limits (rlimits/cgroups), a Landlock way to protect `.git/hooks` (e.g. a mount namespace
      where available), the container backend.
-  4. ACP: edits through the editor (`fs/write_text_file`, so unsaved buffers count), commands in the editor's
-     terminal where it offers one, audit log.
+  4. *(done)* Audit log: `smith-tools::AuditLog`, JSON lines per workspace under the state dir, a `decision`
+     entry before each call runs (input with long strings hashed, verdict, reason, approval) and a `result`
+     entry after; a call whose decision can't be recorded doesn't run. `smith audit`. ACP editor I/O through a
+     `smith_tools::Editor` the ACP adapter builds from the client's capabilities: the workspace reads and
+     writes file text through it after its own checks (blocking tool threads wait on the async request), and
+     `shell` runs the sandbox-wrapped argv through `env -i` in a client terminal, shown in the tool call via
+     the `CALL_ID` task-local. The terminal is released (killing the command) however the call ends.
   Still open: argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git",
   "push", "--force"]]`: keep rules at program + subcommand level and rely on the sandbox, or add flag-aware
   matching.

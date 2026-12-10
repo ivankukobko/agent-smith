@@ -48,10 +48,11 @@ policy, and secrets are kept out of the sandbox entirely.
 | Edit tools: `write_deny` (default `.git`, `.agent-smith` and everything in `read_deny`) checked on the path and on where symlinks lead; no change to a file the agent hasn't read or that changed since; atomic replace keeping permissions | Planting git hooks or `core.fsmonitor`, editing its own config, clobbering the user's concurrent edits | all OSes |
 | Resource limits, timeouts, process-tree kill | Fork bombs, runaway processes, hangs | cgroups/rlimits, Job objects |
 | Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |
+| ACP editor I/O: paths are resolved and checked by smith before the editor reads or writes them; editor terminals run the same sandbox-wrapped command through `env -i` with the allowlisted environment, and are released (killed) when the call ends | Unsaved work clobbered; the editor's environment (its tokens) leaking to commands | all OSes (terminals: Unix) |
 | ACP: stdout carries protocol frames only; permission prompts go to the editor; "always allow" is per session and per tool, never persisted; MCP servers sent by the editor are ignored until Phase 4 | Log lines corrupting the protocol, silent approvals outliving the session, unvetted servers | all OSes |
 | MCP servers sandboxed like commands; tools namespaced `server__tool`; descriptions pinned by hash, re-approval on change | Malicious MCP servers, tool poisoning, shadowing | Linux, macOS |
 | Best-effort secret redaction on tool output and logs | Accidental secret exposure to the model/provider | all OSes |
-| Append-only audit log of every tool call and decision | Undetected misuse | all OSes |
+| Audit log of every tool call: input (long strings as length + hash), decision, reason, approval, outcome; `0600`, appended per line; no decision record, no call | Undetected misuse; not knowing what an agent did | all OSes |
 | cargo-deny / cargo-audit / pinned toolchain / signed, attested releases | Supply chain | build |
 
 ## Guarantees by platform
@@ -110,3 +111,9 @@ the sandbox; on Windows v1 it does not.
   `read_deny` check the built-in tools apply: the user attached them. Path mentions without contents still go
   through `read_file` and its checks.
 - An ACP client is trusted as the user's agent: it answers permission requests and chooses the session directory.
+- Through an editor (ACP), the editor does the final read or write itself and follows symlinks as it likes. smith
+  checks the resolved path first, but a symlink swapped in between (by a background process the sandbox let
+  run) would not be seen. Editor terminals: stopping background processes a command left behind is up to the
+  editor, unlike smith's own process-group kill.
+- The audit log is append-only by convention, not enforced: anything running as you can edit it. Sandboxed
+  commands can't (the state directory isn't writable for them). It has no retention limit yet.

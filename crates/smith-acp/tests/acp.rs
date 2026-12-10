@@ -12,9 +12,9 @@ use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::{Agent, Client, Error};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use smith_acp::{NewSession, SessionFactory};
+use smith_acp::{ClientIo, NewSession, SessionFactory};
 use smith_config::{ApprovalMode, Config, Limits};
-use smith_core::{Approver, Session, SessionConfig};
+use smith_core::{Session, SessionConfig};
 use smith_policy::{Policy, ToolKind};
 use smith_providers::mock::{ScriptedProvider, Step};
 use smith_providers::{ContentBlock, Role};
@@ -49,10 +49,12 @@ struct Factory {
     provider: Arc<ScriptedProvider>,
     approval: ApprovalMode,
     fail: bool,
+    /// The real tools (edits, shell; the policy acts as if commands were sandboxed) with the client's editor.
+    real_tools: bool,
 }
 
 impl SessionFactory for Factory {
-    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> anyhow::Result<NewSession> {
+    fn create(&self, cwd: &Path, client: ClientIo) -> anyhow::Result<NewSession> {
         if self.fail {
             anyhow::bail!("no model selected");
         }
@@ -60,16 +62,24 @@ impl SessionFactory for Factory {
             approval: self.approval,
             ..Config::default()
         };
-        let policy = Policy::new(&config, None)?;
-        let workspace = Workspace::open(cwd, policy.paths().clone())?;
-        let mut tools = smith_tools::read_only_tools();
-        tools.push(Arc::new(Note));
+        let policy = Policy::new(&config, None)?.with_sandbox(self.real_tools);
+        let mut workspace = Workspace::open(cwd, policy.paths().clone())?;
+        let tools = if self.real_tools {
+            if let Some(editor) = client.editor {
+                workspace = workspace.with_editor(editor);
+            }
+            smith_tools::default_tools(None)
+        } else {
+            let mut tools = smith_tools::read_only_tools();
+            tools.push(Arc::new(Note));
+            tools
+        };
         Ok(Session::new(
             self.provider.clone(),
             tools,
             Arc::new(workspace),
             Arc::new(policy),
-            approver,
+            client.approver,
             SessionConfig {
                 model: "m".into(),
                 system_prompt: "sys".into(),
@@ -206,6 +216,7 @@ async fn a_prompt_streams_tool_calls_and_the_answer() {
         provider: provider.clone(),
         approval: ApprovalMode::Ask,
         fail: false,
+        real_tools: false,
     };
     let root2 = root.clone();
     let seen = with_client(factory, &[], async move |cx| {
@@ -299,6 +310,7 @@ async fn permission_requests_go_to_the_client() {
         provider: provider.clone(),
         approval: ApprovalMode::Ask,
         fail: false,
+        real_tools: false,
     };
     let seen = with_client(factory, &["reject_once", "allow_always"], async move |cx| {
         initialize(&cx).await?;
@@ -377,6 +389,7 @@ async fn cancel_stops_a_running_prompt_and_the_session_continues() {
         provider: provider.clone(),
         approval: ApprovalMode::Ask,
         fail: false,
+        real_tools: false,
     };
     let seen = with_client(factory, &[], async move |cx| {
         initialize(&cx).await?;
@@ -419,6 +432,7 @@ async fn a_prompt_right_after_cancel_queues_behind_it() {
         provider: provider.clone(),
         approval: ApprovalMode::Ask,
         fail: false,
+        real_tools: false,
     };
     let seen = with_client(factory, &[], async move |cx| {
         initialize(&cx).await?;
@@ -452,6 +466,7 @@ async fn bad_requests_get_errors() {
         provider: Arc::new(ScriptedProvider::new([])),
         approval: ApprovalMode::Ask,
         fail: false,
+        real_tools: false,
     };
     with_client(ok, &[], async move |cx| {
         initialize(&cx).await?;
@@ -482,6 +497,7 @@ async fn bad_requests_get_errors() {
         provider: Arc::new(ScriptedProvider::new([])),
         approval: ApprovalMode::Ask,
         fail: true,
+        real_tools: false,
     };
     with_client(failing, &[], async move |cx| {
         initialize(&cx).await?;
@@ -490,4 +506,315 @@ async fn bad_requests_get_errors() {
         Ok(())
     })
     .await;
+}
+
+/// What an editor-like client was asked to do.
+#[derive(Default)]
+struct EditorSeen {
+    updates: Vec<acp::SessionUpdate>,
+    reads: Vec<PathBuf>,
+    writes: Vec<(PathBuf, String)>,
+    terminals: Vec<acp::CreateTerminalRequest>,
+    released: Vec<String>,
+}
+
+/// A client offering files (serving `buffers` instead of the disk) and terminals (running the command for
+/// real, to completion, when it is created).
+async fn with_editor_client<F>(
+    factory: Factory,
+    buffers: Vec<(PathBuf, String)>,
+    body: F,
+) -> Shared<EditorSeen>
+where
+    F: AsyncFnOnce(ConnectionTo<Agent>) -> Result<(), Error>,
+{
+    let seen: Shared<EditorSeen> = Arc::default();
+    let buffers: Shared<Vec<(PathBuf, String)>> = Arc::new(Mutex::new(buffers));
+    let outputs: Shared<Vec<(String, i32)>> = Arc::default();
+    let (s1, s2, s3, s4, s5, s6) = (
+        seen.clone(),
+        seen.clone(),
+        seen.clone(),
+        seen.clone(),
+        seen.clone(),
+        seen.clone(),
+    );
+    let (b1, b2, o1, o2, o3) = (
+        buffers.clone(),
+        buffers.clone(),
+        outputs.clone(),
+        outputs.clone(),
+        outputs.clone(),
+    );
+    type R<T> = agent_client_protocol::v1::Responder<T>;
+    let agent = smith_acp::agent(Arc::new(factory));
+    let run = Client
+        .v1()
+        .on_receive_notification(
+            async move |n: acp::SessionNotification, _cx: ConnectionTo<Agent>| {
+                lock(&s1).updates.push(n.update);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |req: acp::ReadTextFileRequest,
+                        responder: R<acp::ReadTextFileResponse>,
+                        _cx: ConnectionTo<Agent>| {
+                lock(&s2).reads.push(req.path.clone());
+                let text = lock(&b1)
+                    .iter()
+                    .find(|(p, _)| *p == req.path)
+                    .map(|(_, t)| t.clone());
+                match text {
+                    Some(t) => responder.respond(acp::ReadTextFileResponse::new(t)),
+                    None => responder.respond(acp::ReadTextFileResponse::new(
+                        fs::read_to_string(&req.path).unwrap_or_default(),
+                    )),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::WriteTextFileRequest,
+                        responder: R<acp::WriteTextFileResponse>,
+                        _cx: ConnectionTo<Agent>| {
+                lock(&s3)
+                    .writes
+                    .push((req.path.clone(), req.content.clone()));
+                let mut buffers = lock(&b2);
+                buffers.retain(|(p, _)| *p != req.path);
+                buffers.push((req.path, req.content));
+                responder.respond(acp::WriteTextFileResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::CreateTerminalRequest,
+                        responder: R<acp::CreateTerminalResponse>,
+                        _cx: ConnectionTo<Agent>| {
+                let out = std::process::Command::new(&req.command)
+                    .args(&req.args)
+                    .current_dir(req.cwd.clone().unwrap_or_default())
+                    .output()
+                    .expect("run the terminal command");
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                let id = {
+                    let mut outputs = lock(&o1);
+                    outputs.push((text, out.status.code().unwrap_or(-1)));
+                    format!("term-{}", outputs.len() - 1)
+                };
+                lock(&s4).terminals.push(req);
+                responder.respond(acp::CreateTerminalResponse::new(id))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::WaitForTerminalExitRequest,
+                        responder: R<acp::WaitForTerminalExitResponse>,
+                        _cx: ConnectionTo<Agent>| {
+                let n: usize = req
+                    .terminal_id
+                    .0
+                    .trim_start_matches("term-")
+                    .parse()
+                    .expect("id");
+                let code = lock(&o2)[n].1;
+                responder.respond(acp::WaitForTerminalExitResponse::new(
+                    acp::TerminalExitStatus::new().exit_code(u32::try_from(code).ok()),
+                ))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::TerminalOutputRequest,
+                        responder: R<acp::TerminalOutputResponse>,
+                        _cx: ConnectionTo<Agent>| {
+                let n: usize = req
+                    .terminal_id
+                    .0
+                    .trim_start_matches("term-")
+                    .parse()
+                    .expect("id");
+                let (text, code) = lock(&o3)[n].clone();
+                responder.respond(acp::TerminalOutputResponse::new(text, false).exit_status(
+                    acp::TerminalExitStatus::new().exit_code(u32::try_from(code).ok()),
+                ))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::ReleaseTerminalRequest,
+                        responder: R<acp::ReleaseTerminalResponse>,
+                        _cx: ConnectionTo<Agent>| {
+                lock(&s5).released.push(req.terminal_id.0.to_string());
+                responder.respond(acp::ReleaseTerminalResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(agent, async |cx: ConnectionTo<Agent>| body(cx).await);
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("test timed out")
+        .expect("connection");
+    let _ = s6;
+    seen
+}
+
+fn tool_output(updates: &[acp::SessionUpdate], call: &str) -> Vec<acp::ToolCallContent> {
+    updates
+        .iter()
+        .filter_map(|u| match u {
+            acp::SessionUpdate::ToolCallUpdate(t)
+                if t.tool_call_id.0.as_ref() == call && t.fields.status.is_some() =>
+            {
+                t.fields.content.clone()
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("a final update")
+}
+
+fn content_text(content: &[acp::ToolCallContent]) -> String {
+    content
+        .iter()
+        .filter_map(|c| match c {
+            acp::ToolCallContent::Content(acp::Content {
+                content: acp::ContentBlock::Text(t),
+                ..
+            }) => Some(t.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn files_and_commands_go_through_an_editor_client() {
+    let (_tmp, root) = workspace();
+    let file = root.join("notes.txt");
+    fs::write(&file, "saved on disk\n").expect("write");
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("r1", "read_file", json!({"path": "notes.txt"})),
+        Step::tool(
+            "e1",
+            "edit_file",
+            json!({"path": "notes.txt", "old_string": "unsaved", "new_string": "edited"}),
+        ),
+        Step::tool(
+            "s1",
+            "shell",
+            json!({"command": "echo agent=$AGENT_SMITH; echo bye >&2"}),
+        ),
+        Step::text("done"),
+    ]));
+    let factory = Factory {
+        provider: provider.clone(),
+        approval: ApprovalMode::Auto,
+        fail: false,
+        real_tools: true,
+    };
+    let root2 = root.clone();
+    let caps = acp::ClientCapabilities::new()
+        .fs(acp::FileSystemCapabilities::new()
+            .read_text_file(true)
+            .write_text_file(true))
+        .terminal(true);
+    let seen = with_editor_client(
+        factory,
+        vec![(file.clone(), "unsaved in the editor\n".to_owned())],
+        async move |cx| {
+            cx.send_request(
+                acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps),
+            )
+            .block_task()
+            .await?;
+            let id = new_session(&cx, &root2).await?;
+            let response = cx.send_request(prompt(&id, "go")).block_task().await?;
+            assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        },
+    )
+    .await;
+
+    let seen = lock(&seen);
+    // The model saw the editor's buffer, not the file on disk.
+    let read = content_text(&tool_output(&seen.updates, "r1"));
+    assert!(read.contains("unsaved in the editor"), "{read}");
+    assert!(seen.reads.contains(&file), "{:?}", seen.reads);
+    // The edit went to the editor, based on the buffer; the disk is the editor's business.
+    assert_eq!(
+        seen.writes,
+        vec![(file.clone(), "edited in the editor\n".to_owned())]
+    );
+    assert_eq!(fs::read_to_string(&file).expect("read"), "saved on disk\n");
+
+    // The command ran in a client terminal, with a clean environment, and the call shows the terminal.
+    assert_eq!(seen.terminals.len(), 1);
+    let term = &seen.terminals[0];
+    assert_eq!(term.command, "/usr/bin/env");
+    assert_eq!(term.args.first().map(String::as_str), Some("-i"));
+    assert!(
+        term.args.iter().any(|a| a == "AGENT_SMITH=1"),
+        "{:?}",
+        term.args
+    );
+    assert!(
+        !term
+            .args
+            .iter()
+            .any(|a| a.starts_with("PATH=") && a.contains("cargo-test-secret")),
+        "only allowlisted variables"
+    );
+    assert_eq!(term.cwd.as_deref(), Some(root.as_path()));
+    let shown = tool_output(&seen.updates, "s1");
+    assert!(
+        matches!(&shown[..], [acp::ToolCallContent::Terminal(t)] if t.terminal_id.0.as_ref() == "term-0"),
+        "{shown:?}"
+    );
+    assert_eq!(seen.released, vec!["term-0".to_owned()]);
+    // The model got the output and the exit code.
+    let results = &provider.requests()[3].messages;
+    let last = results.last().expect("tool results").clone();
+    let text = format!("{last:?}");
+    assert!(
+        text.contains("agent=1") && text.contains("bye") && text.contains("[exit code 0]"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_editor_capabilities_files_stay_on_disk() {
+    let (_tmp, root) = workspace();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("r1", "read_file", json!({"path": "README.md"})),
+        Step::tool(
+            "e1",
+            "edit_file",
+            json!({"path": "README.md", "old_string": "42", "new_string": "43"}),
+        ),
+        Step::text("done"),
+    ]));
+    let factory = Factory {
+        provider,
+        approval: ApprovalMode::Auto,
+        fail: false,
+        real_tools: true,
+    };
+    let root2 = root.clone();
+    let seen = with_editor_client(factory, Vec::new(), async move |cx| {
+        initialize(&cx).await?;
+        let id = new_session(&cx, &root2).await?;
+        cx.send_request(prompt(&id, "go")).block_task().await?;
+        Ok(())
+    })
+    .await;
+    let seen = lock(&seen);
+    assert!(seen.reads.is_empty() && seen.writes.is_empty());
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).expect("read"),
+        "The answer is 43.\n"
+    );
 }

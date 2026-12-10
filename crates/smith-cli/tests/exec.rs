@@ -358,4 +358,40 @@ async fn commands_run_when_a_rule_allows_them_and_are_refused_otherwise() {
     let second = results[1]["output"].as_str().unwrap_or_default();
     assert!(second.contains("not approved"), "{second}");
     assert!(!fx.work.join("made-it").exists());
+
+    // Both calls, and what was decided, are in the audit log.
+    let audit = smith(&fx.work, &fx.user, &["audit", "--json"]).await;
+    assert!(audit.status.success(), "{audit:?}");
+    let entries: Vec<Value> = String::from_utf8_lossy(&audit.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json line"))
+        .collect();
+    let events: Vec<(&str, &str, Option<&str>)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e["call"].as_str().unwrap_or_default(),
+                e["event"].as_str().unwrap_or_default(),
+                e["decision"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            ("c1", "decision", Some("allow")),
+            ("c1", "result", None),
+            ("c2", "decision", Some("ask")),
+        ],
+        "{entries:?}"
+    );
+    assert_eq!(entries[0]["input"], allowed);
+    assert_eq!(entries[1]["ok"], true);
+    assert_eq!(entries[2]["approved"], false);
+    let text = smith(&fx.work, &fx.user, &["audit"]).await;
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("rejected") && text.contains("touch made-it"),
+        "{text}"
+    );
 }

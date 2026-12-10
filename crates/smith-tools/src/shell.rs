@@ -22,6 +22,7 @@ use smith_policy::{Action, ToolKind, parse_command_line};
 use smith_sandbox::Sandbox;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::editor::{Editor, TerminalCommand};
 use crate::{
     Activity, CallSummary, Tool, ToolError, ToolResult, Workspace, clip_line, parse_args,
     schema_of, str_arg,
@@ -221,7 +222,12 @@ impl Tool for Shell {
                 Some(sb) => sb.wrap(&program, &argv),
                 None => (program, argv.to_vec()),
             };
-            run(&program, &argv, &dir, timeout).await
+            match ws.editor().filter(|e| e.runs() && cfg!(unix)) {
+                Some(editor) => {
+                    run_in_editor(editor.as_ref(), &program, &argv, &dir, timeout).await
+                }
+                None => run(&program, &argv, &dir, timeout).await,
+            }
         })
     }
 
@@ -306,6 +312,73 @@ fn normalize(path: &Path) -> PathBuf {
     }
     out
 }
+
+/// Runs in the editor's terminal: the same argv, started through `env -i` with the command environment,
+/// since the editor would otherwise pass on its own environment.
+async fn run_in_editor(
+    editor: &dyn Editor,
+    program: &Path,
+    args: &[std::ffi::OsString],
+    dir: &Path,
+    timeout: Duration,
+) -> ToolResult {
+    let text = |s: &std::ffi::OsStr| {
+        s.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| ToolError::InvalidInput(format!("{} is not valid UTF-8", s.display())))
+    };
+    let mut argv = vec!["-i".to_owned()];
+    argv.extend(
+        command_env(std::env::vars())
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}")),
+    );
+    argv.push(text(program.as_os_str())?);
+    for a in args {
+        argv.push(text(a)?);
+    }
+    let command = TerminalCommand {
+        program: ENV_PROGRAM.to_owned(),
+        args: argv,
+        cwd: dir.to_owned(),
+        output_limit: (2 * KEEP_BYTES) as u64,
+        timeout,
+        call_id: crate::CALL_ID.try_with(Clone::clone).ok(),
+    };
+    let out = editor
+        .run(command)
+        .await
+        .map_err(|e| ToolError::Io(format!("the editor could not run the command: {e}")))?;
+    let mut text = if out.output.trim().is_empty() {
+        "(no output)\n".to_owned()
+    } else {
+        let mut s = String::new();
+        if out.truncated {
+            s.push_str("[… earlier output dropped by the editor]\n");
+        }
+        s.push_str(&out.output);
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s
+    };
+    text.push_str(&if out.timed_out {
+        format!(
+            "[timed out after {}s; the command was stopped]",
+            timeout.as_secs()
+        )
+    } else {
+        match (out.exit_code, out.signal) {
+            (Some(code), _) => format!("[exit code {code}]"),
+            (None, Some(signal)) => format!("[killed by {signal}]"),
+            (None, None) => "[exit status unknown]".to_owned(),
+        }
+    });
+    Ok(text)
+}
+
+/// Starts editor-terminal commands with a clean environment.
+const ENV_PROGRAM: &str = "/usr/bin/env";
 
 async fn run(
     program: &Path,

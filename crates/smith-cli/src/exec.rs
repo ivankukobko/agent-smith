@@ -19,7 +19,7 @@ pub(crate) fn run(opts: &LoadOptions, prompt: Vec<String>, json: bool) -> Result
         approval,
         root,
         notices,
-    } = build_session(opts, Arc::new(DenyApprovals))?;
+    } = build_session(opts, Arc::new(DenyApprovals), None)?;
     for notice in notices {
         eprintln!("smith: {notice}");
     }

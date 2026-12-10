@@ -11,7 +11,7 @@ use smith_core::{Approver, Price, Session, SessionConfig};
 use smith_policy::Policy;
 use smith_providers::{HttpOptions, build_provider};
 use smith_sandbox::{Backend, Sandbox, Spec};
-use smith_tools::{CheckpointStore, Workspace};
+use smith_tools::{AuditLog, CheckpointStore, Workspace};
 
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
 
@@ -27,7 +27,11 @@ pub(crate) struct Built {
 }
 
 /// Loads config for `opts.cwd` and builds a session in its workspace root.
-pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> Result<Built> {
+pub(crate) fn build_session(
+    opts: &LoadOptions,
+    approver: Arc<dyn Approver>,
+    editor: Option<Arc<dyn smith_tools::Editor>>,
+) -> Result<Built> {
     let loaded = smith_config::load(opts)?;
     let mut notices: Vec<String> = ignored_notice(&loaded).into_iter().collect();
     let config = loaded.config;
@@ -69,10 +73,13 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
         smith_policy::home_dir().as_deref(),
     ));
     let policy = Policy::new(&config, smith_policy::home_dir().as_deref())?;
-    let workspace = open_workspace(&root, &policy)?;
+    let mut workspace = open_workspace(&root, &policy)?;
+    if let Some(editor) = editor {
+        workspace = workspace.with_editor(editor);
+    }
     if workspace.checkpoints().is_none() {
         notices.push(
-            "warning: no state directory (set HOME or AGENT_SMITH_STATE_DIR), so edits can't be undone".into(),
+            "warning: no state directory (set HOME or AGENT_SMITH_STATE_DIR), so edits can't be undone and tool calls aren't audited".into(),
         );
     }
     let (sandbox, sandbox_notice) = command_sandbox(&config, &workspace, &policy);
@@ -89,6 +96,7 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
     let mut system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
     system_prompt.extend(sandbox_note);
 
+    let audit = state_dir().map(|state| Arc::new(AuditLog::new(&state, workspace.root())));
     let session = Session::new(
         provider,
         tools,
@@ -104,6 +112,10 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
             price,
         },
     );
+    let session = match audit {
+        Some(log) => session.with_audit(log),
+        None => session,
+    };
     Ok(Built {
         session,
         model: format!("{provider_name}/{model}"),
@@ -192,9 +204,12 @@ pub(crate) fn open_workspace(root: &Path, policy: &Policy) -> Result<Workspace> 
 
 /// Where the checkpoints of the workspace at `root` (canonical) are kept.
 pub(crate) fn checkpoint_store(root: &Path) -> Option<CheckpointStore> {
-    let state =
-        smith_config::default_state_dir(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))?;
-    Some(CheckpointStore::new(&state, root))
+    Some(CheckpointStore::new(&state_dir()?, root))
+}
+
+/// Where checkpoints and audit logs are kept, if there is a home or a configured state directory.
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    smith_config::default_state_dir(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }
 
 /// Warns when the workspace is the home directory, one of its parents, or a filesystem root: that happens when

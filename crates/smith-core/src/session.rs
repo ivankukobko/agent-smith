@@ -11,7 +11,7 @@ use smith_providers::{
     ChatRequest, ContentBlock, FinishReason, LlmProvider, Message, Role, StreamEvent, ToolDef,
     Usage,
 };
-use smith_tools::{Tool, Workspace};
+use smith_tools::{AuditEvent, AuditLog, Tool, Workspace};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -71,6 +71,7 @@ pub struct Session {
     usage: Usage,
     tool_calls: u64,
     budget: Option<ContextBudget>,
+    audit: Option<Arc<AuditLog>>,
 }
 
 impl Session {
@@ -96,7 +97,20 @@ impl Session {
             usage: Usage::default(),
             tool_calls: 0,
             budget,
+            audit: None,
         }
+    }
+
+    /// Records every tool call's decision and outcome in `log`. A call whose decision can't be recorded
+    /// doesn't run.
+    #[must_use]
+    pub fn with_audit(mut self, log: Arc<AuditLog>) -> Self {
+        self.audit = Some(log);
+        self
+    }
+
+    pub fn audit(&self) -> Option<&AuditLog> {
+        self.audit.as_deref()
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -569,9 +583,8 @@ impl Session {
             Err(e) => return (e.to_string(), true),
         };
         let verdict = self.policy.authorize(&action);
-        match verdict.decision {
-            Decision::Allow => {}
-            Decision::Deny => return (format!("denied by policy: {}", verdict.reason), true),
+        let approved = match verdict.decision {
+            Decision::Allow | Decision::Deny => None,
             Decision::Ask => {
                 let request = ApprovalRequest {
                     id: id.to_owned(),
@@ -581,22 +594,69 @@ impl Session {
                     reason: verdict.reason.clone(),
                     scope: self.policy.approval_scope(name, &action),
                 };
-                if !self.approver.approve(request).await {
-                    return (format!("not approved ({})", verdict.reason), true);
-                }
+                Some(self.approver.approve(request).await)
             }
+        };
+        if let Some(audit) = &self.audit {
+            let decision = match verdict.decision {
+                Decision::Allow => "allow",
+                Decision::Ask => "ask",
+                Decision::Deny => "deny",
+            };
+            let event = AuditEvent::Decision {
+                input: input.clone(),
+                decision: decision.into(),
+                reason: verdict.reason.clone(),
+                approved,
+            };
+            if let Err(e) = audit.record(id, name, event) {
+                return (
+                    format!(
+                        "not run: cannot write the audit log {}: {e}",
+                        audit.path().display()
+                    ),
+                    true,
+                );
+            }
+        }
+        match (verdict.decision, approved) {
+            (Decision::Deny, _) => return (format!("denied by policy: {}", verdict.reason), true),
+            (_, Some(false)) => return (format!("not approved ({})", verdict.reason), true),
+            _ => {}
         }
         let budget = bounds
             .timeout
             .min(bounds.deadline.saturating_duration_since(Instant::now()));
-        match tokio::time::timeout(budget, tool.call(self.workspace.clone(), input)).await {
+        let started = Instant::now();
+        let ran = tokio::time::timeout(
+            budget,
+            smith_tools::CALL_ID.scope(id.to_owned(), tool.call(self.workspace.clone(), input)),
+        )
+        .await;
+        let (output, is_error) = match ran {
             Err(_) => (
                 format!("timed out after {:.1}s", budget.as_secs_f64()),
                 true,
             ),
             Ok(Ok(output)) => (truncate_middle(output, bounds.output_cap), false),
             Ok(Err(e)) => (e.to_string(), true),
+        };
+        if let Some(audit) = &self.audit {
+            let event = AuditEvent::Result {
+                ok: !is_error,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                output_bytes: output.len(),
+                error: is_error.then(|| smith_tools::error_head(&output)),
+            };
+            // The call has already happened; a lost result line is reported but doesn't change the outcome.
+            if let Err(e) = audit.record(id, name, event) {
+                eprintln!(
+                    "smith: cannot write the audit log {}: {e}",
+                    audit.path().display()
+                );
+            }
         }
+        (output, is_error)
     }
 }
 

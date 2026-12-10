@@ -7,9 +7,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use smith_acp::{NewSession, SessionFactory};
+use smith_acp::{ClientIo, NewSession, SessionFactory};
 use smith_config::LoadOptions;
-use smith_core::Approver;
 
 use crate::setup::build_session;
 
@@ -35,12 +34,12 @@ struct CliFactory {
 }
 
 impl SessionFactory for CliFactory {
-    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> Result<NewSession> {
+    fn create(&self, cwd: &Path, client: ClientIo) -> Result<NewSession> {
         let opts = LoadOptions {
             cwd: cwd.to_owned(),
             ..self.base.clone()
         };
-        let built = build_session(&opts, approver)?;
+        let built = build_session(&opts, client.approver, client.editor)?;
         eprintln!(
             "smith acp: new session · {} · {} · {}",
             built.model,

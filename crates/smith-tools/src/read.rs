@@ -71,7 +71,7 @@ impl Tool for ReadFile {
 
 fn read_file(ws: &Workspace, args: Args) -> ToolResult {
     let rel = ws.relative(&args.path)?;
-    let text = ws.read_text(&rel)?;
+    let text = ws.read_current(&rel)?;
     ws.note_seen(&rel, &text);
     let total = text.lines().count();
     if total == 0 {

@@ -3,12 +3,16 @@
 //!
 //! In ACP mode stdout carries protocol frames only; diagnostics go to stderr.
 //!
+//! When the client offers them, files are read and written through it (`fs/read_text_file`,
+//! `fs/write_text_file`, so unsaved buffers count) and commands run in its terminals (`terminal/*`, shown in
+//! the tool call); see [`ClientEditor`].
+//!
 //! Each prompt runs in a task spawned off the connection's dispatch loop, so `session/cancel` and permission
 //! responses keep flowing while the model works. Cancellation goes through the core's
 //! [`CancellationToken`], which leaves the session's history valid for the next prompt.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +24,7 @@ use futures_util::future::BoxFuture;
 use smith_core::{
     Activity, AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, StopReason,
 };
+use smith_tools::{Editor, TerminalCommand, TerminalOutput};
 
 mod prompt;
 
@@ -27,8 +32,17 @@ pub use prompt::prompt_text;
 
 /// Builds sessions for the adapter. The CLI loads config for the session's directory; tests script the model.
 pub trait SessionFactory: Send + Sync + 'static {
-    /// A session working in `cwd` (an absolute path from the client). `approver` asks the client's user.
-    fn create(&self, cwd: &Path, approver: Arc<dyn Approver>) -> anyhow::Result<NewSession>;
+    /// A session working in `cwd` (an absolute path from the client), talking to the client through `client`.
+    fn create(&self, cwd: &Path, client: ClientIo) -> anyhow::Result<NewSession>;
+}
+
+/// What the client does for a session.
+#[derive(Debug, Clone)]
+pub struct ClientIo {
+    /// Asks the client's user.
+    pub approver: Arc<dyn Approver>,
+    /// File and terminal I/O, when the client offers any; give it to the session's workspace.
+    pub editor: Option<Arc<dyn Editor>>,
 }
 
 /// A new session, and anything the user should be told about how it was set up.
@@ -110,6 +124,8 @@ struct Shared {
     next_id: AtomicU64,
     /// The client advertised `session.notices`, so `Notice` updates may be sent.
     notices: AtomicBool,
+    /// What the client said it can do, from `initialize`.
+    capabilities: Mutex<acp::ClientCapabilities>,
 }
 
 struct Slot {
@@ -117,7 +133,11 @@ struct Slot {
     /// The latest prompt's number and token; `None` when idle.
     running: Mutex<Option<(u64, CancellationToken)>>,
     prompts: AtomicU64,
+    /// Tool calls whose command ran in a client terminal, by call id.
+    terminals: Terminals,
 }
+
+type Terminals = Arc<Mutex<HashMap<String, acp::TerminalId>>>;
 
 impl Shared {
     fn new(factory: Arc<dyn SessionFactory>) -> Self {
@@ -130,6 +150,7 @@ impl Shared {
             id_prefix: format!("{started:x}"),
             next_id: AtomicU64::new(1),
             notices: AtomicBool::new(false),
+            capabilities: Mutex::new(acp::ClientCapabilities::new()),
         }
     }
 
@@ -148,6 +169,7 @@ impl Shared {
             .as_ref()
             .is_some_and(|s| s.notices.is_some());
         self.notices.store(notices, Ordering::Relaxed);
+        *lock(&self.capabilities) = req.client_capabilities.clone();
         let capabilities = acp::AgentCapabilities::new()
             .prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
         responder.respond(
@@ -181,7 +203,16 @@ impl Shared {
             session_id: id.clone(),
             always: Arc::new(Mutex::new(HashSet::new())),
         });
-        let NewSession { session, notices } = match self.factory.create(&req.cwd, approver) {
+        let terminals = Terminals::default();
+        let editor = ClientEditor::new(
+            cx.clone(),
+            id.clone(),
+            &lock(&self.capabilities),
+            terminals.clone(),
+        )
+        .map(|e| Arc::new(e) as Arc<dyn Editor>);
+        let client = ClientIo { approver, editor };
+        let NewSession { session, notices } = match self.factory.create(&req.cwd, client) {
             Ok(created) => created,
             Err(e) => {
                 return responder.respond_with_error(error(
@@ -196,6 +227,7 @@ impl Shared {
                 session: tokio::sync::Mutex::new(session),
                 running: Mutex::new(None),
                 prompts: AtomicU64::new(0),
+                terminals,
             }),
         );
         responder.respond(acp::NewSessionResponse::new(id.clone()))?;
@@ -203,6 +235,7 @@ impl Shared {
             cx,
             session_id: &id,
             notices: self.notices.load(Ordering::Relaxed),
+            terminals: None,
         };
         for notice in &notices {
             updates.notice(notice);
@@ -296,6 +329,7 @@ async fn run_prompt(
         cx,
         session_id,
         notices,
+        terminals: Some(&slot.terminals),
     };
     let report = session
         .run(text, &mut |event| updates.event(event), cancel)
@@ -331,6 +365,7 @@ struct Updates<'a> {
     cx: &'a ConnectionTo<Client>,
     session_id: &'a acp::SessionId,
     notices: bool,
+    terminals: Option<&'a Terminals>,
 }
 
 impl Updates<'_> {
@@ -379,8 +414,16 @@ impl Updates<'_> {
                 } else {
                     acp::ToolCallStatus::Completed
                 };
-                let content =
-                    acp::ToolCallContent::Content(acp::Content::new(text_block(fenced(&output))));
+                // A command that ran in a client terminal keeps showing it; the client already has the output.
+                let terminal = self.terminals.and_then(|t| lock(t).remove(&id));
+                let content = match terminal {
+                    Some(terminal_id) => {
+                        acp::ToolCallContent::Terminal(acp::Terminal::new(terminal_id))
+                    }
+                    None => acp::ToolCallContent::Content(acp::Content::new(text_block(fenced(
+                        &output,
+                    )))),
+                };
                 acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
                     id,
                     acp::ToolCallUpdateFields::new()
@@ -446,6 +489,170 @@ fn fenced(output: &str) -> String {
     let longest = output.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
     format!("{fence}\n{output}\n{fence}")
+}
+
+/// The client's file system and terminals, as far as it offers them.
+struct ClientEditor {
+    cx: ConnectionTo<Client>,
+    session_id: acp::SessionId,
+    reads: bool,
+    writes: bool,
+    runs: bool,
+    terminals: Terminals,
+}
+
+impl std::fmt::Debug for ClientEditor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientEditor")
+            .field("session_id", &self.session_id.0)
+            .field("reads", &self.reads)
+            .field("writes", &self.writes)
+            .field("runs", &self.runs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientEditor {
+    /// `None` if the client offers neither files nor terminals.
+    fn new(
+        cx: ConnectionTo<Client>,
+        session_id: acp::SessionId,
+        capabilities: &acp::ClientCapabilities,
+        terminals: Terminals,
+    ) -> Option<Self> {
+        let editor = Self {
+            cx,
+            session_id,
+            reads: capabilities.fs.read_text_file,
+            writes: capabilities.fs.write_text_file,
+            runs: capabilities.terminal,
+            terminals,
+        };
+        (editor.reads || editor.writes || editor.runs).then_some(editor)
+    }
+}
+
+impl Editor for ClientEditor {
+    fn reads(&self) -> bool {
+        self.reads
+    }
+
+    fn writes(&self) -> bool {
+        self.writes
+    }
+
+    fn runs(&self) -> bool {
+        self.runs
+    }
+
+    fn read_text(&self, path: PathBuf) -> BoxFuture<'static, Result<String, String>> {
+        let request = self
+            .cx
+            .send_request(acp::ReadTextFileRequest::new(self.session_id.clone(), path));
+        Box::pin(async move {
+            request
+                .block_task()
+                .await
+                .map(|r| r.content)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn write_text(&self, path: PathBuf, text: String) -> BoxFuture<'static, Result<(), String>> {
+        let request = self.cx.send_request(acp::WriteTextFileRequest::new(
+            self.session_id.clone(),
+            path,
+            text,
+        ));
+        Box::pin(async move {
+            request
+                .block_task()
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn run(&self, command: TerminalCommand) -> BoxFuture<'static, Result<TerminalOutput, String>> {
+        let (cx, session_id, terminals) = (
+            self.cx.clone(),
+            self.session_id.clone(),
+            self.terminals.clone(),
+        );
+        Box::pin(async move {
+            let create = acp::CreateTerminalRequest::new(session_id.clone(), command.program)
+                .args(command.args)
+                .cwd(command.cwd)
+                .output_byte_limit(command.output_limit);
+            let terminal_id = cx
+                .send_request(create)
+                .block_task()
+                .await
+                .map_err(|e| e.to_string())?
+                .terminal_id;
+            // Released however this ends, including when the call is dropped (timeout, cancellation):
+            // releasing kills the command if it is still running.
+            let _release = Release {
+                cx: cx.clone(),
+                session_id: session_id.clone(),
+                terminal_id: terminal_id.clone(),
+            };
+            if let Some(call) = &command.call_id {
+                lock(&terminals).insert(call.clone(), terminal_id.clone());
+                let show = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    call.clone(),
+                    acp::ToolCallUpdateFields::new().content(vec![acp::ToolCallContent::Terminal(
+                        acp::Terminal::new(terminal_id.clone()),
+                    )]),
+                ));
+                let _ =
+                    cx.send_notification(acp::SessionNotification::new(session_id.clone(), show));
+            }
+            let wait = cx.send_request(acp::WaitForTerminalExitRequest::new(
+                session_id.clone(),
+                terminal_id.clone(),
+            ));
+            let exited = tokio::time::timeout(command.timeout, wait.block_task()).await;
+            let timed_out = exited.is_err();
+            if timed_out {
+                let kill = acp::KillTerminalRequest::new(session_id.clone(), terminal_id.clone());
+                let _ = cx.send_request(kill).block_task().await;
+            }
+            let output = cx
+                .send_request(acp::TerminalOutputRequest::new(session_id, terminal_id))
+                .block_task()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = output
+                .exit_status
+                .or_else(|| exited.ok().and_then(Result::ok).map(|r| r.exit_status));
+            Ok(TerminalOutput {
+                output: output.output,
+                truncated: output.truncated,
+                exit_code: status.as_ref().and_then(|s| s.exit_code),
+                signal: status.and_then(|s| s.signal),
+                timed_out,
+            })
+        })
+    }
+}
+
+/// Releases a client terminal when dropped.
+struct Release {
+    cx: ConnectionTo<Client>,
+    session_id: acp::SessionId,
+    terminal_id: acp::TerminalId,
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.cx
+            .send_request(acp::ReleaseTerminalRequest::new(
+                self.session_id.clone(),
+                self.terminal_id.clone(),
+            ))
+            .detach();
+    }
 }
 
 const ALLOW_ONCE: &str = "allow_once";

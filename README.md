@@ -81,7 +81,12 @@ it hasn't seen. `.git`, `.agent-smith` and every `read_deny` path are protected,
 smith --approval auto-edit exec "rename parse_args to parse_cli_args"
 smith undo --list   # checkpoints, newest first: one per prompt that changed files
 smith undo          # put back the files the latest one changed (run again to go further back)
+smith audit         # every tool call agents made here: what was decided, how it ended
 ```
+
+The audit log (`~/.local/state/agent-smith/audit/<workspace>.jsonl`, private to you) records each tool call's
+input, the policy's decision and reason, whether you approved it, and how it ended. File contents and other long
+strings are recorded as their length and hash. `smith audit --json` prints the raw lines.
 
 The agent runs commands with `shell` (bash, or `sh`; `cmd` on Windows). Commands get a minimal environment
 (`PATH`, `HOME`, locale and toolchain variables, never API keys), no stdin, `CI=1`, `PAGER=cat` and
@@ -174,8 +179,14 @@ require("codecompanion").setup({
 
 What works today: streamed answers and thinking, tool calls with titles, kinds and file locations, permission
 requests (allow once / always allow for the session / reject), `session/cancel` (a prompt sent right after a cancel
-waits for it), and limit/stuck stop reasons shown to the user. Not yet: MCP servers passed by the editor are
-ignored (with a notice), no `session/load`, no images, and edits/terminals through the editor arrive with Phase 3.
+waits for it), and limit/stuck stop reasons shown to the user.
+
+When the editor offers them, files go through it: `read_file`, `edit_file` and `write_file` see and change the
+editor's buffers, unsaved changes included, instead of the file behind its back. Paths are still checked by
+smith first. Commands run in the editor's terminal and show there live, still inside the sandbox and with the
+same clean environment (smith starts them as `env -i … <sandbox> bash -c …`).
+
+Not yet: MCP servers passed by the editor are ignored (with a notice), no `session/load`, no images.
 
 ## Configuration
 
