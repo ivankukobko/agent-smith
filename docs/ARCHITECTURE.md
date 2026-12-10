@@ -194,6 +194,8 @@ Rules that hold the shape together:
      attachment, which marks the file as read; `!command` runs in the user's shell (`Session::add_context`
      hands the output to the next prompt); queued prompts; Ctrl+O for a call's whole output; a context gauge
      from `AgentEvent::Usage`'s last-request input tokens and the window.
+     Answers render as Markdown (`smith-tui/src/markdown.rs`, on `pulldown-cmark`), wrapped by the TUI itself
+     so scrolling still counts lines.
   8. Next: rewind to an earlier prompt (checkpoints per prompt already exist), a to-do panel, custom commands
      from `.agent-smith/commands/*.md`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,

@@ -11,6 +11,7 @@ crossterm.workspace = true
 futures-util.workspace = true
 ratatui.workspace = true
 smith-config.workspace = true
+pulldown-cmark.workspace = true
 serde_json.workspace = true
 smith-core.workspace = true
 smith-providers.workspace = true

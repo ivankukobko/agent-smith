@@ -96,7 +96,7 @@ fn entry_lines(entry: &Entry, width: usize, out: &mut Vec<Line<'static>>) {
             text,
             Style::new().add_modifier(Modifier::BOLD),
         ),
-        Entry::Assistant(text) => push(out, Span::raw(""), text, Style::new()),
+        Entry::Assistant(text) => out.extend(crate::markdown::render(text, width)),
         Entry::Reasoning(text) => push(
             out,
             "thinking ".dark_gray(),
@@ -539,7 +539,7 @@ fn short_count(n: u64) -> String {
     }
 }
 
-fn truncate(s: &str, width: usize) -> String {
+pub(crate) fn truncate(s: &str, width: usize) -> String {
     if s.width() <= width {
         return s.to_owned();
     }

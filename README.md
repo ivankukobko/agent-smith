@@ -139,7 +139,8 @@ Run `smith` with no command, in your project:
 smith                          # or: smith --model ollama/qwen3-coder --approval auto-edit
 ```
 
-The model's answer streams into the transcript, with each tool call and the first lines of its output. When a
+The model's answer streams into the transcript as rendered Markdown (headings, emphasis, code blocks, lists,
+quotes, links and tables), with each tool call and the first lines of its output. When a
 call needs approval a popup shows what it is and why, and for file edits the diff: `y` allows it, `n` denies it,
 `a` (when offered) allows that command or tool for the rest of the session, and `v` shows a long diff in full.
 Edits show their diff in the transcript too.

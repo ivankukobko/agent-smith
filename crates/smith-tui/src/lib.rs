@@ -3,6 +3,7 @@
 
 mod app;
 mod complete;
+mod markdown;
 mod picker;
 mod shell;
 mod ui;
