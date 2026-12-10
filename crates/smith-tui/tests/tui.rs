@@ -95,6 +95,7 @@ async fn a_prompt_streams_into_the_transcript() {
         stream::iter(keys("what is the answer?")),
         session,
         inbox,
+        None,
         App::new(status),
     )
     .await
@@ -132,6 +133,7 @@ async fn slash_commands_run_without_the_model() {
         stream::iter(input),
         session,
         inbox,
+        None,
         App::new(Status::default()),
     )
     .await
@@ -142,4 +144,83 @@ async fn slash_commands_run_without_the_model() {
         Entry::Error("unknown command /nope; try /help".into())
     );
     assert_eq!(app.entries.len(), 2, "quit stops reading input");
+}
+
+/// Stands in for the CLI's model list: two models; remembers what it switched to and saved.
+#[derive(Default)]
+struct FakeModels {
+    switched: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl smith_tui::Models for FakeModels {
+    fn list(&self) -> futures_util::future::BoxFuture<'static, Vec<smith_tui::Choice>> {
+        Box::pin(async {
+            vec![
+                smith_tui::Choice::new("fake/a", "loaded"),
+                smith_tui::Choice::new("fake/b", ""),
+            ]
+        })
+    }
+    fn switch(&self, id: &str, _: &mut Session) -> Result<(), String> {
+        if id == "fake/missing" {
+            return Err("no such model".into());
+        }
+        self.switched
+            .lock()
+            .expect("lock")
+            .push((id.to_owned(), false));
+        Ok(())
+    }
+    fn save_default(&self, id: &str) -> Result<String, String> {
+        self.switched
+            .lock()
+            .expect("lock")
+            .push((id.to_owned(), true));
+        Ok("saved".into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_command_lists_and_switches() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let models = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
+    let status = Status {
+        model: "fake/a".into(),
+        ..Status::default()
+    };
+    let mut input = keys("/model fake/b");
+    input.extend(keys("/model fake/missing"));
+    input.extend(keys("/model"));
+    let app = run_app(
+        &mut terminal,
+        stream::iter(input),
+        session,
+        inbox,
+        Some(models.clone() as Arc<dyn smith_tui::Models>),
+        App::new(status),
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.status.model, "fake/b");
+    assert_eq!(
+        *models.switched.lock().expect("lock"),
+        [("fake/b".to_owned(), false)]
+    );
+    assert!(
+        app.entries
+            .contains(&Entry::Notice("now using fake/b".into()))
+    );
+    assert!(app.entries.contains(&Entry::Error(
+        "can't switch to fake/missing: no such model".into()
+    )));
+    // The picker is open on the list, with the current model selected.
+    let picker = app.picker.as_ref().expect("picker");
+    assert_eq!(picker.choices.len(), 2);
+    assert_eq!(picker.choices[picker.selected].label, "fake/b");
+    let shown = screen(&terminal);
+    assert!(shown.contains("› fake/b"), "{shown}");
+    assert!(shown.contains("make it the default"), "{shown}");
 }

@@ -51,6 +51,7 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
+toml_edit = "0.23"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

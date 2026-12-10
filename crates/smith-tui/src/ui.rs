@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Entry, ToolState};
+use crate::picker::Picker;
 
 /// Most rows the prompt box grows to, borders included.
 const MAX_INPUT_ROWS: u16 = 10;
@@ -30,6 +31,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status(frame, app, status);
     if app.pending.is_some() {
         draw_approval(frame, app, area);
+    } else if let Some(picker) = &app.picker {
+        let width = area.width.saturating_sub(4).clamp(20, 100);
+        let height = area.height.saturating_sub(4).clamp(6, 24);
+        draw_picker(
+            frame,
+            area.centered(Constraint::Length(width), Constraint::Length(height)),
+            picker,
+        );
     }
 }
 
@@ -127,7 +136,7 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     let skip = (row + 1).saturating_sub(inner.height as usize);
     let text: Vec<Line<'static>> = rows.into_iter().skip(skip).map(Line::from).collect();
     frame.render_widget(Paragraph::new(text).block(block), area);
-    if app.pending.is_none() {
+    if app.pending.is_none() && app.picker.is_none() {
         let x = inner.x + u16::try_from(col).unwrap_or(0);
         let y = inner.y + u16::try_from(row - skip).unwrap_or(0);
         frame.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), y));
@@ -200,6 +209,103 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::new().fg(Color::Yellow));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// `text` in the middle of an empty screen.
+pub(crate) fn draw_message(frame: &mut Frame, text: &str) {
+    let area = frame.area();
+    let rows = wrap_words(
+        &printable(text),
+        area.width.saturating_sub(4).max(1) as usize,
+    );
+    let height = u16::try_from(rows.len()).unwrap_or(1).min(area.height);
+    let lines: Vec<Line<'static>> = rows
+        .into_iter()
+        .map(|r| Line::from(r).dark_gray())
+        .collect();
+    let middle = area.centered(Constraint::Percentage(100), Constraint::Length(height));
+    frame.render_widget(Paragraph::new(lines).centered(), middle);
+}
+
+/// A picker in `area`: its body (cut to fit), the choices (scrolled to the selected one) and the keys.
+pub(crate) fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker) {
+    let block = Block::bordered()
+        .title(format!(" {} ", printable(&picker.title)))
+        .border_style(Style::new().fg(Color::Cyan));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let width = inner.width.max(1) as usize;
+    let height = inner.height as usize;
+
+    let mut keys = vec![
+        "↑↓ ".cyan().bold(),
+        Span::raw("move  "),
+        "Enter ".cyan().bold(),
+    ];
+    keys.push(Span::raw(if picker.save_key {
+        "this session  "
+    } else {
+        "choose  "
+    }));
+    if picker.save_key {
+        keys.push("s ".cyan().bold());
+        keys.push(Span::raw("make it the default  "));
+    }
+    keys.push("Esc ".cyan().bold());
+    keys.push(Span::raw("cancel"));
+
+    // Choices get up to half the room (at least 3 rows); the body gets the rest.
+    let choice_rows = picker
+        .choices
+        .len()
+        .min(height.saturating_sub(2).max(1))
+        .min((height / 2).max(3));
+    let body_rows = height.saturating_sub(choice_rows + 2);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let body = wrap_words(&printable(&picker.body), width);
+    let cut = body.len() > body_rows;
+    for (i, row) in body.into_iter().take(body_rows).enumerate() {
+        if cut && i + 1 == body_rows {
+            lines.push(Line::from("…").dark_gray());
+        } else {
+            lines.push(Line::from(row));
+        }
+    }
+    while lines.len() < body_rows {
+        lines.push(Line::default());
+    }
+    if body_rows > 0 {
+        lines.push(Line::default());
+    }
+    let first = (picker.selected + 1).saturating_sub(choice_rows);
+    for (i, choice) in picker
+        .choices
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(choice_rows)
+    {
+        let selected = i == picker.selected;
+        let mark = if selected { "› " } else { "  " };
+        let label = truncate(&printable(&choice.label), width.saturating_sub(2));
+        let room = width.saturating_sub(2 + label.width() + 2);
+        let mut spans = vec![
+            Span::styled(mark, Style::new().fg(Color::Cyan).bold()),
+            if selected {
+                Span::styled(label, Style::new().fg(Color::Cyan).bold())
+            } else {
+                Span::raw(label)
+            },
+        ];
+        if !choice.detail.is_empty() && room > 3 {
+            spans.push(Span::raw("  "));
+            spans.push(truncate(&printable(&choice.detail), room).dark_gray());
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(keys));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// 1234 → "1.2k".

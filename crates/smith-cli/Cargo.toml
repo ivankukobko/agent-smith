@@ -26,6 +26,9 @@ smith-providers.workspace = true
 smith-tools.workspace = true
 tokio.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 smith-testkit.workspace = true

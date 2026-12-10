@@ -150,7 +150,19 @@ that command or tool for the rest of the session.
 | Up / Down | earlier prompts |
 | PageUp / PageDown | scroll the transcript |
 
-Commands: `/undo` reverts the files the last prompt changed, `/clear` starts a new conversation, `/help`, `/quit`.
+Commands: `/model` picks another model (Enter: for this session; `s`: also make it the default), or
+`/model provider/name`; `/undo` reverts the files the last prompt changed; `/clear` starts a new conversation;
+`/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
+whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
+
+**First run.** With no model set up, `smith` finds what you have (the same list) and asks which to use. It shows
+the user config it would write (`default_model`, the provider if new, and the context window a local server
+reports) and saves it only when you confirm; your comments in an existing file are kept. API keys are written as
+`${env:…}` references, never as values.
+
+**Untrusted projects.** When a project's `.agent-smith/config.toml` sets things an untrusted project can't (allow
+rules, MCP servers…), `smith` shows the file and asks before the chat starts: trust it (the same as `smith
+trust`: pinned to the file's contents, and asked again when it changes), or start without those settings.
 
 ## Editors (ACP)
 

@@ -143,6 +143,17 @@ impl Session {
         &self.workspace
     }
 
+    /// Switches the model for the next prompts. The conversation stays: history holds no provider-specific
+    /// blocks (thinking isn't kept), so any model can carry it on.
+    pub fn switch_model(&mut self, provider: Arc<dyn LlmProvider>, config: SessionConfig) {
+        self.provider = provider;
+        self.config = config;
+    }
+
+    pub fn config(&self) -> &SessionConfig {
+        &self.config
+    }
+
     /// Starts a new conversation: the history goes, the totals (usage, tool calls) and loaded tools stay.
     pub fn clear(&mut self) {
         self.messages.clear();

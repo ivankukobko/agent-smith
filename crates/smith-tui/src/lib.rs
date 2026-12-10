@@ -2,6 +2,7 @@
 //! the other front ends use.
 
 mod app;
+mod picker;
 mod ui;
 
 use std::collections::{HashSet, VecDeque};
@@ -18,6 +19,17 @@ use smith_core::{AgentEvent, ApprovalRequest, Approver, CancellationToken, Sessi
 use tokio::sync::{mpsc, oneshot};
 
 pub use app::{App, Entry, Status, ToolState};
+pub use picker::{Choice, Picked, Picker};
+
+/// The models `/model` offers, and how to switch to one. The CLI implements it: it knows the config.
+pub trait Models: Send + Sync {
+    /// The models to offer, labelled `provider/model`. May ask local servers what they have.
+    fn list(&self) -> BoxFuture<'static, Vec<Choice>>;
+    /// Points `session` at model `id` (`provider/model`) for the next prompts.
+    fn switch(&self, id: &str, session: &mut Session) -> Result<(), String>;
+    /// Makes `id` the default in the user config; returns what to tell the user.
+    fn save_default(&self, id: &str) -> Result<String, String>;
+}
 
 /// One approval the session is waiting for.
 #[derive(Debug)]
@@ -78,6 +90,8 @@ enum Job {
     Prompt(String, CancellationToken),
     Undo,
     Clear,
+    ListModels,
+    SwitchModel { id: String, save: bool },
 }
 
 /// What that task reports back.
@@ -87,14 +101,21 @@ enum Report {
     Finished(Result<TurnReport, String>),
     Note(String),
     Failed(String),
+    Models(Vec<Choice>),
+    /// Now on this model.
+    Model(String),
+    /// A job other than a prompt is done.
+    JobDone,
 }
 
 async fn worker(
     mut session: Session,
+    models: Option<Arc<dyn Models>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
     out: mpsc::UnboundedSender<Report>,
 ) {
     while let Some(job) = jobs.recv().await {
+        let prompt = matches!(job, Job::Prompt(..));
         match job {
             Job::Prompt(prompt, cancel) => {
                 let events = out.clone();
@@ -111,8 +132,50 @@ async fn worker(
                 session.clear();
                 let _ = out.send(Report::Note("new conversation".into()));
             }
+            Job::ListModels => {
+                let list = match &models {
+                    Some(models) => models.list().await,
+                    None => Vec::new(),
+                };
+                let _ = out.send(Report::Models(list));
+            }
+            Job::SwitchModel { id, save } => {
+                for report in switch_model(models.as_deref(), &mut session, &id, save) {
+                    let _ = out.send(report);
+                }
+            }
+        }
+        if !prompt {
+            let _ = out.send(Report::JobDone);
         }
     }
+}
+
+/// Switches `session` to `id`; what to tell the UI.
+fn switch_model(
+    models: Option<&dyn Models>,
+    session: &mut Session,
+    id: &str,
+    save: bool,
+) -> Vec<Report> {
+    let Some(models) = models else {
+        return vec![Report::Failed(
+            "switching models isn't available here".into(),
+        )];
+    };
+    if let Err(e) = models.switch(id, session) {
+        return vec![Report::Failed(format!("can't switch to {id}: {e}"))];
+    }
+    let mut reports = vec![Report::Model(id.to_owned())];
+    let mut note = format!("now using {id}");
+    if save {
+        match models.save_default(id) {
+            Ok(saved) => note = format!("{note}; {saved}"),
+            Err(e) => reports.push(Report::Failed(format!("not saved as the default: {e}"))),
+        }
+    }
+    reports.push(Report::Note(note));
+    reports
 }
 
 fn undo(session: &Session) -> Report {
@@ -142,37 +205,119 @@ fn undo(session: &Session) -> Report {
     }
 }
 
-/// Runs the TUI in this terminal until the user quits.
-pub fn run(
-    session: Session,
-    approvals: Approvals,
-    status: Status,
-    notices: Vec<String>,
-) -> io::Result<()> {
-    let mut app = App::new(status);
-    for notice in notices {
-        app.entries.push(Entry::Notice(notice));
+/// The terminal while smith runs: startup screens ([`Tui::pick`]), then the chat ([`Tui::run`]). Dropping it
+/// gives the terminal back, also on errors.
+pub struct Tui {
+    runtime: tokio::runtime::Runtime,
+    terminal: ratatui::DefaultTerminal,
+    events: EventStream,
+}
+
+impl std::fmt::Debug for Tui {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tui")
     }
-    app.entries.push(Entry::Notice(
-        "Type a prompt and press Enter. /help lists the keys and commands.".into(),
-    ));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let mut terminal = ratatui::try_init()?;
+}
+
+impl Tui {
+    pub fn start() -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let terminal = ratatui::try_init()?;
         let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste);
-        let result = run_app(&mut terminal, EventStream::new(), session, approvals, app).await;
-        let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
-        ratatui::try_restore()?;
-        let app = result?;
+        Ok(Self {
+            runtime,
+            terminal,
+            events: EventStream::new(),
+        })
+    }
+
+    /// Runs `future` on the TUI's runtime (setup work between screens).
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// Shows `text` alone on screen, for work that takes a moment.
+    pub fn message(&mut self, text: &str) -> io::Result<()> {
+        self.terminal.draw(|frame| ui::draw_message(frame, text))?;
+        Ok(())
+    }
+
+    /// A full-screen choice. `None`: the user cancelled.
+    pub fn pick(&mut self, picker: Picker) -> io::Result<Option<(usize, bool)>> {
+        let Self {
+            runtime,
+            terminal,
+            events,
+        } = self;
+        runtime.block_on(pick_on(terminal, events, picker))
+    }
+
+    /// The chat, until the user quits.
+    pub fn run(
+        mut self,
+        session: Session,
+        approvals: Approvals,
+        models: Option<Arc<dyn Models>>,
+        status: Status,
+        notices: Vec<String>,
+    ) -> io::Result<()> {
+        let mut app = App::new(status);
+        for notice in notices {
+            app.entries.push(Entry::Notice(notice));
+        }
+        app.entries.push(Entry::Notice(
+            "Type a prompt and press Enter. /model switches models; /help lists the keys and commands.".into(),
+        ));
+        let Self {
+            runtime,
+            terminal,
+            events,
+        } = &mut self;
+        let app = runtime.block_on(run_app(terminal, events, session, approvals, models, app))?;
+        drop(self);
         let mut summary = format!("smith: session ended · {} tokens", app.status.tokens);
         if let Some(cost) = app.status.cost_usd {
             summary.push_str(&format!(" · ${cost:.4}"));
         }
         eprintln!("{summary}");
         Ok(())
-    })
+    }
+}
+
+impl Drop for Tui {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
+        let _ = ratatui::try_restore();
+    }
+}
+
+/// [`Tui::pick`] on any backend and input stream.
+pub async fn pick_on<B>(
+    terminal: &mut Terminal<B>,
+    mut input: impl Stream<Item = io::Result<Event>> + Unpin,
+    mut picker: Picker,
+) -> io::Result<Option<(usize, bool)>>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    loop {
+        terminal
+            .draw(|frame| ui::draw_picker(frame, frame.area(), &picker))
+            .map_err(io::Error::other)?;
+        match input.next().await {
+            Some(Ok(Event::Key(key))) => match picker.handle_key(key) {
+                Picked::Open => {}
+                Picked::Chosen { index, save } => return Ok(Some((index, save))),
+                Picked::Cancelled => return Ok(None),
+            },
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e),
+            None => return Ok(None),
+        }
+    }
 }
 
 /// The event loop, on any backend and input stream (tests use a test backend and a list of keys). Returns when
@@ -182,6 +327,7 @@ pub async fn run_app<B>(
     input: impl Stream<Item = io::Result<Event>> + Unpin,
     session: Session,
     mut approvals: Approvals,
+    models: Option<Arc<dyn Models>>,
     mut app: App,
 ) -> io::Result<App>
 where
@@ -191,15 +337,17 @@ where
     let mut input = input;
     let (jobs, job_rx) = mpsc::unbounded_channel();
     let (report_tx, mut reports) = mpsc::unbounded_channel();
-    let worker = tokio::spawn(worker(session, job_rx, report_tx));
+    let worker = tokio::spawn(worker(session, models, job_rx, report_tx));
     let mut asks: VecDeque<Ask> = VecDeque::new();
     let mut cancel: Option<CancellationToken> = None;
     let mut input_open = true;
+    // Jobs other than prompts not yet done (undo, model switches): `input` ending waits for them too.
+    let mut waiting = 0usize;
     loop {
         terminal
             .draw(|frame| ui::draw(frame, &mut app))
             .map_err(io::Error::other)?;
-        if !input_open && !app.busy {
+        if !input_open && !app.busy && waiting == 0 {
             break;
         }
         tokio::select! {
@@ -217,14 +365,25 @@ where
                         }
                     }
                     app::Action::Undo => {
+                        waiting += 1;
                         let _ = jobs.send(Job::Undo);
                     }
                     app::Action::Clear => {
+                        waiting += 1;
                         let _ = jobs.send(Job::Clear);
                     }
                     app::Action::Answer { allow, always } => {
                         answer(&mut asks, &approvals.always, allow, always);
                         show_next(&mut app, &mut asks, &approvals.always);
+                    }
+                    app::Action::Models => {
+                        app.entries.push(Entry::Notice("looking for models…".into()));
+                        waiting += 1;
+                        let _ = jobs.send(Job::ListModels);
+                    }
+                    app::Action::SwitchModel { id, save } => {
+                        waiting += 1;
+                        let _ = jobs.send(Job::SwitchModel { id, save });
                     }
                     app::Action::Quit => break,
                 },
@@ -248,6 +407,14 @@ where
                 }
                 Report::Note(text) => app.entries.push(Entry::Notice(text)),
                 Report::Failed(text) => app.entries.push(Entry::Error(text)),
+                Report::Models(list) => {
+                    if matches!(app.entries.last(), Some(Entry::Notice(n)) if n == "looking for models…") {
+                        app.entries.pop();
+                    }
+                    app.open_models(list);
+                }
+                Report::Model(id) => app.status.model = id,
+                Report::JobDone => waiting = waiting.saturating_sub(1),
             },
             Some(ask) = approvals.asks.recv() => {
                 if input_open {

@@ -164,8 +164,15 @@ Rules that hold the shape together:
      (allow, deny, or always allow the request's scope); Ctrl+C cancels a prompt; `/undo`, `/clear`, `/help`,
      `/quit`; prompt history, multi-line input and bracketed paste. The event loop is generic over the backend
      and input stream, so tests run it on `TestBackend` with scripted keys.
-  2. Next: a diff view for edits, a scrollable full tool output, `@file` mentions, a model and approval-mode
-     switcher, session resume.
+  2. *(done)* Startup and models. A generic `Picker` (full screen via `Tui::pick`, or over the chat) drives:
+     the trust prompt (shows the project file; trusting pins the hash of the bytes shown); first-run setup when
+     `default_model` is missing or names an unknown provider (the CLI's `models::find` lists configured models,
+     loopback OpenAI-compatible servers' models via LM Studio's `/api/v0/models` or `/v1/models` + Ollama's
+     `/api/ps`, an unconfigured LM Studio on :1234, and Anthropic's models with `ANTHROPIC_API_KEY`; the choice
+     is written with `toml_edit`, validated, and put back if it doesn't load); and `/model`, through a `Models`
+     trait the CLI implements: `Session::switch_model` swaps provider and settings and keeps the conversation.
+  3. Next: a diff view for edits, a scrollable full tool output, `@file` mentions, `/approval`, session
+     resume.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

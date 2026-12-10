@@ -24,6 +24,8 @@ pub(crate) struct Built {
     pub root: PathBuf,
     /// What the user should know about how the session was set up (ignored project settings).
     pub notices: Vec<String>,
+    /// For switching models in the TUI.
+    pub models: Arc<crate::models::Switcher>,
 }
 
 /// Loads config for `opts.cwd` and builds a session in its workspace root.
@@ -37,36 +39,18 @@ pub(crate) fn build_session(
     let mut notices: Vec<String> = ignored_notice(&loaded).into_iter().collect();
     let config = loaded.config;
 
-    let (provider_name, model) = split_model(&config)?;
-    let provider_cfg = config
-        .providers
-        .get(provider_name)
-        .ok_or_else(|| anyhow!("provider {provider_name:?} is not configured"))?;
-    let http = HttpOptions {
-        idle_timeout: Duration::from_secs(config.limits.max_duration_secs.min(600)),
-        ..HttpOptions::default()
-    };
-    let provider = build_provider(
-        provider_name,
-        provider_cfg,
-        http,
-        smith_config::SecretRef::resolve,
-    )?;
-    let model_info = provider_cfg.models.get(model);
-    let price = model_info.and_then(|m| match (m.input_usd_per_mtok, m.output_usd_per_mtok) {
-        (Some(i), Some(o)) => Some(Price {
-            input_usd_per_mtok: i,
-            output_usd_per_mtok: o,
-        }),
-        _ => None,
-    });
-    let context_window = model_info
-        .and_then(|m| m.context_window)
-        .unwrap_or_else(|| provider_cfg.kind.default_context_window());
-    let max_output_tokens = model_info
-        .and_then(|m| m.max_output_tokens)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let model_ref = config.default_model.clone().ok_or_else(|| {
+        anyhow!(
+            "no model selected: set default_model in config.toml or pass --model <provider>/<model>"
+        )
+    })?;
+    let ModelSetup {
+        provider,
+        model,
+        context_window,
+        max_output_tokens,
+        price,
+    } = model_setup(&config, &model_ref, None)?;
 
     let root = smith_core::find_workspace_root(&opts.cwd);
     notices.extend(broad_workspace_warning(
@@ -111,13 +95,21 @@ pub(crate) fn build_session(
         Vec::new()
     };
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-    let mut system_prompt = smith_core::system_prompt(
-        &workspace,
-        config.approval,
-        &tool_names,
-        &format!("{provider_name}/{model}"),
-    );
-    system_prompt.extend(sandbox_note);
+    let mut system_prompt =
+        smith_core::system_prompt(&workspace, config.approval, &tool_names, &model_ref);
+    system_prompt.extend(sandbox_note.clone());
+    let models = Arc::new(crate::models::Switcher {
+        config: std::sync::Mutex::new(config.clone()),
+        env: opts.env.clone(),
+        user_file: opts
+            .user_dir
+            .as_ref()
+            .map(|d| d.join(smith_config::CONFIG_FILE)),
+        approval: config.approval,
+        tool_names: tool_names.iter().map(|&n| n.to_owned()).collect(),
+        sandbox_note,
+        found: Arc::default(),
+    });
 
     let audit = state_dir().map(|state| Arc::new(AuditLog::new(&state, workspace.root())));
     let session = Session::new(
@@ -127,7 +119,7 @@ pub(crate) fn build_session(
         Arc::new(policy),
         approver,
         SessionConfig {
-            model: model.to_owned(),
+            model,
             system_prompt,
             limits: config.limits.clone(),
             max_output_tokens,
@@ -142,8 +134,9 @@ pub(crate) fn build_session(
     };
     Ok(Built {
         session,
-        model: format!("{provider_name}/{model}"),
+        model: model_ref,
         approval: config.approval,
+        models,
         root,
         notices,
     })
@@ -386,6 +379,66 @@ fn broad_workspace_warning(root: &Path, home: Option<&Path>) -> Option<String> {
 }
 
 /// Says which settings of an untrusted project config were ignored, if any.
+/// The provider and settings for model `model_ref` (`provider/model`).
+pub(crate) struct ModelSetup {
+    pub provider: Arc<dyn smith_providers::LlmProvider>,
+    /// The model as the provider knows it.
+    pub model: String,
+    pub context_window: u64,
+    pub max_output_tokens: u32,
+    pub price: Option<Price>,
+}
+
+/// Builds the provider for `model_ref`. `discovered_context` is what a local server reported, used when the
+/// config doesn't say.
+pub(crate) fn model_setup(
+    config: &Config,
+    model_ref: &str,
+    discovered_context: Option<u64>,
+) -> Result<ModelSetup> {
+    let (provider_name, model) = model_ref
+        .split_once('/')
+        .ok_or_else(|| anyhow!("model {model_ref:?} must look like <provider>/<model>"))?;
+    let provider_cfg = config
+        .providers
+        .get(provider_name)
+        .ok_or_else(|| anyhow!("provider {provider_name:?} is not configured"))?;
+    let http = HttpOptions {
+        idle_timeout: Duration::from_secs(config.limits.max_duration_secs.min(600)),
+        ..HttpOptions::default()
+    };
+    let provider = build_provider(
+        provider_name,
+        provider_cfg,
+        http,
+        smith_config::SecretRef::resolve,
+    )?;
+    let model_info = provider_cfg.models.get(model);
+    let price = model_info.and_then(|m| match (m.input_usd_per_mtok, m.output_usd_per_mtok) {
+        (Some(i), Some(o)) => Some(Price {
+            input_usd_per_mtok: i,
+            output_usd_per_mtok: o,
+        }),
+        _ => None,
+    });
+    let context_window = model_info
+        .and_then(|m| m.context_window)
+        .or(discovered_context)
+        .unwrap_or_else(|| provider_cfg.kind.default_context_window());
+    let max_output_tokens = model_info
+        .and_then(|m| m.max_output_tokens)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+
+    Ok(ModelSetup {
+        provider,
+        model: model.to_owned(),
+        context_window,
+        max_output_tokens,
+        price,
+    })
+}
+
 fn ignored_notice(loaded: &smith_config::LoadedConfig) -> Option<String> {
     let project = loaded.project.as_ref()?;
     if loaded.ignored_project_keys.is_empty() {
@@ -396,17 +449,6 @@ fn ignored_notice(loaded: &smith_config::LoadedConfig) -> Option<String> {
         project.file.display(),
         loaded.ignored_project_keys.join(", ")
     ))
-}
-
-fn split_model(config: &Config) -> Result<(&str, &str)> {
-    let model_ref = config.default_model.as_deref().ok_or_else(|| {
-        anyhow!(
-            "no model selected: set default_model in config.toml or pass --model <provider>/<model>"
-        )
-    })?;
-    model_ref
-        .split_once('/')
-        .ok_or_else(|| anyhow!("model {model_ref:?} must look like <provider>/<model>"))
 }
 
 #[cfg(test)]

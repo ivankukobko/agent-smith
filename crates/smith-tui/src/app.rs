@@ -3,6 +3,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use smith_core::{AgentEvent, ApprovalRequest, StopReason, TurnReport};
 
+use crate::picker::{Choice, Picked, Picker};
+
 /// Lines of a tool's output shown under it.
 const OUTPUT_PREVIEW_LINES: usize = 4;
 
@@ -44,6 +46,13 @@ pub enum Action {
         allow: bool,
         always: bool,
     },
+    /// Open the model picker.
+    Models,
+    /// Switch to `id` (`provider/model`); `save` makes it the default too.
+    SwitchModel {
+        id: String,
+        save: bool,
+    },
 }
 
 /// An approval waiting for the user.
@@ -72,6 +81,8 @@ pub struct App {
     pub busy: bool,
     pub status: Status,
     pub pending: Option<Pending>,
+    /// The model picker, when open.
+    pub picker: Option<Picker>,
     /// Lines scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
     history: Vec<String>,
@@ -81,7 +92,8 @@ pub struct App {
 
 pub const HELP: &str = "Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
 quits · PageUp/PageDown scroll · Up/Down recall earlier prompts\n\
-/undo reverts the files changed by the last prompt · /clear starts a new conversation · /help · /quit";
+/model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /clear starts \
+a new conversation · /help · /quit";
 
 impl App {
     pub fn new(status: Status) -> Self {
@@ -103,6 +115,20 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc => self.answer(false, false),
                 KeyCode::Char('c') if ctrl => self.answer(false, false),
                 _ => Action::None,
+            };
+        }
+        if let Some(picker) = &mut self.picker {
+            return match picker.handle_key(key) {
+                Picked::Open => Action::None,
+                Picked::Cancelled => {
+                    self.picker = None;
+                    Action::None
+                }
+                Picked::Chosen { index, save } => {
+                    let id = picker.choices[index].label.clone();
+                    self.picker = None;
+                    Action::SwitchModel { id, save }
+                }
             };
         }
         match key.code {
@@ -217,18 +243,27 @@ impl App {
         }
         if let Some(command) = text.strip_prefix('/') {
             self.set_input(String::new());
-            return match command.trim() {
+            let (command, arg) = command
+                .trim()
+                .split_once(' ')
+                .map_or((command.trim(), ""), |(c, a)| (c, a.trim()));
+            return match command {
                 "quit" | "exit" | "q" => Action::Quit,
                 "help" | "?" => {
                     self.entries.push(Entry::Notice(HELP.to_owned()));
                     Action::None
                 }
-                "undo" | "clear" if self.busy => {
+                "model" | "undo" | "clear" if self.busy => {
                     self.entries.push(Entry::Notice(
                         "wait for the prompt to finish, or press Ctrl+C".into(),
                     ));
                     Action::None
                 }
+                "model" if arg.is_empty() => Action::Models,
+                "model" => Action::SwitchModel {
+                    id: arg.to_owned(),
+                    save: false,
+                },
                 "undo" => Action::Undo,
                 "clear" => {
                     self.entries.clear();
@@ -297,9 +332,36 @@ impl App {
         }
     }
 
+    /// Opens the model picker on `models`, with the current one selected.
+    pub fn open_models(&mut self, models: Vec<Choice>) {
+        if models.is_empty() {
+            self.entries.push(Entry::Error(
+                "no models found: configure one in config.toml, or start Ollama or LM Studio"
+                    .into(),
+            ));
+            return;
+        }
+        let current = models
+            .iter()
+            .position(|m| m.label == self.status.model)
+            .unwrap_or(0);
+        self.picker = Some(
+            Picker::new(
+                "Model",
+                format!(
+                    "Now: {}. The conversation carries on with the model you pick.",
+                    self.status.model
+                ),
+                models,
+            )
+            .with_save_key()
+            .selecting(current),
+        );
+    }
+
     /// Pasted text goes into the prompt as typed, newlines included (it is not sent).
     pub fn paste(&mut self, text: &str) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.picker.is_some() {
             return;
         }
         for c in text.replace("\r\n", "\n").replace('\r', "\n").chars() {

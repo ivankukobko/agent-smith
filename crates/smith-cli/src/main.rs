@@ -10,6 +10,7 @@ use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustS
 
 mod acp;
 mod exec;
+mod models;
 mod setup;
 mod tui;
 
