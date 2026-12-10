@@ -165,6 +165,8 @@ struct FakeModels {
     modes: std::sync::Mutex<Vec<smith_tui::Mode>>,
     /// The message counts saved, one per save.
     saves: std::sync::Mutex<Vec<usize>>,
+    /// The saved conversation resumed here.
+    conversation: std::sync::Mutex<Option<String>>,
 }
 
 impl smith_tui::Host for FakeModels {
@@ -209,8 +211,12 @@ impl smith_tui::Host for FakeModels {
             prompts: 1,
         }]
     }
+    fn conversation(&self) -> Option<String> {
+        self.conversation.lock().expect("lock").clone()
+    }
     fn resume_session(&self, id: &str, session: &mut Session) -> Result<String, String> {
         assert_eq!(id, "1-a");
+        *self.conversation.lock().expect("lock") = Some(id.to_owned());
         session.restore(vec![
             Message::user_text("where is the answer"),
             Message {
@@ -708,4 +714,67 @@ async fn a_new_chat_opens_while_a_prompt_runs() {
     );
     assert!(app.entries.contains(&Entry::User("wait".into())));
     assert!(!app.busy);
+}
+
+/// The side panel lists the chats and the saved conversations; a click on a saved one opens it in a new chat,
+/// and a conversation open in one chat is never opened in another (`/resume` switches to it instead).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_panel_opens_saved_conversations_once() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let host = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(130, 30)).expect("terminal");
+    let click = |column, row| -> io::Result<Event> {
+        Ok(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
+    // The panel's text starts at column 130 - 34 + 2. With one chat: "Chats", "1 chat 1", the label, then the
+    // saved conversation on row 3. With two, a tab row pushes it down one: chat 1 is on row 2.
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (
+            vec![Ok(Event::Key(KeyEvent::new(
+                KeyCode::F(2),
+                KeyModifiers::NONE,
+            )))],
+            0,
+        ),
+        (vec![click(100, 3)], 500),
+        (vec![click(100, 2)], 500),
+        (keys("/resume 1-a"), 100),
+        (Vec::new(), 300),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        Some(host as Arc<dyn smith_tui::Host>),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.tabs.len(), 2, "one new chat, not two");
+    assert_eq!(
+        app.active_tab, 1,
+        "/resume switched to the chat that has it"
+    );
+    assert!(
+        app.entries
+            .contains(&Entry::User("where is the answer".into())),
+        "{:#?}",
+        app.entries
+    );
+    assert!(app.entries.contains(&Entry::Notice(
+        "that conversation is open in this chat".into()
+    )));
 }

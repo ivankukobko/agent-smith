@@ -64,6 +64,10 @@ pub trait Host: Send + Sync {
     }
     /// Starts a new conversation: later saves go to a new file.
     fn new_session(&self) {}
+    /// The id of the saved conversation this chat saves to; `None` when nothing is saved.
+    fn conversation(&self) -> Option<String> {
+        None
+    }
     /// A host for a new chat: the same settings, its own model, mode and saved conversation from here on.
     /// `None` leaves the new chat without one (no model switching, modes, diffs or saving).
     fn fork(&self) -> Option<Arc<dyn Host>> {
@@ -137,6 +141,8 @@ enum PanelUpdate {
     Machine(panel::Machine),
     /// The model (`provider/model`) and what its server said.
     Server(String, Option<Result<Server, String>>),
+    /// The workspace's saved conversations.
+    Recent(Vec<SessionInfo>),
 }
 
 /// Reads the machine and asks `host` about `model`'s server, in the background; the answers come back as
@@ -756,7 +762,12 @@ impl Chat {
             name: self.name.clone(),
             busy: self.app.busy,
             asking: !self.asks.is_empty(),
+            model: self.app.status.model.clone(),
         }
+    }
+
+    fn conversation(&self) -> Option<String> {
+        self.host.as_ref().and_then(|h| h.conversation())
     }
 
     fn deny_all(&mut self) {
@@ -785,6 +796,51 @@ enum Control {
     Next(bool),
     Close,
     TogglePanel,
+    /// Continue this saved conversation in this chat (`/resume`).
+    Resume(String),
+    /// Open this saved conversation in a new chat (the panel).
+    OpenSaved(String),
+}
+
+/// A new chat on `chat`'s workspace, from its settings rather than its session (which may be busy with a
+/// prompt).
+fn open_chat(
+    chat: &mut Chat,
+    name: Option<String>,
+    inbox: &Inbox,
+    next_id: &mut u32,
+) -> Option<Chat> {
+    let template = chat
+        .template
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let (approver, approvals) = crate::approvals();
+    chat.forking = Some((approvals, name));
+    let forked = template
+        .session(approver)
+        .map(|s| Box::new((s, chat.host.as_ref().and_then(|h| h.fork()))))
+        .map_err(|e| format!("can't open another chat: {e}"));
+    // A mode change queued behind a running prompt isn't in the settings yet.
+    let stale = chat.app.busy || chat.waiting > 0;
+    let mode = chat.app.status.mode;
+    let mut new = on_report(chat, Report::Forked(forked), inbox, next_id)?;
+    if stale && new.host.is_some() {
+        new.send(Job::SetMode {
+            mode,
+            previous: mode,
+        });
+    }
+    Some(new)
+}
+
+/// Shows chat `open`, which already has the conversation asked for: a conversation is open in one chat at most,
+/// or two would save over each other.
+fn switch_to_open(chats: &mut [Chat], active: &mut usize, open: usize) {
+    *active = open;
+    chats[open].app.entries.push(Entry::Notice(
+        "that conversation is open in this chat".into(),
+    ));
 }
 
 /// Runs one chat's action.
@@ -816,7 +872,7 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
             chat.prompt(prompt);
         }
         app::Action::Sessions => chat.send(Job::Sessions),
-        app::Action::Resume(id) => chat.send(Job::Resume(id)),
+        app::Action::Resume(id) => return Control::Resume(id),
         app::Action::Diff => chat.send(Job::Diff),
         app::Action::Shell(command) => chat.send(Job::Shell(command, CancellationToken::new())),
         app::Action::ListFiles => chat.send(Job::ListFiles),
@@ -956,6 +1012,9 @@ where
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let tabs: Vec<app::Tab> = chats.iter().map(Chat::tab).collect();
+        if panel.shown {
+            panel.open = chats.iter().filter_map(Chat::conversation).collect();
+        }
         let shown = &mut chats[active].app;
         shown.tabs = tabs;
         shown.active_tab = active;
@@ -984,10 +1043,17 @@ where
                         chats[active].app.scroll_lines(-WHEEL_LINES);
                         Control::Stay
                     }
-                    MouseEventKind::Down(MouseButton::Left) if mouse.row == 0 => {
-                        match ui::tab_at(&chats[active].app.tabs, mouse.column) {
-                            Some(i) => Control::Select(i),
-                            None => Control::Stay,
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let app = &chats[active].app;
+                        let size = terminal.size().map_err(io::Error::other)?;
+                        let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                        let tab = (mouse.row == 0).then(|| ui::tab_at(&app.tabs, mouse.column)).flatten();
+                        let row = ui::panel_area(screen, app, &panel)
+                            .and_then(|side| panel::target_at(side, app, &panel, mouse.column, mouse.row));
+                        match (tab, row) {
+                            (Some(i), _) | (None, Some(panel::Target::Chat(i))) => Control::Select(i),
+                            (None, Some(panel::Target::Saved(id))) => Control::OpenSaved(id),
+                            (None, None) => Control::Stay,
                         }
                     }
                     _ => Control::Stay,
@@ -1001,6 +1067,10 @@ where
                 }
             },
             Some((id, report)) = reports.recv() => {
+                // A prompt's end saves its conversation; a resume changes which one a chat has.
+                if matches!(report, Report::Finished(_) | Report::Resumed(..)) {
+                    panel.recent_stale = true;
+                }
                 if let Some(i) = chats.iter().position(|c| c.id == id)
                     && let Some(new) = on_report(&mut chats[i], report, &inbox, &mut next_id)
                 {
@@ -1013,11 +1083,20 @@ where
                 let sampler = sampler.get_or_insert_with(Default::default).clone();
                 let chat = &chats[active];
                 refresh_panel(&sampler, chat.host.clone(), &chat.app.status.model, &asking_server, &panel_tx);
+                if std::mem::take(&mut panel.recent_stale)
+                    && let Some(host) = chat.host.clone()
+                {
+                    let tx = panel_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = tx.send(PanelUpdate::Recent(host.saved_sessions()));
+                    });
+                }
                 Control::Stay
             }
             Some(update) = panel_updates.recv() => {
                 match update {
                     PanelUpdate::Machine(machine) => panel.record(machine),
+                    PanelUpdate::Recent(list) => panel.recent = list,
                     PanelUpdate::Server(model, server) => {
                         panel.server_for = model;
                         panel.server = server;
@@ -1042,36 +1121,40 @@ where
             Control::Stay => {}
             Control::Quit => break,
             Control::New(name) => {
-                // From the chat's settings, not its session: that may be busy with a prompt.
-                let chat = &mut chats[active];
-                let template = chat
-                    .template
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                let (approver, approvals) = crate::approvals();
-                chat.forking = Some((approvals, name));
-                let forked = template
-                    .session(approver)
-                    .map(|s| Box::new((s, chat.host.as_ref().and_then(|h| h.fork()))))
-                    .map_err(|e| format!("can't open another chat: {e}"));
-                // A mode change queued behind a running prompt isn't in the settings yet.
-                let stale = chat.app.busy || chat.waiting > 0;
-                let mode = chat.app.status.mode;
-                if let Some(mut new) = on_report(chat, Report::Forked(forked), &inbox, &mut next_id)
-                {
-                    if stale && new.host.is_some() {
-                        new.send(Job::SetMode {
-                            mode,
-                            previous: mode,
-                        });
-                    }
+                if let Some(new) = open_chat(&mut chats[active], name, &inbox, &mut next_id) {
                     chats.push(new);
                     active = chats.len() - 1;
+                    panel.recent_stale = true;
                 }
+            }
+            Control::Resume(id) => match chats
+                .iter()
+                .position(|c| c.conversation().as_deref() == Some(&id))
+            {
+                Some(open) if open != active => switch_to_open(&mut chats, &mut active, open),
+                _ => chats[active].send(Job::Resume(id)),
+            },
+            Control::OpenSaved(id) => {
+                match chats
+                    .iter()
+                    .position(|c| c.conversation().as_deref() == Some(&id))
+                {
+                    Some(open) => switch_to_open(&mut chats, &mut active, open),
+                    None => {
+                        if let Some(mut new) =
+                            open_chat(&mut chats[active], None, &inbox, &mut next_id)
+                        {
+                            new.send(Job::Resume(id));
+                            chats.push(new);
+                            active = chats.len() - 1;
+                        }
+                    }
+                }
+                panel.recent_stale = true;
             }
             Control::TogglePanel => {
                 panel.shown = !panel.shown;
+                panel.recent_stale = panel.shown;
                 let width = terminal.size().map_err(io::Error::other)?.width;
                 if panel.shown && width < panel::MIN_WINDOW {
                     chats[active].app.entries.push(Entry::Notice(format!(
@@ -1099,6 +1182,7 @@ where
                 } else {
                     stopped.push(chats.remove(active).stop());
                     active = active.min(chats.len() - 1);
+                    panel.recent_stale = true;
                 }
             }
         }

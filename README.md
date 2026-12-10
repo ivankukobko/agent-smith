@@ -172,7 +172,10 @@ untracked files); `/undo` reverts the files the last prompt changed; `/new` (or 
 conversation; `/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
 
-**The side panel** (F2 or `/panel`, in windows at least 100 columns wide) shows the model and how fast it
+**The side panel** (F2 or `/panel`, in windows at least 100 columns wide) lists the chats (● working, ? waiting
+for you) and this workspace's recent saved conversations: click a chat to switch to it, or a saved one to
+open it in a new chat. A conversation is only ever open in one chat; `/resume` of one that's open switches to
+that chat. Below that it shows the model and how fast it
 answered the last request (tokens a second, and the wait for the first one), how full its context is, and,
 for a model on LM Studio, Ollama or llama.cpp on this machine, what that server has loaded: size,
 quantization, the context it was loaded with (flagged when your config says otherwise) and when it unloads.

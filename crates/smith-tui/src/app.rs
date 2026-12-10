@@ -193,6 +193,8 @@ pub struct Tab {
     pub busy: bool,
     /// Waiting for an approval.
     pub asking: bool,
+    /// Its model (`provider/model`).
+    pub model: String,
 }
 
 #[derive(Debug, Default)]

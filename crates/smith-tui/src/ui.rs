@@ -16,6 +16,27 @@ use crate::viewer::{LineKind, Viewer, diff_kind};
 /// Most rows the prompt box grows to, borders included.
 const MAX_INPUT_ROWS: u16 = 10;
 
+/// `area` (below the tab row) split into the main part and the side panel, when the panel shows.
+fn split_panel(area: Rect, panel: &Panel) -> Option<(Rect, Rect)> {
+    if !panel.shown || area.width < crate::panel::MIN_WINDOW {
+        return None;
+    }
+    let [main, side] =
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(crate::panel::WIDTH)])
+            .areas(area);
+    Some((main, side))
+}
+
+/// Where the side panel is drawn in a screen of `screen`, if it is.
+pub(crate) fn panel_area(screen: Rect, app: &App, panel: &Panel) -> Option<Rect> {
+    let mut area = screen;
+    if app.tabs.len() > 1 {
+        area.y += 1;
+        area.height = area.height.saturating_sub(1);
+    }
+    split_panel(area, panel).map(|(_, side)| side)
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App, panel: &Panel) {
     let mut area = frame.area();
     if app.tabs.len() > 1 {
@@ -24,11 +45,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, panel: &Panel) {
         draw_tabs(frame, app, tabs);
         area = rest;
     }
-    if panel.shown && area.width >= crate::panel::MIN_WINDOW {
-        let [main, side] =
-            Layout::horizontal([Constraint::Min(1), Constraint::Length(crate::panel::WIDTH)])
-                .areas(area);
-        crate::panel::draw(frame, side, &app.status, app.busy, panel);
+    if let Some((main, side)) = split_panel(area, panel) {
+        crate::panel::draw(frame, side, app, panel);
         area = main;
     }
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
@@ -734,6 +752,7 @@ mod tests {
             name: name.into(),
             busy,
             asking: false,
+            model: String::new(),
         };
         // " 1 one ● " is 9 columns, " 2 two " 7.
         let tabs = [tab("one", true), tab("two", false)];

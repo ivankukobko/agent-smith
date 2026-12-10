@@ -597,6 +597,12 @@ impl smith_tui::Host for Switcher {
         *lock(&self.conversation) = new_conversation();
     }
 
+    fn conversation(&self) -> Option<String> {
+        self.sessions
+            .as_ref()
+            .map(|_| lock(&self.conversation).0.clone())
+    }
+
     fn fork(&self) -> Option<Arc<dyn smith_tui::Host>> {
         Some(Arc::new(Self {
             config: Mutex::new(lock(&self.config).clone()),

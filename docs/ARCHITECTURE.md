@@ -198,7 +198,8 @@ Rules that hold the shape together:
      so scrolling still counts lines.
      A side panel (`smith-tui/src/panel.rs`; F2): `AgentEvent::Usage` carries each request's `Speed`;
      `Host::server` asks the current model's loopback server (LM Studio's `/api/v1/models`, Ollama's
-     `/api/ps`, llama.cpp's `/props`); `sysinfo` plus `ioreg`/`nvidia-smi`/sysfs read the machine.
+     `/api/ps`, llama.cpp's `/props`); `sysinfo` plus `ioreg`/`nvidia-smi`/sysfs read the machine. Its Chats section lists the chats and
+     `Host::saved_sessions` minus those open (`Host::conversation`); clicks map to rows via `panel::target_at`.
   8. Next: rewind to an earlier prompt (checkpoints per prompt already exist), a to-do panel, custom commands
      from `.agent-smith/commands/*.md`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,

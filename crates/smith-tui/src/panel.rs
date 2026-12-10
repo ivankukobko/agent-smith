@@ -10,7 +10,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
-use crate::app::Status;
+use smith_core::SessionInfo;
+
+use crate::app::{App, Status};
 use crate::ui::{printable, short_count, truncate};
 
 /// Columns the panel takes.
@@ -72,6 +74,33 @@ pub struct Panel {
     /// The server running `server_for` (a `provider/model`), as it last answered.
     pub server: Option<Result<Server, String>>,
     pub server_for: String,
+    /// This workspace's saved conversations, newest first, and whether to read them again.
+    pub recent: Vec<SessionInfo>,
+    pub recent_stale: bool,
+    /// The saved conversations open in a chat (left out of `recent`).
+    pub open: Vec<String>,
+}
+
+/// What a click on a panel line does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// Switch to the chat at this index.
+    Chat(usize),
+    /// Open this saved conversation in a new chat.
+    Saved(String),
+}
+
+/// Saved conversations listed at most.
+const RECENT: usize = 5;
+
+/// `then` (unix seconds) as a short age: "now", "5m", "3h", "2d".
+fn age(now: u64, then: u64) -> String {
+    match now.saturating_sub(then) {
+        0..60 => "now".into(),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s @ 3600..86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
 }
 
 impl Panel {
@@ -285,8 +314,17 @@ fn current<'a>(server: &'a Server, model: &str) -> Option<&'a LoadedModel> {
         .find(|m| m.id == model || m.id == format!("{model}:latest"))
 }
 
-/// The panel's lines for `status` (the shown chat) and `panel`, `width` columns wide.
-pub fn lines(status: &Status, busy: bool, panel: &Panel, width: usize) -> Vec<Line<'static>> {
+/// The panel's lines for `app` (the shown chat) and `panel`, `width` columns wide and at most `height` rows, with
+/// what a click on each does.
+pub fn lines(
+    app: &App,
+    panel: &Panel,
+    width: usize,
+    height: usize,
+    now: u64,
+) -> (Vec<Line<'static>>, Vec<Option<Target>>) {
+    let status: &Status = &app.status;
+    let busy = app.busy;
     let heading = |text: &str| {
         Line::from(Span::styled(
             text.to_owned(),
@@ -467,25 +505,114 @@ pub fn lines(status: &Status, busy: bool, panel: &Panel, width: usize) -> Vec<Li
         }
         None => out.push(Line::from(Span::styled("reading…", dim))),
     }
-    out.push(Line::default());
-    out.push(Line::from(Span::styled("F2 or /panel hides this", dim)));
-    out
+
+    // Chats first: what to switch to. Saved conversations fill what room is left.
+    let mut top: Vec<(Line<'static>, Option<Target>)> = vec![(heading("Chats"), None)];
+    for (i, tab) in app.tabs.iter().enumerate() {
+        let mark = if tab.asking {
+            " ?"
+        } else if tab.busy {
+            " ●"
+        } else {
+            ""
+        };
+        let style = if i == app.active_tab {
+            Style::new().fg(Color::Cyan).bold()
+        } else {
+            Style::new()
+        };
+        let name = format!("{} {}{mark}", i + 1, printable(&tab.name));
+        let model = tab.model.rsplit('/').next().unwrap_or_default();
+        let room = width.saturating_sub(name.chars().count() + 2);
+        let line = Line::from(vec![
+            Span::styled(name, style),
+            Span::styled(format!("  {}", truncate(&printable(model), room)), dim),
+        ]);
+        top.push((line, Some(Target::Chat(i))));
+    }
+    let recent: Vec<&SessionInfo> = panel
+        .recent
+        .iter()
+        .filter(|s| !panel.open.contains(&s.id))
+        .collect();
+    // Rows left once the chats, the label, the blank line and the rest are in.
+    let room = height.saturating_sub(top.len() + 2 + out.len()).min(RECENT);
+    if !recent.is_empty() && room > 0 {
+        top.push((
+            Line::from(Span::styled("saved · a click opens one", dim)),
+            None,
+        ));
+        for saved in recent.into_iter().take(room) {
+            let age = age(now, saved.updated);
+            let title = truncate(
+                &printable(&saved.title),
+                width.saturating_sub(age.len() + 1),
+            );
+            let pad = width.saturating_sub(title.chars().count() + age.len());
+            let line = Line::from(vec![
+                Span::raw(title),
+                Span::styled(format!("{}{age}", " ".repeat(pad)), dim),
+            ]);
+            top.push((line, Some(Target::Saved(saved.id.clone()))));
+        }
+    }
+    top.push((Line::default(), None));
+    if top.len() + out.len() + 2 <= height {
+        out.push(Line::default());
+        out.push(Line::from(Span::styled("F2 or /panel hides this", dim)));
+    }
+    let (mut lines, mut targets): (Vec<_>, Vec<_>) = top.into_iter().unzip();
+    targets.extend(std::iter::repeat_n(None, out.len()));
+    lines.extend(out);
+    let (out, targets) = (lines, targets);
+    (out, targets)
+}
+
+/// Where the panel's text goes in `area`: right of its rule, with a space.
+pub fn inner(area: Rect) -> Rect {
+    Rect {
+        x: area.x + 2,
+        width: area.width.saturating_sub(2),
+        ..area
+    }
+}
+
+/// What a click at `column`, `row` does, when the panel is drawn in `area`.
+pub fn target_at(area: Rect, app: &App, panel: &Panel, column: u16, row: u16) -> Option<Target> {
+    let inner = inner(area);
+    if column < inner.x
+        || column >= inner.x + inner.width
+        || row < inner.y
+        || row >= inner.y + inner.height
+    {
+        return None;
+    }
+    let (_, targets) = lines(
+        app,
+        panel,
+        usize::from(inner.width).max(1),
+        usize::from(inner.height),
+        smith_core::unix_now(),
+    );
+    targets.get(usize::from(row - inner.y)).cloned().flatten()
 }
 
 /// Draws the panel in `area`, with a rule on its left.
-pub fn draw(frame: &mut Frame, area: Rect, status: &Status, busy: bool, panel: &Panel) {
+pub fn draw(frame: &mut Frame, area: Rect, app: &App, panel: &Panel) {
     let block = Block::new()
         .borders(Borders::LEFT)
         .border_style(Style::new().fg(Color::DarkGray));
-    let inner = block.inner(area);
     frame.render_widget(block, area);
-    let inner = Rect {
-        x: inner.x + 1,
-        width: inner.width.saturating_sub(1),
-        ..inner
-    };
+    let inner = inner(area);
     let width = usize::from(inner.width).max(1);
-    let lines: Vec<Line<'static>> = lines(status, busy, panel, width)
+    let (lines, _) = lines(
+        app,
+        panel,
+        width,
+        usize::from(inner.height),
+        smith_core::unix_now(),
+    );
+    let lines: Vec<Line<'static>> = lines
         .into_iter()
         .map(|l| {
             // Lines are built to fit; cut any that don't rather than wrap them.
@@ -590,7 +717,8 @@ mod tests {
                 memory_total: None,
             }),
         });
-        let shown = text(&lines(&status, false, &panel, 33));
+        let app = App::new(status.clone());
+        let shown = text(&lines(&app, &panel, 33, 60, 0).0);
         let has = |s: &str| shown.iter().any(|l| l.contains(s));
         assert!(has("23.4 tok/s") && has("0.8 s"), "{shown:#?}");
         // The server's context is the real window.
@@ -612,9 +740,75 @@ mod tests {
         // Another model's server isn't shown as this one's.
         panel.server_for = "lmstudio/else".into();
         assert!(
-            !text(&lines(&status, false, &panel, 33))
+            !text(&lines(&app, &panel, 33, 60, 0).0)
                 .iter()
                 .any(|l| l.contains("LM Studio"))
         );
+    }
+
+    fn saved(id: &str, title: &str, updated: u64) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            title: title.into(),
+            model: "m".into(),
+            updated,
+            prompts: 1,
+        }
+    }
+
+    #[test]
+    fn chats_and_saved_conversations_are_clickable() {
+        let mut app = App::new(Status::default());
+        app.tabs = vec![
+            crate::app::Tab {
+                name: "chat 1".into(),
+                model: "lmstudio/google/gemma".into(),
+                ..Default::default()
+            },
+            crate::app::Tab {
+                name: "chat 2".into(),
+                busy: true,
+                ..Default::default()
+            },
+        ];
+        app.active_tab = 1;
+        let now = 1_000_000;
+        let panel = Panel {
+            recent: vec![
+                saved("open", "in a chat", now),
+                saved("a", "fix the parser", now - 300),
+                saved("b", "old one", now - 3 * 86_400),
+            ],
+            open: vec!["open".into()],
+            ..Panel::default()
+        };
+        let (lines, targets) = lines(&app, &panel, 33, 60, now);
+        let shown = text(&lines);
+        assert_eq!(&shown[..3], ["Chats", "1 chat 1  gemma", "2 chat 2 ●  "]);
+        assert_eq!(shown[3], "saved · a click opens one");
+        assert!(
+            shown[4].starts_with("fix the parser") && shown[4].ends_with("5m"),
+            "{shown:#?}"
+        );
+        assert!(shown[5].ends_with("3d"));
+        assert!(
+            !shown.iter().any(|l| l.contains("in a chat")),
+            "open ones aren't listed"
+        );
+        assert_eq!(
+            targets[..6],
+            [
+                None,
+                Some(Target::Chat(0)),
+                Some(Target::Chat(1)),
+                None,
+                Some(Target::Saved("a".into())),
+                Some(Target::Saved("b".into())),
+            ]
+        );
+        assert_eq!(lines.len(), targets.len());
+        // A short panel lists fewer saved conversations.
+        let (short, _) = super::lines(&app, &panel, 33, 12, now);
+        assert!(text(&short).iter().all(|l| !l.contains("old one")));
     }
 }
