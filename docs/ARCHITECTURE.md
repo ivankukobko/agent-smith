@@ -184,7 +184,13 @@ Rules that hold the shape together:
      `sessions.keep` kept). `Host::{save_session, saved_sessions, resume_session, new_session}`; resuming
      calls `Session::restore` and rebuilds the transcript from the messages. `/resume`, `/new`, `--continue`,
      `--resume <id>`. ACP `session/load` can use the same store later.
-  6. Next: several chats; `@file`,
+  6. *(done)* Several chats. `Session::sibling` makes another session on the workspace (same provider, tools,
+     policy, audit log, checkpoints; its own conversation and `Workspace::sibling` read-tracking). Siblings
+     share an edit lock: a prompt takes it before its first Edit / Execute / External call and holds it to the
+     end, so changes take turns; a waiting chat gets a notice. In the TUI each chat has its own `App`, worker
+     and approval queue, tagged into one event loop; `Host::fork` gives each its own model, mode and saved
+     conversation. Per-chat git worktrees (parallel edits) can come later.
+  7. Next: `@file`,
      `!command`, queued prompts, full tool output, a context gauge; rewind, a to-do panel, custom commands.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.

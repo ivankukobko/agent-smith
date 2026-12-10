@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -238,6 +238,9 @@ impl smith_tui::Host for FakeModels {
         ]);
         Ok("resumed it".into())
     }
+    fn fork(&self) -> Option<Arc<dyn smith_tui::Host>> {
+        Some(Arc::new(FakeModels::default()))
+    }
     fn diff(&self, _: &Session) -> Result<String, String> {
         Ok("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n".into())
     }
@@ -467,4 +470,57 @@ async fn resuming_rebuilds_the_transcript() {
             .starts_with("2 min ago · 1 prompt · fake/m")
     );
     assert_eq!(app.session_ids, ["1-a"]);
+}
+
+/// Ctrl+N opens a second chat on the same workspace and switches to it; a prompt there stays in its transcript;
+/// Alt+←/→ move between the chats.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_chat_has_its_own_transcript() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("hi from two")]));
+    let session = session(tmp.path(), provider, approver);
+    let host = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let key =
+        |code, modifiers| -> io::Result<Event> { Ok(Event::Key(KeyEvent::new(code, modifiers))) };
+    // Paced: the new chat exists once its session arrives, and the prompt has to finish before switching.
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (vec![key(KeyCode::Char('n'), KeyModifiers::CONTROL)], 300),
+        (keys("hello in two"), 500),
+        (vec![key(KeyCode::Left, KeyModifiers::ALT)], 50),
+        (vec![key(KeyCode::Right, KeyModifiers::ALT)], 0),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let input = Box::pin(input.flatten());
+    let app = run_app(
+        &mut terminal,
+        input,
+        session,
+        inbox,
+        Some(host as Arc<dyn smith_tui::Host>),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active_tab, 1);
+    assert_eq!(app.tabs[1].name, "chat 2");
+    assert!(
+        app.entries.contains(&Entry::User("hello in two".into())),
+        "{:#?}",
+        app.entries
+    );
+    assert!(
+        app.entries
+            .contains(&Entry::Assistant("hi from two".into()))
+    );
+    let shown = screen(&terminal);
+    assert!(
+        shown.contains("1 chat 1") && shown.contains("2 chat 2"),
+        "{shown}"
+    );
 }

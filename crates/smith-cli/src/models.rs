@@ -487,6 +487,21 @@ impl smith_tui::Host for Switcher {
         *lock(&self.conversation) = new_conversation();
     }
 
+    fn fork(&self) -> Option<Arc<dyn smith_tui::Host>> {
+        Some(Arc::new(Self {
+            config: Mutex::new(lock(&self.config).clone()),
+            env: self.env.clone(),
+            user_file: self.user_file.clone(),
+            mode: Mutex::new(*lock(&self.mode)),
+            model: Mutex::new(lock(&self.model).clone()),
+            tool_names: self.tool_names.clone(),
+            sandbox_note: self.sandbox_note.clone(),
+            found: self.found.clone(),
+            sessions: self.sessions.clone(),
+            conversation: Mutex::new(new_conversation()),
+        }))
+    }
+
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {
         *lock(&self.mode) = mode;
         let model = lock(&self.model).clone();

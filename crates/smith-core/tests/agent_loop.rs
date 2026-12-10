@@ -1005,3 +1005,82 @@ async fn deferred_tools_are_offered_once_tool_search_loads_them() {
     });
     assert!(ran, "{:?}", s.messages());
 }
+
+/// Holds its approval until the test opens it, then denies; says when it was asked.
+#[derive(Debug)]
+struct Gate {
+    open: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    asked: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl Approver for Gate {
+    fn approve(&self, _: ApprovalRequest) -> BoxFuture<'static, bool> {
+        let open = self.open.lock().expect("lock").take();
+        let _ = self.asked.send(());
+        Box::pin(async move {
+            if let Some(open) = open {
+                let _ = open.await;
+            }
+            false
+        })
+    }
+}
+
+/// Two chats on one workspace: while one prompt holds the edit lock, the other's edit waits (and says so),
+/// then runs once that prompt ends.
+#[tokio::test]
+async fn sibling_sessions_take_turns_changing_the_workspace() {
+    let fx = fixture(ApprovalMode::Ask);
+    let (open, gate) = tokio::sync::oneshot::channel();
+    let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let a_provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "w",
+            "write_file",
+            json!({"path": "a.txt", "content": "a\n"}),
+        ),
+        Step::text("a done"),
+    ]));
+    let mut a = session_with(
+        &fx,
+        a_provider,
+        Limits::default(),
+        vec![Arc::new(smith_tools::WriteFile)],
+        Arc::new(Gate {
+            open: std::sync::Mutex::new(Some(gate)),
+            asked: asked_tx,
+        }),
+        None,
+    );
+    let mut b = a.sibling(Arc::new(ApproveAll)).expect("sibling");
+    let b_provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "w",
+            "write_file",
+            json!({"path": "b.txt", "content": "b\n"}),
+        ),
+        Step::text("b done"),
+    ]));
+    let config = b.config().clone();
+    b.switch_model(b_provider, config);
+
+    let a_run = tokio::spawn(async move { run(&mut a, "go").await });
+    asked.recv().await.expect("a asks, holding the lock");
+    let mut b_run = tokio::spawn(async move { run(&mut b, "go").await });
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut b_run).await;
+    assert!(early.is_err(), "b must wait for a's prompt to end");
+    assert!(!fx.ws.root().join("b.txt").exists());
+
+    open.send(()).expect("open the gate");
+    let (a_report, _) = a_run.await.expect("a");
+    let (b_report, b_events) = b_run.await.expect("b");
+    assert_eq!(a_report.text, "a done");
+    assert_eq!(b_report.text, "b done");
+    assert!(!fx.ws.root().join("a.txt").exists(), "a's write was denied");
+    assert_eq!(
+        fs::read_to_string(fx.ws.root().join("b.txt")).expect("b.txt"),
+        "b\n"
+    );
+    assert!(b_events.iter().any(|e| matches!(e,
+        AgentEvent::Notice { message } if message.contains("another chat"))));
+}

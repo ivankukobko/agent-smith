@@ -148,6 +148,14 @@ pub enum Action {
     Sessions,
     /// Resume the saved conversation with this id.
     Resume(String),
+    /// Open a new chat on the same workspace (with this name, if given) and switch to it.
+    NewChat(Option<String>),
+    /// Switch to the chat at this index.
+    SelectChat(usize),
+    /// Switch to the next chat (`true`) or the previous one.
+    NextChat(bool),
+    /// Close this chat.
+    CloseChat,
 }
 
 /// An approval waiting for the user.
@@ -164,6 +172,16 @@ pub struct Status {
     pub root: String,
     pub tokens: u64,
     pub cost_usd: Option<f64>,
+}
+
+/// A chat, as the tab bar shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tab {
+    pub name: String,
+    /// Running a prompt.
+    pub busy: bool,
+    /// Waiting for an approval.
+    pub asking: bool,
 }
 
 #[derive(Debug, Default)]
@@ -185,6 +203,9 @@ pub struct App {
     pub session_ids: Vec<String>,
     /// A saved conversation to resume as the app starts.
     pub resume: Option<String>,
+    /// All the chats, for the tab bar (shown with more than one), and which one this is.
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
     /// Lines scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
     history: Vec<String>,
@@ -198,7 +219,9 @@ const PLAN_GO: &str = "Go ahead: carry out the plan.";
 pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
 quits · PageUp/PageDown scroll · Up/Down recall earlier prompts\n\
 /mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /new (or /clear) starts \
-a new conversation · /resume picks up a saved one · /help · /quit";
+a new conversation · /resume picks up a saved one\n\
+Ctrl+N opens another chat on this workspace · Alt+1…9 or Alt+←/→ switch chats · /chat lists them · /chat close \
+· /help · /quit";
 
 impl App {
     pub fn new(status: Status) -> Self {
@@ -213,6 +236,16 @@ impl App {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('n') if ctrl => return Action::NewChat(None),
+            KeyCode::Char(c @ '1'..='9') if alt => {
+                return Action::SelectChat(c as usize - '1' as usize);
+            }
+            KeyCode::Right if alt => return Action::NextChat(true),
+            KeyCode::Left if alt => return Action::NextChat(false),
+            _ => {}
+        }
         if let Some(viewer) = &mut self.viewer {
             if !viewer.handle_key(key) {
                 self.viewer = None;
@@ -428,6 +461,7 @@ impl App {
                     }
                 },
                 "diff" => Action::Diff,
+                "chat" => self.chat_command(arg),
                 "model" if arg.is_empty() => Action::Models,
                 "model" => Action::SwitchModel {
                     id: arg.to_owned(),
@@ -579,6 +613,48 @@ impl App {
     }
 
     /// Opens the model picker on `models`, with the current one selected.
+    /// `/chat`: list the chats; `/chat new [name]`; `/chat <n>`; `/chat close`.
+    fn chat_command(&mut self, arg: &str) -> Action {
+        let (word, rest) = arg.split_once(' ').unwrap_or((arg, ""));
+        match word {
+            "" => {
+                let list: Vec<String> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tab)| {
+                        let mark = if i == self.active_tab {
+                            " (this one)"
+                        } else {
+                            ""
+                        };
+                        format!("  {} {}{mark}", i + 1, tab.name)
+                    })
+                    .collect();
+                self.entries.push(Entry::Notice(format!(
+                    "chats:\n{}\nCtrl+N or /chat new opens one; Alt+1…9, Alt+←/→ or /chat <n> switch; /chat close \
+                     closes this one",
+                    list.join("\n")
+                )));
+                Action::None
+            }
+            "new" => Action::NewChat(
+                Some(rest.trim())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned),
+            ),
+            "close" => Action::CloseChat,
+            n => match n.parse::<usize>() {
+                Ok(n) if (1..=self.tabs.len().max(1)).contains(&n) => Action::SelectChat(n - 1),
+                _ => {
+                    self.entries
+                        .push(Entry::Error(format!("no chat {n:?}; /chat lists them")));
+                    Action::None
+                }
+            },
+        }
+    }
+
     /// Offers the saved conversations to resume.
     pub fn open_sessions(&mut self, sessions: Vec<smith_core::SessionInfo>, now: u64) {
         if sessions.is_empty() {
@@ -809,6 +885,39 @@ mod tests {
         app.handle_key(key(KeyCode::Down));
         assert!(app.input.is_empty());
         assert_eq!(app.handle_key(ctrl('c')), Action::Quit);
+    }
+
+    #[test]
+    fn chat_keys_and_commands() {
+        let mut app = App {
+            tabs: vec![Tab::default(), Tab::default()],
+            ..App::default()
+        };
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        assert_eq!(app.handle_key(ctrl('n')), Action::NewChat(None));
+        assert_eq!(
+            app.handle_key(alt(KeyCode::Char('2'))),
+            Action::SelectChat(1)
+        );
+        assert_eq!(app.handle_key(alt(KeyCode::Right)), Action::NextChat(true));
+        assert_eq!(app.handle_key(alt(KeyCode::Left)), Action::NextChat(false));
+        let mut command = |text: &str| {
+            app.input = text.to_owned();
+            app.cursor = text.chars().count();
+            app.handle_key(key(KeyCode::Enter))
+        };
+        assert_eq!(
+            command("/chat new docs"),
+            Action::NewChat(Some("docs".into()))
+        );
+        assert_eq!(command("/chat 2"), Action::SelectChat(1));
+        assert_eq!(command("/chat close"), Action::CloseChat);
+        assert_eq!(command("/chat 3"), Action::None);
+        assert_eq!(command("/chat"), Action::None);
+        assert!(
+            matches!(&app.entries[..], [Entry::Error(e), Entry::Notice(list)]
+            if e.contains("no chat \"3\"") && list.contains("1 ") && list.contains("(this one)"))
+        );
     }
 
     #[test]

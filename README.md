@@ -152,6 +152,8 @@ Edits show their diff in the transcript too.
 | Up / Down | earlier prompts |
 | PageUp / PageDown | scroll the transcript |
 | Ctrl+O | the latest tool call in full: its diff and whole output (Esc closes) |
+| Ctrl+N | open another chat on the same workspace |
+| Alt+1…9, Alt+← / → | switch chats (or `/chat <n>`, for terminals where Option isn't Meta) |
 
 **Plan mode** (Shift+Tab, or `/mode plan`): the agent only reads, then ends its answer with a numbered plan.
 When it finishes, smith asks whether to carry the plan out, in auto-edit or ask mode, or to keep planning.
@@ -162,6 +164,13 @@ Commands: `/model` picks another model (Enter: for this session; `s`: also make 
 untracked files); `/undo` reverts the files the last prompt changed; `/new` (or `/clear`) starts a new
 conversation; `/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
+
+**Several chats.** Ctrl+N (or `/chat new [name]`) opens another chat on the same workspace, with the same
+model and mode; a tab bar lists them, marking the ones working (●) or waiting for an approval (?). Each has
+its own conversation, saved separately. Chats read freely, but only one changes the workspace at a time: the
+first prompt to edit a file or run a command holds the workspace until it finishes, and another chat's edit
+waits for it (and says so). `/chat` lists the chats, `/chat close` closes this one. `/undo` reverts the latest
+prompt's changes, from whichever chat made them.
 
 **Saved conversations.** Each conversation is saved after every prompt, under the state directory
 (`~/.local/state/agent-smith/sessions/`, one folder per workspace). `/resume` lists this workspace's, newest

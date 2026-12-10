@@ -55,6 +55,11 @@ pub trait Host: Send + Sync {
     }
     /// Starts a new conversation: later saves go to a new file.
     fn new_session(&self) {}
+    /// A host for a new chat: the same settings, its own model, mode and saved conversation from here on.
+    /// `None` leaves the new chat without one (no model switching, modes, diffs or saving).
+    fn fork(&self) -> Option<Arc<dyn Host>> {
+        None
+    }
 }
 
 /// The transcript of `session`'s conversation, as the app shows it: prompts, answers, and tool calls with their
@@ -171,15 +176,25 @@ enum Job {
     Undo,
     Clear,
     ListModels,
-    SwitchModel { id: String, save: bool },
-    SetMode { mode: Mode, previous: Mode },
+    SwitchModel {
+        id: String,
+        save: bool,
+    },
+    SetMode {
+        mode: Mode,
+        previous: Mode,
+    },
     Diff,
     Sessions,
     Resume(String),
+    /// A sibling session and host for a new chat, asking `Arc<dyn Approver>`.
+    Fork(Arc<dyn Approver>),
 }
 
+/// A new chat's session and host.
+type Forked = (Session, Option<Arc<dyn Host>>);
+
 /// What that task reports back.
-#[derive(Debug)]
 enum Report {
     Event(AgentEvent),
     Finished(Result<TurnReport, String>),
@@ -197,6 +212,8 @@ enum Report {
     Sessions(Vec<SessionInfo>),
     /// A conversation was resumed: its transcript, and what to say about it.
     Resumed(Vec<Entry>, String),
+    /// The new chat's session and host, or why there isn't one.
+    Forked(Result<Box<Forked>, String>),
     /// A job other than a prompt is done.
     JobDone,
 }
@@ -245,6 +262,13 @@ async fn worker(
                     None => Vec::new(),
                 };
                 let _ = out.send(Report::Models(list));
+            }
+            Job::Fork(approver) => {
+                let forked = session
+                    .sibling(approver)
+                    .map(|sibling| Box::new((sibling, models.as_ref().and_then(|h| h.fork()))))
+                    .map_err(|e| format!("can't open another chat: {e}"));
+                let _ = out.send(Report::Forked(forked));
             }
             Job::Sessions => {
                 let list = models
@@ -477,11 +501,237 @@ where
 
 /// The event loop, on any backend and input stream (tests use a test backend and a list of keys). Returns when
 /// the user quits, or when `input` ends and no prompt is running.
+/// One chat: its screen state, the task that owns its session, and its approvals.
+struct Chat {
+    id: u32,
+    name: String,
+    app: App,
+    jobs: mpsc::UnboundedSender<Job>,
+    worker: tokio::task::JoinHandle<()>,
+    asks: VecDeque<Ask>,
+    always: Remembered,
+    cancel: Option<CancellationToken>,
+    /// Jobs other than prompts not yet done (undo, model switches): `input` ending waits for them too.
+    waiting: usize,
+    /// The approvals and name of the chat this one is opening, until its session arrives.
+    forking: Option<(Approvals, Option<String>)>,
+}
+
+/// Merged reports and approval requests of all chats, tagged with the chat's id.
+struct Inbox {
+    reports: mpsc::UnboundedSender<(u32, Report)>,
+    asks: mpsc::UnboundedSender<(u32, Ask)>,
+}
+
+impl Chat {
+    fn start(
+        id: u32,
+        name: String,
+        app: App,
+        session: Session,
+        approvals: Approvals,
+        host: Option<Arc<dyn Host>>,
+        inbox: &Inbox,
+    ) -> Self {
+        let (jobs, job_rx) = mpsc::unbounded_channel();
+        let (report_tx, mut report_rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(worker(session, host, job_rx, report_tx));
+        let reports = inbox.reports.clone();
+        tokio::spawn(async move {
+            while let Some(report) = report_rx.recv().await {
+                if reports.send((id, report)).is_err() {
+                    break;
+                }
+            }
+        });
+        let Approvals {
+            asks: mut ask_rx,
+            always,
+        } = approvals;
+        let asks = inbox.asks.clone();
+        tokio::spawn(async move {
+            while let Some(ask) = ask_rx.recv().await {
+                if let Err(mpsc::error::SendError((_, ask))) = asks.send((id, ask)) {
+                    let _ = ask.reply.send(false);
+                }
+            }
+        });
+        Self {
+            id,
+            name,
+            app,
+            jobs,
+            worker,
+            asks: VecDeque::new(),
+            always,
+            cancel: None,
+            waiting: 0,
+            forking: None,
+        }
+    }
+
+    fn send(&mut self, job: Job) {
+        if !matches!(job, Job::Prompt(..)) {
+            self.waiting += 1;
+        }
+        if let Job::Prompt(_, token) = &job {
+            self.cancel = Some(token.clone());
+        }
+        let _ = self.jobs.send(job);
+    }
+
+    fn prompt(&mut self, prompt: String) {
+        self.send(Job::Prompt(prompt, CancellationToken::new()));
+    }
+
+    fn tab(&self) -> app::Tab {
+        app::Tab {
+            name: self.name.clone(),
+            busy: self.app.busy,
+            asking: !self.asks.is_empty(),
+        }
+    }
+
+    fn deny_all(&mut self) {
+        for ask in self.asks.drain(..) {
+            let _ = ask.reply.send(false);
+        }
+        self.app.pending = None;
+    }
+
+    /// Stops the chat: cancels its prompt and lets its task wind down.
+    fn stop(mut self) -> tokio::task::JoinHandle<()> {
+        if let Some(token) = &self.cancel {
+            token.cancel();
+        }
+        self.deny_all();
+        self.worker
+    }
+}
+
+/// What a key or command asks of the chat list rather than of one chat.
+enum Control {
+    Stay,
+    Quit,
+    New(Option<String>),
+    Select(usize),
+    Next(bool),
+    Close,
+}
+
+/// Runs one chat's action.
+fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
+    match action {
+        app::Action::None => {}
+        app::Action::Submit(prompt) => chat.prompt(prompt),
+        app::Action::Cancel => {
+            if let Some(token) = &chat.cancel {
+                token.cancel();
+            }
+        }
+        app::Action::Undo => chat.send(Job::Undo),
+        app::Action::Clear => chat.send(Job::Clear),
+        app::Action::Answer { allow, always } => {
+            answer(&mut chat.asks, &chat.always, allow, always);
+            show_next(&mut chat.app, &mut chat.asks, &chat.always);
+        }
+        app::Action::Models => {
+            chat.app
+                .entries
+                .push(Entry::Notice("looking for models…".into()));
+            chat.send(Job::ListModels);
+        }
+        app::Action::SwitchModel { id, save } => chat.send(Job::SwitchModel { id, save }),
+        app::Action::SetMode(mode, previous) => chat.send(Job::SetMode { mode, previous }),
+        app::Action::SetModeAndSend(mode, previous, prompt) => {
+            chat.send(Job::SetMode { mode, previous });
+            chat.prompt(prompt);
+        }
+        app::Action::Sessions => chat.send(Job::Sessions),
+        app::Action::Resume(id) => chat.send(Job::Resume(id)),
+        app::Action::Diff => chat.send(Job::Diff),
+        app::Action::NewChat(name) => return Control::New(name),
+        app::Action::SelectChat(i) => return Control::Select(i),
+        app::Action::NextChat(forward) => return Control::Next(forward),
+        app::Action::CloseChat => return Control::Close,
+        app::Action::Quit => return Control::Quit,
+    }
+    Control::Stay
+}
+
+/// Applies a report to its chat; may start a new chat (returned).
+fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) -> Option<Chat> {
+    let app = &mut chat.app;
+    match report {
+        Report::Event(event) => app.on_event(event),
+        Report::Finished(result) => {
+            app.finished(result);
+            chat.cancel = None;
+            chat.asks.clear();
+        }
+        Report::Note(text) => app.entries.push(Entry::Notice(text)),
+        Report::Failed(text) => app.entries.push(Entry::Error(text)),
+        Report::Models(list) => {
+            if matches!(app.entries.last(), Some(Entry::Notice(n)) if n == "looking for models…")
+            {
+                app.entries.pop();
+            }
+            app.open_models(list);
+        }
+        Report::Model(id) => app.status.model = id,
+        Report::Mode(mode) => {
+            app.entries
+                .push(Entry::Notice(format!("{mode} mode: {}", mode.describe())));
+        }
+        Report::ModeKept(mode) => app.status.mode = mode,
+        Report::Show(title, diff, text) => app.show(&title, diff, &text),
+        Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
+        Report::Resumed(entries, note) => {
+            app.entries = entries;
+            app.entries.push(Entry::Notice(note));
+            app.scroll = 0;
+        }
+        Report::Forked(result) => {
+            let approvals = chat.forking.take();
+            match (result, approvals) {
+                (Ok(forked), Some((approvals, name))) => {
+                    let (session, host) = *forked;
+                    let id = *next_id;
+                    *next_id += 1;
+                    let mut new_app = App::new(app::Status {
+                        tokens: 0,
+                        cost_usd: None,
+                        ..app.status.clone()
+                    });
+                    new_app.entries.push(Entry::Notice(
+                        "a new chat on the same workspace; only one chat changes files or runs commands at a time"
+                            .into(),
+                    ));
+                    let name = chat_name(id, name);
+                    return Some(Chat::start(
+                        id, name, new_app, session, approvals, host, inbox,
+                    ));
+                }
+                (Err(e), _) => app.entries.push(Entry::Error(e)),
+                (Ok(_), None) => {}
+            }
+        }
+        Report::JobDone => chat.waiting = chat.waiting.saturating_sub(1),
+    }
+    None
+}
+
+fn chat_name(id: u32, name: Option<String>) -> String {
+    name.unwrap_or_else(|| format!("chat {}", id + 1))
+}
+
+/// Runs the UI until the user quits or `input` ends (and the chats' work is done). Returns the active chat's
+/// app (its `tabs` list every chat).
 pub async fn run_app<B>(
     terminal: &mut Terminal<B>,
     input: impl Stream<Item = io::Result<Event>> + Unpin,
     session: Session,
-    mut approvals: Approvals,
+    approvals: Approvals,
     models: Option<Arc<dyn Host>>,
     mut app: App,
 ) -> io::Result<App>
@@ -490,142 +740,126 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut input = input;
-    let (jobs, job_rx) = mpsc::unbounded_channel();
     let (report_tx, mut reports) = mpsc::unbounded_channel();
-    let worker = tokio::spawn(worker(session, models, job_rx, report_tx));
-    let mut asks: VecDeque<Ask> = VecDeque::new();
-    let mut cancel: Option<CancellationToken> = None;
-    let mut input_open = true;
-    // Jobs other than prompts not yet done (undo, model switches): `input` ending waits for them too.
-    let mut waiting = 0usize;
-    if let Some(id) = app.resume.take() {
-        waiting += 1;
-        let _ = jobs.send(Job::Resume(id));
+    let (ask_tx, mut asks) = mpsc::unbounded_channel();
+    let inbox = Inbox {
+        reports: report_tx,
+        asks: ask_tx,
+    };
+    let resume = app.resume.take();
+    let mut chats = vec![Chat::start(
+        0,
+        chat_name(0, None),
+        app,
+        session,
+        approvals,
+        models,
+        &inbox,
+    )];
+    let mut next_id = 1u32;
+    let mut active = 0usize;
+    if let Some(id) = resume {
+        chats[0].send(Job::Resume(id));
     }
+    let mut input_open = true;
+    let mut stopped = Vec::new();
     loop {
+        let tabs: Vec<app::Tab> = chats.iter().map(Chat::tab).collect();
+        let shown = &mut chats[active].app;
+        shown.tabs = tabs;
+        shown.active_tab = active;
         terminal
-            .draw(|frame| ui::draw(frame, &mut app))
+            .draw(|frame| ui::draw(frame, shown))
             .map_err(io::Error::other)?;
-        if !input_open && !app.busy && waiting == 0 {
+        if !input_open && chats.iter().all(|c| !c.app.busy && c.waiting == 0) {
             break;
         }
-        tokio::select! {
+        let control = tokio::select! {
             event = input.next(), if input_open => match event {
-                Some(Ok(Event::Key(key))) => match app.handle_key(key) {
-                    app::Action::None => {}
-                    app::Action::Submit(prompt) => {
-                        let token = CancellationToken::new();
-                        cancel = Some(token.clone());
-                        let _ = jobs.send(Job::Prompt(prompt, token));
-                    }
-                    app::Action::Cancel => {
-                        if let Some(token) = &cancel {
-                            token.cancel();
-                        }
-                    }
-                    app::Action::Undo => {
-                        waiting += 1;
-                        let _ = jobs.send(Job::Undo);
-                    }
-                    app::Action::Clear => {
-                        waiting += 1;
-                        let _ = jobs.send(Job::Clear);
-                    }
-                    app::Action::Answer { allow, always } => {
-                        answer(&mut asks, &approvals.always, allow, always);
-                        show_next(&mut app, &mut asks, &approvals.always);
-                    }
-                    app::Action::Models => {
-                        app.entries.push(Entry::Notice("looking for models…".into()));
-                        waiting += 1;
-                        let _ = jobs.send(Job::ListModels);
-                    }
-                    app::Action::SwitchModel { id, save } => {
-                        waiting += 1;
-                        let _ = jobs.send(Job::SwitchModel { id, save });
-                    }
-                    app::Action::SetMode(mode, previous) => {
-                        waiting += 1;
-                        let _ = jobs.send(Job::SetMode { mode, previous });
-                    }
-                    app::Action::SetModeAndSend(mode, previous, prompt) => {
-                        waiting += 1;
-                        let _ = jobs.send(Job::SetMode { mode, previous });
-                        let token = CancellationToken::new();
-                        cancel = Some(token.clone());
-                        let _ = jobs.send(Job::Prompt(prompt, token));
-                    }
-                    app::Action::Sessions => {
-                        waiting += 1;
-                        let _ = jobs.send(Job::Sessions);
-                    }
-                    app::Action::Resume(id) => {
-                        waiting += 1;
-                        let _ = jobs.send(Job::Resume(id));
-                    }
-                    app::Action::Diff => {
-                        waiting += 1;
-                        let _ = jobs.send(Job::Diff);
-                    }
-                    app::Action::Quit => break,
-                },
-                Some(Ok(Event::Paste(text))) => app.paste(&text),
-                Some(Ok(_)) => {}
+                Some(Ok(Event::Key(key))) => {
+                    let action = chats[active].app.handle_key(key);
+                    dispatch(&mut chats[active], action)
+                }
+                Some(Ok(Event::Paste(text))) => {
+                    chats[active].app.paste(&text);
+                    Control::Stay
+                }
+                Some(Ok(_)) => Control::Stay,
                 Some(Err(e)) => return Err(e),
                 None => {
                     input_open = false;
-                    for ask in asks.drain(..) {
+                    chats.iter_mut().for_each(Chat::deny_all);
+                    Control::Stay
+                }
+            },
+            Some((id, report)) = reports.recv() => {
+                if let Some(i) = chats.iter().position(|c| c.id == id)
+                    && let Some(new) = on_report(&mut chats[i], report, &inbox, &mut next_id)
+                {
+                    chats.push(new);
+                    active = chats.len() - 1;
+                }
+                Control::Stay
+            }
+            Some((id, ask)) = asks.recv() => {
+                match chats.iter_mut().find(|c| c.id == id) {
+                    Some(chat) if input_open => {
+                        chat.asks.push_back(ask);
+                        show_next(&mut chat.app, &mut chat.asks, &chat.always);
+                    }
+                    _ => {
                         let _ = ask.reply.send(false);
                     }
-                    app.pending = None;
                 }
-            },
-            Some(report) = reports.recv() => match report {
-                Report::Event(event) => app.on_event(event),
-                Report::Finished(result) => {
-                    app.finished(result);
-                    cancel = None;
-                    asks.clear();
+                Control::Stay
+            }
+        };
+        match control {
+            Control::Stay => {}
+            Control::Quit => break,
+            Control::New(name) => {
+                let chat = &mut chats[active];
+                if chat.forking.is_none() {
+                    let (approver, inbox) = crate::approvals();
+                    chat.forking = Some((inbox, name));
+                    chat.send(Job::Fork(approver));
                 }
-                Report::Note(text) => app.entries.push(Entry::Notice(text)),
-                Report::Failed(text) => app.entries.push(Entry::Error(text)),
-                Report::Models(list) => {
-                    if matches!(app.entries.last(), Some(Entry::Notice(n)) if n == "looking for models…") {
-                        app.entries.pop();
-                    }
-                    app.open_models(list);
-                }
-                Report::Model(id) => app.status.model = id,
-                Report::Mode(mode) => {
-                    app.entries.push(Entry::Notice(format!("{mode} mode: {}", mode.describe())));
-                }
-                Report::ModeKept(mode) => app.status.mode = mode,
-                Report::Show(title, diff, text) => app.show(&title, diff, &text),
-                Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
-                Report::Resumed(entries, note) => {
-                    app.entries = entries;
-                    app.entries.push(Entry::Notice(note));
-                    app.scroll = 0;
-                }
-                Report::JobDone => waiting = waiting.saturating_sub(1),
-            },
-            Some(ask) = approvals.asks.recv() => {
-                if input_open {
-                    asks.push_back(ask);
-                    show_next(&mut app, &mut asks, &approvals.always);
+            }
+            Control::Select(i) if i < chats.len() => active = i,
+            Control::Select(_) => {}
+            Control::Next(forward) => {
+                let n = chats.len();
+                active = if forward {
+                    (active + 1) % n
                 } else {
-                    let _ = ask.reply.send(false);
+                    (active + n - 1) % n
+                };
+            }
+            Control::Close => {
+                if chats.len() == 1 {
+                    chats[0]
+                        .app
+                        .entries
+                        .push(Entry::Notice("this is the only chat; /quit exits".into()));
+                } else {
+                    stopped.push(chats.remove(active).stop());
+                    active = active.min(chats.len() - 1);
                 }
             }
         }
     }
-    if let Some(token) = &cancel {
-        token.cancel();
+    let mut workers = stopped;
+    let mut shown = None;
+    for (i, mut chat) in chats.into_iter().enumerate() {
+        let app = std::mem::take(&mut chat.app);
+        if i == active {
+            shown = Some(app);
+        }
+        workers.push(chat.stop());
     }
-    drop(jobs);
-    // Let a cancelled prompt wind down, so the session (and its MCP servers) closes cleanly.
-    let _ = tokio::time::timeout(Duration::from_secs(3), worker).await;
-    Ok(app)
+    // Let cancelled prompts wind down, so the sessions (and their MCP servers) close cleanly.
+    let _ = tokio::time::timeout(Duration::from_secs(3), future::join_all(workers)).await;
+    Ok(shown.unwrap_or_default())
 }
 
 /// Answers the approval on screen.

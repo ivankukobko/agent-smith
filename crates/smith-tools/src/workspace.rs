@@ -49,6 +49,20 @@ impl Workspace {
         })
     }
 
+    /// Another handle on the same workspace (root, rules, checkpoints, editor) with its own record of which files
+    /// it has read, for a second session working alongside this one.
+    pub fn sibling(&self) -> io::Result<Self> {
+        Ok(Self {
+            root: self.root.clone(),
+            dir: self.dir.try_clone()?,
+            guard: self.guard.clone(),
+            seen: Mutex::new(HashMap::new()),
+            checkpoints: self.checkpoints.clone(),
+            recorder: Mutex::new(None),
+            editor: self.editor.clone(),
+        })
+    }
+
     /// Reads and writes files through `editor` where it can (see [`Editor`]). Must be called inside a Tokio
     /// runtime, which runs the editor's requests; outside one, the editor is not used.
     #[must_use]

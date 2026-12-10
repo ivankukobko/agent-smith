@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::Value;
 use smith_config::{ApprovalMode, Limits};
-use smith_policy::{Decision, Policy};
+use smith_policy::{Decision, Policy, ToolKind};
 use smith_providers::{
     ChatRequest, ContentBlock, FinishReason, LlmProvider, Message, Role, StreamEvent, ToolDef,
     Usage,
@@ -75,6 +75,18 @@ pub struct Session {
     tool_calls: u64,
     budget: Option<ContextBudget>,
     audit: Option<Arc<AuditLog>>,
+    /// Shared by sibling sessions (chats on one workspace): a prompt takes it before its first call that can
+    /// change the workspace and keeps it to the end, so only one chat changes files or runs commands at a time.
+    edit_lock: Arc<tokio::sync::Mutex<()>>,
+    edit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Whether calls of this kind can change the workspace (and so take the edit lock).
+fn changes_workspace(kind: ToolKind) -> bool {
+    matches!(
+        kind,
+        ToolKind::Edit | ToolKind::Execute | ToolKind::External
+    )
 }
 
 impl Session {
@@ -103,7 +115,35 @@ impl Session {
             tool_calls: 0,
             budget,
             audit: None,
+            edit_lock: Arc::default(),
+            edit_guard: None,
         }
+    }
+
+    /// Another session on the same workspace, for a second chat: same model, tools, policy, audit log and
+    /// checkpoints, an empty conversation, and its own record of which files it has read. The two share the
+    /// edit lock, so their changes to the workspace take turns.
+    pub fn sibling(&self, approver: Arc<dyn Approver>) -> std::io::Result<Self> {
+        Ok(Self {
+            provider: self.provider.clone(),
+            tools: self.tools.clone(),
+            deferred: self.deferred.clone(),
+            loaded: self.loaded.clone(),
+            workspace: Arc::new(self.workspace.sibling()?),
+            policy: self.policy.clone(),
+            approver,
+            config: self.config.clone(),
+            messages: Vec::new(),
+            usage: Usage::default(),
+            tool_calls: 0,
+            budget: self
+                .config
+                .context_window
+                .map(|w| ContextBudget::new(w, self.config.max_output_tokens)),
+            audit: self.audit.clone(),
+            edit_lock: self.edit_lock.clone(),
+            edit_guard: None,
+        })
     }
 
     /// Records every tool call's decision and outcome in `log`. A call whose decision can't be recorded
@@ -217,6 +257,17 @@ impl Session {
     /// running tool, records what happened in the history and returns [`StopReason::Cancelled`], so the session
     /// can take another prompt. A dropped future can leave a tool call without its result in the history.
     pub async fn run(
+        &mut self,
+        prompt: &str,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<TurnReport, CoreError> {
+        let result = self.run_prompt(prompt, on_event, cancel).await;
+        self.edit_guard = None;
+        result
+    }
+
+    async fn run_prompt(
         &mut self,
         prompt: &str,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
@@ -444,6 +495,28 @@ impl Session {
                         locations: self.locations(&summary.paths),
                         preview: preview.clone(),
                     });
+                    let needs_lock = self
+                        .find_tool(&name)
+                        .is_some_and(|tool| changes_workspace(tool.kind()));
+                    if needs_lock && self.edit_guard.is_none() {
+                        let lock = self.edit_lock.clone();
+                        self.edit_guard = match lock.clone().try_lock_owned() {
+                            Ok(guard) => Some(guard),
+                            Err(_) => {
+                                on_event(AgentEvent::Notice {
+                                    message:
+                                        "waiting for another chat to finish changing the workspace"
+                                            .into(),
+                                });
+                                // Cancelled while waiting: the call below sees it and stops.
+                                tokio::select! {
+                                    biased;
+                                    () = cancel.cancelled() => None,
+                                    guard = lock.lock_owned() => Some(guard),
+                                }
+                            }
+                        };
+                    }
                     let executed = tokio::select! {
                         biased;
                         () = cancel.cancelled() => None,

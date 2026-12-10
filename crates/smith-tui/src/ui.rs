@@ -15,7 +15,13 @@ use crate::viewer::{LineKind, Viewer, diff_kind};
 const MAX_INPUT_ROWS: u16 = 10;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let area = frame.area();
+    let mut area = frame.area();
+    if app.tabs.len() > 1 {
+        let [tabs, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+        draw_tabs(frame, app, tabs);
+        area = rest;
+    }
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
     let input_rows = wrap_hard(&app.input, inner_width)
         .len()
@@ -273,6 +279,29 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::new().fg(Color::Yellow));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// The chats, one per tab: number, name, and whether each is working (●) or waiting for an approval (?).
+fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
+    let mut spans = Vec::new();
+    for (i, tab) in app.tabs.iter().enumerate() {
+        let mark = if tab.asking {
+            " ?"
+        } else if tab.busy {
+            " ●"
+        } else {
+            ""
+        };
+        let label = format!(" {} {}{mark} ", i + 1, printable(&tab.name));
+        spans.push(if i == app.active_tab {
+            Span::styled(label, Style::new().fg(Color::Black).bg(Color::Cyan).bold())
+        } else if tab.asking {
+            Span::styled(label, Style::new().fg(Color::Yellow))
+        } else {
+            Span::styled(label, Style::new().fg(Color::DarkGray))
+        });
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// Diff lines shown under an edit in the transcript; Ctrl+O shows the rest.
