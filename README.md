@@ -151,10 +151,13 @@ Edits show their diff in the transcript too.
 | Ctrl+C | cancel the running prompt; when idle, clear the input, then quit |
 | Shift+Tab | switch mode: ask → auto-edit → auto → plan |
 | Up / Down | earlier prompts |
-| PageUp / PageDown | scroll the transcript |
+| PageUp / PageDown, Shift+↑ / ↓, mouse wheel | scroll the transcript (on a Mac without PageUp: Fn+↑ in iTerm2, Shift+Fn+↑ in Terminal.app) |
 | Ctrl+O | the latest tool call in full: its diff and whole output (Esc closes) |
 | Ctrl+N | open another chat on the same workspace |
 | Alt+1…9, Alt+← / → | switch chats (or `/chat <n>`, for terminals where Option isn't Meta) |
+
+smith takes the mouse for wheel scrolling, so to select text hold Option while dragging (iTerm2), Fn
+(Terminal.app) or Shift (most other terminals).
 
 **Plan mode** (Shift+Tab, or `/mode plan`): the agent only reads, then ends its answer with a numbered plan.
 When it finishes, smith asks whether to carry the plan out, in auto-edit or ask mode, or to keep planning.

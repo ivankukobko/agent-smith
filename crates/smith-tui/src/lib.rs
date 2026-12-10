@@ -13,7 +13,10 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, MouseEventKind,
+};
 use futures_util::future::{self, BoxFuture};
 use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
@@ -117,6 +120,9 @@ pub fn transcript(session: &Session) -> Vec<Entry> {
     }
     entries
 }
+
+/// Lines one wheel step scrolls.
+const WHEEL_LINES: isize = 3;
 
 /// Files listed for `@` completion at most.
 const MAX_LISTED_FILES: usize = 50_000;
@@ -505,7 +511,9 @@ impl Tui {
             .enable_all()
             .build()?;
         let terminal = ratatui::try_init()?;
-        let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste);
+        // The mouse is captured for wheel scrolling; selecting text then takes Option-drag (iTerm2), Fn-drag
+        // (Terminal.app) or Shift-drag (most others).
+        let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture);
         Ok(Self {
             runtime,
             terminal,
@@ -570,7 +578,7 @@ impl Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
-        let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
+        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         let _ = ratatui::try_restore();
     }
 }
@@ -899,6 +907,14 @@ where
                 }
                 Some(Ok(Event::Paste(text))) => {
                     chats[active].app.paste(&text);
+                    Control::Stay
+                }
+                Some(Ok(Event::Mouse(mouse))) => {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => chats[active].app.scroll_lines(WHEEL_LINES),
+                        MouseEventKind::ScrollDown => chats[active].app.scroll_lines(-WHEEL_LINES),
+                        _ => {}
+                    }
                     Control::Stay
                 }
                 Some(Ok(_)) => Control::Stay,

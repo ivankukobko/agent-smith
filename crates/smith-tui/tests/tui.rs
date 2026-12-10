@@ -606,3 +606,47 @@ async fn the_status_line_keeps_the_numbers() {
     );
     assert!(last.contains("smith · fake/m"), "{last}");
 }
+
+/// The mouse wheel scrolls the transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wheel_scrolls_the_transcript() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).expect("terminal");
+    let mut app = App::new(Status::default());
+    for i in 0..30 {
+        app.entries.push(Entry::Notice(format!("line {i}")));
+    }
+    let wheel = |kind| {
+        Ok(Event::Mouse(MouseEvent {
+            kind,
+            column: 5,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
+    let input = vec![
+        wheel(MouseEventKind::ScrollUp),
+        wheel(MouseEventKind::ScrollUp),
+        wheel(MouseEventKind::ScrollDown),
+        wheel(MouseEventKind::Moved),
+    ];
+    let app = run_app(
+        &mut terminal,
+        stream::iter(input),
+        session,
+        inbox,
+        None,
+        app,
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.scroll, 3);
+    assert!(
+        screen(&terminal).contains("line 26"),
+        "{}",
+        screen(&terminal)
+    );
+}

@@ -233,7 +233,8 @@ pub struct App {
 const PLAN_GO: &str = "Go ahead: carry out the plan.";
 
 pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
-quits · PageUp/PageDown scroll · Up/Down recall earlier prompts\n\
+quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Option- or Shift-drag) · Up/Down recall \
+earlier prompts\n\
 Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
 in your shell and shows the model its output\n\
 /mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /new (or /clear) starts \
@@ -407,6 +408,14 @@ impl App {
             }
             KeyCode::Char('d') if ctrl && self.input.is_empty() && !self.busy => Action::Quit,
             KeyCode::BackTab => self.change_mode(self.status.mode.next()),
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.scroll_lines(1);
+                Action::None
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.scroll_lines(-1);
+                Action::None
+            }
             KeyCode::Char('o') if ctrl => {
                 self.open_last_tool();
                 Action::None
@@ -480,6 +489,31 @@ impl App {
                 Action::None
             }
             _ => Action::None,
+        }
+    }
+
+    /// Scrolls up (positive) or down by `lines`: the viewer when it's open, the picker's selection when that is,
+    /// else the transcript.
+    pub fn scroll_lines(&mut self, lines: isize) {
+        let up = lines > 0;
+        let n = lines.unsigned_abs();
+        if let Some(viewer) = &mut self.viewer {
+            viewer.scroll = if up {
+                viewer.scroll.saturating_sub(n)
+            } else {
+                viewer.scroll.saturating_add(n)
+            };
+        } else if let Some(picker) = &mut self.picker {
+            let last = picker.choices.len().saturating_sub(1);
+            picker.selected = if up {
+                picker.selected.saturating_sub(1)
+            } else {
+                (picker.selected + 1).min(last)
+            };
+        } else if up {
+            self.scroll = self.scroll.saturating_add(n);
+        } else {
+            self.scroll = self.scroll.saturating_sub(n);
         }
     }
 
@@ -1129,6 +1163,26 @@ mod tests {
             app.handle_key(key(KeyCode::Enter)),
             Action::Submit("look at @docs/api.md and @sr".into())
         );
+    }
+
+    #[test]
+    fn shift_arrows_and_the_wheel_scroll() {
+        let mut app = App::default();
+        typed(&mut app, "draft");
+        let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
+        app.handle_key(shift(KeyCode::Up));
+        app.handle_key(shift(KeyCode::Up));
+        assert_eq!(app.scroll, 2);
+        assert_eq!(app.input, "draft", "not history recall");
+        app.handle_key(shift(KeyCode::Down));
+        assert_eq!(app.scroll, 1);
+        app.scroll_lines(-5);
+        assert_eq!(app.scroll, 0);
+        // With the viewer open, the wheel moves it instead.
+        app.show("t", false, "a\nb\nc");
+        app.scroll_lines(-3);
+        assert_eq!(app.viewer.as_ref().map(|v| v.scroll), Some(3));
+        assert_eq!(app.scroll, 0);
     }
 
     #[test]
