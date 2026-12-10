@@ -126,6 +126,9 @@ impl Printer {
                 self.status(&format!("  ✗ {first}"));
             }
             AgentEvent::Notice { message } => self.status(&format!("! {message}")),
+            AgentEvent::Todos { items } => {
+                self.status(&format!("to-do: {}", smith_core::todo_progress(items)));
+            }
             AgentEvent::ReasoningDelta { .. } => {
                 if !self.thinking {
                     self.thinking = true;

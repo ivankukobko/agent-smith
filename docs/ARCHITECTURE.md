@@ -204,7 +204,11 @@ Rules that hold the shape together:
      typed, and its checkpoints; saved with the conversation). `Session::rewind` truncates the conversation
      and/or undoes those checkpoints newest first, under the edit lock; marks a conversation-only rewind
      drops hand their checkpoints to the prompt before, so earlier rewinds still reach those changes.
-  9. Next: a to-do panel, custom commands from `.agent-smith/commands/*.md`.
+  9. *(done)* To-do list. `todo_write` (a `Read`-kind tool, so never asks) only checks and acknowledges the
+     list; the list is the latest call in the conversation (`Session::todos`), so resume, rewind and new chats
+     need no other state. The session emits `AgentEvent::Todos` after a successful call: the TUI shows it in
+     the side panel, ACP sends a `plan` update, `smith exec` a status line.
+  10. Next: custom commands from `.agent-smith/commands/*.md`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

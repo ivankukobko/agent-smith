@@ -234,6 +234,8 @@ pub struct App {
     pub session_ids: Vec<String>,
     /// The prompts `/rewind` offers, newest first.
     pub rewind_points: Vec<smith_core::RewindPoint>,
+    /// The model's to-do list in this chat, newest version.
+    pub todos: Vec<smith_core::Todo>,
     /// A saved conversation to resume as the app starts.
     pub resume: Option<String>,
     /// All the chats, for the tab bar (shown with more than one), and which one this is.
@@ -1178,6 +1180,7 @@ impl App {
                 }
             }
             AgentEvent::Notice { message } => self.entries.push(Entry::Notice(message)),
+            AgentEvent::Todos { items } => self.todos = items,
         }
     }
 

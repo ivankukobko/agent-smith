@@ -514,8 +514,13 @@ pub fn lines(
         None => out.push(Line::from(Span::styled("reading…", dim))),
     }
 
-    // Chats first: what to switch to. Saved conversations fill what room is left.
-    let mut top: Vec<(Line<'static>, Option<Target>)> = vec![(heading("Chats"), None)];
+    // The to-do list first, when there is one: what the agent is doing. Then the chats, to switch to; saved
+    // conversations fill what room is left.
+    let mut top: Vec<(Line<'static>, Option<Target>)> = todo_lines(&app.todos, width, heading)
+        .into_iter()
+        .map(|line| (line, None))
+        .collect();
+    top.push((heading("Chats"), None));
     for (i, tab) in app.tabs.iter().enumerate() {
         let mark = if tab.asking {
             " ?"
@@ -574,6 +579,65 @@ pub fn lines(
     lines.extend(out);
     let (out, targets) = (lines, targets);
     (out, targets)
+}
+
+/// At most this many to-do rows; finished items fold into one line first.
+const TODO_ROWS: usize = 10;
+
+/// The "To-do" section: a heading with the progress, then the items. Empty without a list.
+fn todo_lines(
+    todos: &[smith_core::Todo],
+    width: usize,
+    heading: impl Fn(&str) -> Line<'static>,
+) -> Vec<Line<'static>> {
+    use smith_core::TodoStatus;
+    if todos.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![heading(&format!(
+        "To-do · {}",
+        smith_core::todo_progress(todos)
+    ))];
+    let item = |t: &smith_core::Todo| {
+        let (mark, style) = match t.status {
+            TodoStatus::Completed => ("✓ ", Style::new().fg(Color::DarkGray)),
+            TodoStatus::InProgress => ("▶ ", Style::new().fg(Color::Yellow).bold()),
+            TodoStatus::Pending => ("○ ", Style::new()),
+        };
+        let text = truncate(&printable(&t.content), width.saturating_sub(2));
+        Line::from(vec![Span::styled(mark, style), Span::styled(text, style)])
+    };
+    // Too long: fold the finished items that come before the first unfinished one.
+    let leading_done = if todos.len() > TODO_ROWS {
+        todos
+            .iter()
+            .take_while(|t| t.status == TodoStatus::Completed)
+            .count()
+    } else {
+        0
+    };
+    if leading_done > 0 {
+        out.push(Line::from(Span::styled(
+            format!("✓ {leading_done} done"),
+            Style::new().fg(Color::DarkGray),
+        )));
+    }
+    let rest = &todos[leading_done..];
+    let room = TODO_ROWS.saturating_sub(usize::from(leading_done > 0));
+    let shown = if rest.len() > room {
+        room - 1
+    } else {
+        rest.len()
+    };
+    out.extend(rest[..shown].iter().map(item));
+    if shown < rest.len() {
+        out.push(Line::from(Span::styled(
+            format!("… {} more", rest.len() - shown),
+            Style::new().fg(Color::DarkGray),
+        )));
+    }
+    out.push(Line::default());
+    out
 }
 
 /// Where the panel's text goes in `area`: right of its rule, with a space.
@@ -762,6 +826,58 @@ mod tests {
             updated,
             prompts: 1,
         }
+    }
+
+    #[test]
+    fn the_to_do_list_comes_first_and_folds_when_long() {
+        use smith_core::{Todo, TodoStatus};
+        let todo = |content: &str, status| Todo {
+            content: content.into(),
+            status,
+        };
+        let mut app = App::new(Status::default());
+        app.todos = vec![
+            todo("read the code", TodoStatus::Completed),
+            todo("fix the parser", TodoStatus::InProgress),
+            todo("run the tests", TodoStatus::Pending),
+        ];
+        let (lines, targets) = lines(&app, &Panel::default(), 33, 60, 0);
+        let shown = text(&lines);
+        assert_eq!(
+            &shown[..6],
+            [
+                "To-do · 1/3 done",
+                "✓ read the code",
+                "▶ fix the parser",
+                "○ run the tests",
+                "",
+                "Chats"
+            ]
+        );
+        assert_eq!(targets.len(), lines.len());
+
+        // 15 items, 5 finished: those fold into one line, the rest show until the room runs out.
+        app.todos = (0..15)
+            .map(|i| {
+                let status = if i < 5 {
+                    TodoStatus::Completed
+                } else {
+                    TodoStatus::Pending
+                };
+                todo(&format!("step {i}"), status)
+            })
+            .collect();
+        let shown = text(&lines_of(&app));
+        assert_eq!(shown[0], "To-do · 5/15 done");
+        assert_eq!(shown[1], "✓ 5 done");
+        assert_eq!(shown[2], "○ step 5");
+        assert_eq!(shown[9], "○ step 12");
+        assert_eq!(shown[10], "… 2 more");
+        assert_eq!(shown[11], "");
+    }
+
+    fn lines_of(app: &App) -> Vec<Line<'static>> {
+        lines(app, &Panel::default(), 33, 60, 0).0
     }
 
     #[test]

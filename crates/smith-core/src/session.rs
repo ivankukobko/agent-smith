@@ -249,6 +249,22 @@ impl Session {
         self.policy.approval()
     }
 
+    /// The model's to-do list: from its latest `todo_write` call in this conversation, so it follows resuming
+    /// and rewinding. Empty when it hasn't made one.
+    pub fn todos(&self) -> Vec<smith_tools::Todo> {
+        self.messages
+            .iter()
+            .rev()
+            .flat_map(|m| m.content.iter().rev())
+            .find_map(|block| match block {
+                ContentBlock::ToolUse { name, input, .. } if name == smith_tools::TODO_TOOL => {
+                    smith_tools::parse_todos(input).ok()
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
     /// Sets how hard the model thinks from the next request on; `None` goes back to the model's default.
     pub fn set_effort(&mut self, effort: Option<smith_config::Effort>) {
         self.config.effort = effort;
@@ -757,6 +773,12 @@ impl Session {
                         is_error,
                         output: clip_chars(&output, EVENT_OUTPUT_CHARS),
                     });
+                    if name == smith_tools::TODO_TOOL
+                        && !is_error
+                        && let Ok(items) = smith_tools::parse_todos(&input)
+                    {
+                        on_event(AgentEvent::Todos { items });
+                    }
                     (output, is_error)
                 };
                 results.push(ContentBlock::ToolResult {

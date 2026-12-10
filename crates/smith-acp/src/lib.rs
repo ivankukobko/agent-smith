@@ -492,6 +492,19 @@ impl Updates<'_> {
                 ))
             }
             AgentEvent::Notice { message } => return self.notice(&message),
+            AgentEvent::Todos { items } => acp::SessionUpdate::Plan(acp::Plan::new(
+                items
+                    .into_iter()
+                    .map(|t| {
+                        let status = match t.status {
+                            smith_core::TodoStatus::Pending => acp::PlanEntryStatus::Pending,
+                            smith_core::TodoStatus::InProgress => acp::PlanEntryStatus::InProgress,
+                            smith_core::TodoStatus::Completed => acp::PlanEntryStatus::Completed,
+                        };
+                        acp::PlanEntry::new(t.content, acp::PlanEntryPriority::Medium, status)
+                    })
+                    .collect(),
+            )),
             AgentEvent::TurnStarted { .. } | AgentEvent::Usage { .. } => return,
         };
         self.send(update);

@@ -909,3 +909,53 @@ async fn effort_reaches_the_next_request() {
         screen(&terminal)
     );
 }
+
+/// The model's to-do list shows in the status line while the panel is hidden, and in the panel after F2.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_to_do_list_shows_in_the_status_line_and_the_panel() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "t",
+            "todo_write",
+            json!({"todos": [
+                {"content": "read the code", "status": "completed"},
+                {"content": "fix the parser", "status": "in_progress"},
+            ]}),
+        ),
+        Step::text("on it"),
+    ]));
+    let mut tools = smith_tools::read_only_tools();
+    tools.push(Arc::new(smith_tools::TodoWrite));
+    let session = session_with(tmp.path(), provider, approver, tools);
+    let mut terminal = Terminal::new(TestBackend::new(130, 24)).expect("terminal");
+    let f2 = || -> io::Result<Event> {
+        Ok(Event::Key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)))
+    };
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (keys("plan it"), 0),
+        (Vec::new(), 400),
+        (vec![f2()], 0),
+        (Vec::new(), 300),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.todos.len(), 2);
+    let shown = screen(&terminal);
+    assert!(shown.contains("To-do · 1/2 done"), "{shown}");
+    assert!(shown.contains("▶ fix the parser"), "{shown}");
+    assert!(!shown.contains("to-do 1/2"), "not twice: {shown}");
+}

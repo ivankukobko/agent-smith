@@ -330,6 +330,7 @@ enum Report {
     /// A conversation was resumed: its transcript, and what to say about it.
     Resumed(Vec<Entry>, String),
     RewindPoints(Vec<smith_core::RewindPoint>),
+    Todos(Vec<smith_core::Todo>),
     /// The conversation now (when it went back), whether files went back, and what happened.
     Rewound(Result<(Option<Vec<Entry>>, bool, smith_core::Rewound), String>),
     /// A `!command` finished.
@@ -527,6 +528,8 @@ async fn worker(
         }
         // Model and mode changes reach new chats opened from here on.
         *template.lock().unwrap_or_else(PoisonError::into_inner) = session.template();
+        // The to-do list follows the conversation: resumed, rewound or cleared.
+        let _ = out.send(Report::Todos(session.todos()));
         if !prompt {
             let _ = out.send(Report::JobDone);
         }
@@ -997,6 +1000,7 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
         Report::Show(title, diff, text) => app.show(&title, diff, &text),
         Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
         Report::RewindPoints(points) => app.open_rewind(points),
+        Report::Todos(items) => app.todos = items,
         Report::Rewound(Ok((entries, files, rewound))) => app.rewound(entries, files, &rewound),
         Report::Rewound(Err(e)) => app.entries.push(Entry::Error(format!("can't rewind: {e}"))),
         Report::Resumed(entries, note) => {

@@ -15,7 +15,8 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 
 > **Status: Phase 3 (acting safely), in progress.** `smith exec` works on a codebase from the command line, and
 > `smith acp` serves the same agent to editors (Zed, Neovim's CodeCompanion, …) over the Agent Client Protocol.
-> Tools: `read_file`, `glob`, `grep`, `edit_file` / `write_file` with checkpoints and `smith undo`, and `shell`;
+> Tools: `read_file`, `glob`, `grep`, `edit_file` / `write_file` with checkpoints and `smith undo`, `shell`, and
+> `todo_write` for the model's to-do list;
 > works with any OpenAI-compatible or Anthropic model, under enforced limits. Commands and local MCP servers
 > run in an OS sandbox on Linux and macOS; remote MCP servers work over HTTP with OAuth. Run `smith` on its own for the terminal UI. See the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -179,7 +180,10 @@ the prompt returns to the input to edit and send again); `/new` (or `/clear`) st
 `/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
 
-**The side panel** (F2 or `/panel`, in windows at least 100 columns wide) lists the chats (● working, ? waiting
+**The side panel** (F2 or `/panel`, in windows at least 100 columns wide) starts with the model's to-do list
+when it keeps one for multi-step work (▶ in progress, ○ to do, ✓ done; with the panel hidden, the status line
+shows "to-do 2/5 done"). The list belongs to the chat's conversation: each chat has its own, and resuming or
+rewinding a conversation brings back its list. Editors get it as an ACP plan. Then the panel lists the chats (● working, ? waiting
 for you) and this workspace's recent saved conversations: click a chat to switch to it, or a saved one to
 open it in a new chat. A conversation is only ever open in one chat; `/resume` of one that's open switches to
 that chat. Below that it shows the model and how fast it

@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub use smith_tools::Activity;
+pub use smith_tools::{Activity, Todo, TodoStatus, todo_progress};
 pub use tokio_util::sync::CancellationToken;
 
 use futures_util::future::BoxFuture;
@@ -96,6 +96,10 @@ pub enum AgentEvent {
     },
     Notice {
         message: String,
+    },
+    /// The model changed its to-do list (`todo_write`): the whole list, which replaces the previous one.
+    Todos {
+        items: Vec<Todo>,
     },
 }
 

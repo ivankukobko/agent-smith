@@ -1,4 +1,5 @@
-//! Built-in tools: `read_file`, `glob`, `grep`, the editing tools `write_file` and `edit_file`, and `shell`.
+//! Built-in tools: `read_file`, `glob`, `grep`, the editing tools `write_file` and `edit_file`, `shell`, and
+//! `todo_write` for the model's to-do list.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ mod editor;
 mod read;
 mod search;
 mod shell;
+mod todo;
 mod workspace;
 
 pub use audit::{AuditEntry, AuditEvent, AuditLog, error_head};
@@ -28,6 +30,7 @@ pub use editor::{Editor, TerminalCommand, TerminalOutput};
 pub use read::ReadFile;
 pub use search::{GlobTool, GrepTool};
 pub use shell::{Shell, command_action, command_env, kill_process_tree};
+pub use todo::{TODO_TOOL, Todo, TodoStatus, TodoWrite, parse_todos, todo_progress};
 pub use workspace::{MAX_FILE_BYTES, Workspace};
 
 /// Errors are returned to the model as the tool result, so their text should help it recover.
@@ -149,6 +152,7 @@ pub fn default_tools(sandbox: Option<Arc<smith_sandbox::Sandbox>>) -> Vec<Arc<dy
     tools.push(Arc::new(WriteFile));
     tools.push(Arc::new(EditFile));
     tools.push(Arc::new(Shell::detect(sandbox)));
+    tools.push(Arc::new(TodoWrite));
     tools
 }
 

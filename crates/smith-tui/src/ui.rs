@@ -45,7 +45,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, panel: &Panel) {
         draw_tabs(frame, app, tabs);
         area = rest;
     }
-    if let Some((main, side)) = split_panel(area, panel) {
+    let side_panel = split_panel(area, panel);
+    if let Some((main, side)) = side_panel {
         crate::panel::draw(frame, side, app, panel);
         area = main;
     }
@@ -62,7 +63,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, panel: &Panel) {
     .areas(area);
     draw_transcript(frame, app, transcript);
     draw_input(frame, app, input);
-    draw_status(frame, app, status);
+    draw_status(frame, app, status, side_panel.is_none());
     if let Some(completion) = &app.completion {
         draw_completion(frame, completion, app.files.is_none(), input, transcript);
     }
@@ -218,7 +219,8 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+/// `todos`: show the to-do progress (the panel, which lists it, is hidden).
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, todos: bool) {
     let s = &app.status;
     // Right: the numbers, which matter most while working; left: model, mode, root, cut to fit.
     let mut right: Vec<Span<'static>> = Vec::new();
@@ -230,6 +232,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     };
     if app.scroll > 0 {
         add(Span::raw(format!("↑{} lines (PageDown)", app.scroll)).dark_gray());
+    }
+    if todos
+        && app
+            .todos
+            .iter()
+            .any(|t| t.status != smith_core::TodoStatus::Completed)
+    {
+        add(Span::raw(format!("to-do {}", smith_core::todo_progress(&app.todos))).dark_gray());
     }
     match s.context {
         Some((used, Some(window))) if window > 0 => {
@@ -752,6 +762,43 @@ fn cursor_at(text: &str, cursor: usize, width: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_line_counts_the_to_do_list_while_the_panel_is_hidden() {
+        use smith_core::{Todo, TodoStatus};
+        let mut app = App::new(crate::app::Status::default());
+        app.todos = vec![
+            Todo {
+                content: "a".into(),
+                status: TodoStatus::Completed,
+            },
+            Todo {
+                content: "b".into(),
+                status: TodoStatus::Pending,
+            },
+        ];
+        let status_row = |app: &mut App, panel: &Panel| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10))
+                .expect("terminal");
+            terminal.draw(|f| draw(f, app, panel)).expect("draw");
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, buffer.area.height - 1)].symbol().to_owned())
+                .collect::<String>()
+        };
+        assert!(status_row(&mut app, &Panel::default()).contains("to-do 1/2 done"));
+        let mut shown = Panel::default();
+        shown.shown = true;
+        assert!(
+            !status_row(&mut app, &shown).contains("to-do"),
+            "the panel lists it"
+        );
+        app.todos[1].status = TodoStatus::Completed;
+        assert!(
+            !status_row(&mut app, &Panel::default()).contains("to-do"),
+            "all done"
+        );
+    }
 
     #[test]
     fn clicks_find_their_tab() {

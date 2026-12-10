@@ -1169,3 +1169,44 @@ async fn rewind_puts_back_the_conversation_and_the_files() {
     assert!(s.messages().is_empty() && s.prompt_marks().is_empty());
     assert!(s.rewind(0, true, true).is_err());
 }
+
+/// `todo_write` reports the list as an event, and the session finds the latest list in the conversation, so
+/// rewinding brings the earlier one back.
+#[tokio::test]
+async fn the_to_do_list_follows_the_conversation() {
+    let fx = fixture(ApprovalMode::Ask);
+    let list = |second: &str| {
+        json!({"todos": [
+            {"content": "look", "status": "completed"},
+            {"content": "fix", "status": second},
+        ]})
+    };
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("1", "todo_write", list("in_progress")),
+        Step::text("working"),
+        Step::tool("2", "todo_write", list("completed")),
+        Step::text("done"),
+    ]));
+    let mut s = session_with(
+        &fx,
+        provider,
+        Limits::default(),
+        vec![Arc::new(smith_tools::TodoWrite)],
+        Arc::new(DenyApprovals),
+        None,
+    );
+    assert!(s.todos().is_empty());
+    let (_, events) = run(&mut s, "start").await;
+    let items = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Todos { items } => Some(items.clone()),
+            _ => None,
+        })
+        .expect("a todos event, without asking for approval");
+    assert_eq!(items[1].status, smith_core::TodoStatus::InProgress);
+    run(&mut s, "go on").await;
+    assert_eq!(smith_core::todo_progress(&s.todos()), "2/2 done");
+    s.rewind(1, true, false).expect("rewind");
+    assert_eq!(smith_core::todo_progress(&s.todos()), "1/2 done");
+}
