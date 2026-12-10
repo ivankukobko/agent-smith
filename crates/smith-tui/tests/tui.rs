@@ -524,3 +524,85 @@ async fn a_second_chat_has_its_own_transcript() {
         "{shown}"
     );
 }
+
+/// `!command` output and `@file` contents reach the model with the next prompt, which was queued while the
+/// command ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_output_and_mentioned_files_reach_the_model() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("seen")]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let mut input = keys("!echo hi");
+    input.extend(keys("what does @README.md say?"));
+    let app = run_app(
+        &mut terminal,
+        stream::iter(input),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert!(
+        app.entries.iter().any(
+            |e| matches!(e, Entry::Tool { title, state: ToolState::Done, preview, .. }
+            if title == "! echo hi" && preview.contains("hi"))
+        ),
+        "{:#?}",
+        app.entries
+    );
+    assert!(
+        app.entries
+            .contains(&Entry::User("what does @README.md say?".into()))
+    );
+    assert!(
+        app.entries
+            .contains(&Entry::Notice("attached README.md (1 lines)".into()))
+    );
+    let requests = provider.requests();
+    let sent = requests[0].messages.last().expect("message").text();
+    assert!(
+        sent.contains("I ran this command in the workspace myself (exit code 0):\n$ echo hi"),
+        "{sent}"
+    );
+    assert!(
+        sent.contains("<file path=\"README.md\">\nThe answer is 42.\n</file>"),
+        "{sent}"
+    );
+}
+
+/// The context gauge and token count stay on screen however long the workspace path is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_line_keeps_the_numbers() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let mut terminal = Terminal::new(TestBackend::new(60, 10)).expect("terminal");
+    let status = Status {
+        model: "fake/m".into(),
+        root: format!("/very/{}/repo", "long/".repeat(20)),
+        tokens: 9000,
+        context: Some((12_000, Some(16_000))),
+        ..Status::default()
+    };
+    run_app(
+        &mut terminal,
+        stream::iter(Vec::new()),
+        session,
+        inbox,
+        None,
+        App::new(status),
+    )
+    .await
+    .expect("run");
+    let shown = screen(&terminal);
+    let last = shown.lines().last().expect("status line");
+    assert!(
+        last.contains("context 75% of 16") && last.contains("tokens"),
+        "{last}"
+    );
+    assert!(last.contains("smith · fake/m"), "{last}");
+}

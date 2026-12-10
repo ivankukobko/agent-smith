@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Entry, ToolState};
+use crate::complete::Completion;
 use crate::picker::Picker;
 use crate::viewer::{LineKind, Viewer, diff_kind};
 
@@ -36,6 +37,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_transcript(frame, app, transcript);
     draw_input(frame, app, input);
     draw_status(frame, app, status);
+    if let Some(completion) = &app.completion {
+        draw_completion(frame, completion, app.files.is_none(), input, transcript);
+    }
     if let Some(viewer) = &mut app.viewer {
         draw_viewer(frame, area, viewer);
     } else if app.pending.is_some() {
@@ -190,22 +194,47 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let s = &app.status;
-    let mut parts = vec![
-        format!("smith · {}", s.model),
-        format!("{} mode", s.mode),
-        s.root.clone(),
-    ];
+    // Right: the numbers, which matter most while working; left: model, mode, root, cut to fit.
+    let mut right: Vec<Span<'static>> = Vec::new();
+    let mut add = |span: Span<'static>| {
+        if !right.is_empty() {
+            right.push(Span::raw(" · ").dark_gray());
+        }
+        right.push(span);
+    };
+    if app.scroll > 0 {
+        add(Span::raw(format!("↑{} lines (PageDown)", app.scroll)).dark_gray());
+    }
+    match s.context {
+        Some((used, Some(window))) if window > 0 => {
+            let percent = used.saturating_mul(100) / window;
+            let style = match percent {
+                0..60 => Style::new().fg(Color::DarkGray),
+                60..85 => Style::new().fg(Color::Yellow),
+                _ => Style::new().fg(Color::Red),
+            };
+            add(Span::styled(
+                format!("context {percent}% of {}", short_count(window)),
+                style,
+            ));
+        }
+        Some((used, _)) => add(Span::raw(format!("context {}", short_count(used))).dark_gray()),
+        None => {}
+    }
     if s.tokens > 0 {
-        parts.push(format!("{} tokens", short_count(s.tokens)));
+        add(Span::raw(format!("{} tokens", short_count(s.tokens))).dark_gray());
     }
     if let Some(cost) = s.cost_usd {
-        parts.push(format!("${cost:.4}"));
+        add(Span::raw(format!("${cost:.4}")).dark_gray());
     }
-    if app.scroll > 0 {
-        parts.push(format!("↑{} lines (PageDown)", app.scroll));
-    }
-    let line = Line::from(format!(" {}", parts.join(" · "))).dark_gray();
-    frame.render_widget(Paragraph::new(line), area);
+    let right_width: usize = right.iter().map(Span::width).sum::<usize>() + 1;
+    let left = format!(" smith · {} · {} mode · {}", s.model, s.mode, s.root);
+    let room = (area.width as usize).saturating_sub(right_width + 1);
+    let left = truncate(&printable(&left), room);
+    let gap = (area.width as usize).saturating_sub(left.width() + right_width);
+    let mut spans = vec![Span::raw(left).dark_gray(), Span::raw(" ".repeat(gap))];
+    spans.extend(right);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
@@ -279,6 +308,64 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::new().fg(Color::Yellow));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// The `@file` matches, in a box sitting on the input's top edge, the selected one highlighted.
+fn draw_completion(
+    frame: &mut Frame,
+    completion: &Completion,
+    loading: bool,
+    input: Rect,
+    above: Rect,
+) {
+    let rows: Vec<Line<'static>> = if completion.matches.is_empty() {
+        let note = if loading {
+            " loading files…"
+        } else {
+            " no matching files"
+        };
+        vec![Line::from(note).dark_gray()]
+    } else {
+        completion
+            .matches
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let text = format!(" {} ", printable(path));
+                if i == completion.selected {
+                    Line::from(text).style(Style::new().fg(Color::Black).bg(Color::Cyan))
+                } else {
+                    Line::from(text)
+                }
+            })
+            .collect()
+    };
+    let width = rows
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(2)
+        .clamp(24, input.width.saturating_sub(2).max(24) as usize);
+    let height = (rows.len() + 2).min(above.height as usize);
+    if height < 3 {
+        return;
+    }
+    let area = Rect {
+        x: input.x + 1,
+        y: input.y.saturating_sub(height as u16),
+        width: u16::try_from(width)
+            .unwrap_or(u16::MAX)
+            .min(input.width.saturating_sub(1)),
+        height: height as u16,
+    };
+    let block = Block::bordered()
+        .title_bottom(Line::from(" Tab takes · Esc closes ").dark_gray())
+        .border_style(Style::new().fg(Color::Cyan));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(rows), inner);
 }
 
 /// The chats, one per tab: number, name, and whether each is working (●) or waiting for an approval (?).

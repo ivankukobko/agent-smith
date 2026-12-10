@@ -190,8 +190,12 @@ Rules that hold the shape together:
      end, so changes take turns; a waiting chat gets a notice. In the TUI each chat has its own `App`, worker
      and approval queue, tagged into one event loop; `Host::fork` gives each its own model, mode and saved
      conversation. Per-chat git worktrees (parallel edits) can come later.
-  7. Next: `@file`,
-     `!command`, queued prompts, full tool output, a context gauge; rewind, a to-do panel, custom commands.
+  7. *(done)* Smaller wins. `@file` completion (fuzzy, over `Workspace::walk_files` minus `read_deny`) and
+     attachment, which marks the file as read; `!command` runs in the user's shell (`Session::add_context`
+     hands the output to the next prompt); queued prompts; Ctrl+O for a call's whole output; a context gauge
+     from `AgentEvent::Usage`'s last-request input tokens and the window.
+  8. Next: rewind to an earlier prompt (checkpoints per prompt already exist), a to-do panel, custom commands
+     from `.agent-smith/commands/*.md`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

@@ -86,6 +86,9 @@ pub enum AgentEvent {
     Usage {
         usage: Usage,
         cost_usd: Option<f64>,
+        /// How full the context is: the last request's input tokens, and the model's window when known.
+        context_tokens: u64,
+        context_window: Option<u64>,
     },
     Notice {
         message: String,

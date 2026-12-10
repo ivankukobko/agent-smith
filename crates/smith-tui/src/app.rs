@@ -5,6 +5,7 @@ use smith_core::{AgentEvent, ApprovalRequest, StopReason, TurnReport};
 
 use smith_config::ApprovalMode;
 
+use crate::complete::{self, Completion};
 use crate::picker::{Choice, Picked, Picker};
 use crate::viewer::Viewer;
 
@@ -144,6 +145,10 @@ pub enum Action {
     SetModeAndSend(Mode, Mode, String),
     /// Show the workspace's changes (`git diff`).
     Diff,
+    /// Run a command the user typed after `!`.
+    Shell(String),
+    /// Load the workspace's file list, for `@` completion.
+    ListFiles,
     /// List the saved conversations, to pick one to resume.
     Sessions,
     /// Resume the saved conversation with this id.
@@ -172,6 +177,8 @@ pub struct Status {
     pub root: String,
     pub tokens: u64,
     pub cost_usd: Option<f64>,
+    /// The last request's input tokens and the context window, when known.
+    pub context: Option<(u64, Option<u64>)>,
 }
 
 /// A chat, as the tab bar shows it.
@@ -206,6 +213,15 @@ pub struct App {
     /// All the chats, for the tab bar (shown with more than one), and which one this is.
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
+    /// Prompts typed while one runs, sent in order as each finishes.
+    pub queued: std::collections::VecDeque<String>,
+    /// The `@file` popup, while the cursor is in a mention.
+    pub completion: Option<Completion>,
+    /// The workspace's files for `@` completion, once loaded.
+    pub files: Option<Vec<String>>,
+    files_requested: bool,
+    /// The `@` whose popup was closed with Esc: it stays closed until the cursor leaves it.
+    dismissed: Option<usize>,
     /// Lines scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
     history: Vec<String>,
@@ -218,6 +234,8 @@ const PLAN_GO: &str = "Go ahead: carry out the plan.";
 
 pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
 quits · PageUp/PageDown scroll · Up/Down recall earlier prompts\n\
+Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
+in your shell and shows the model its output\n\
 /mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /new (or /clear) starts \
 a new conversation · /resume picks up a saved one\n\
 Ctrl+N opens another chat on this workspace · Alt+1…9 or Alt+←/→ switch chats · /chat lists them · /chat close \
@@ -232,6 +250,82 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release {
+            return Action::None;
+        }
+        let overlay = self.viewer.is_some() || self.pending.is_some() || self.picker.is_some();
+        if !overlay && let Some(done) = self.complete_key(key) {
+            return done;
+        }
+        let action = self.handle_key_inner(key);
+        self.update_completion();
+        if action == Action::None
+            && self.completion.is_some()
+            && self.files.is_none()
+            && !self.files_requested
+        {
+            self.files_requested = true;
+            return Action::ListFiles;
+        }
+        action
+    }
+
+    /// Keys for the `@file` popup when it shows matches: Tab or Enter takes one, Up/Down move, Esc closes it.
+    fn complete_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let completion = self.completion.as_mut().filter(|c| !c.matches.is_empty())?;
+        match key.code {
+            KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
+                let path = completion.matches[completion.selected].clone();
+                let start = completion.start;
+                let from = self.byte_index(start);
+                let to = self.byte_index(self.cursor);
+                self.input.replace_range(from..to, &format!("@{path} "));
+                self.cursor = start + path.chars().count() + 2;
+                self.completion = None;
+            }
+            KeyCode::Up => completion.selected = completion.selected.saturating_sub(1),
+            KeyCode::Down => {
+                completion.selected = (completion.selected + 1).min(completion.matches.len() - 1);
+            }
+            KeyCode::Esc => {
+                self.dismissed = Some(completion.start);
+                self.completion = None;
+            }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    /// Opens, updates or closes the `@file` popup for where the cursor is.
+    pub fn update_completion(&mut self) {
+        let Some((start, query)) = complete::mention_at(&self.input, self.cursor) else {
+            self.completion = None;
+            self.dismissed = None;
+            return;
+        };
+        if self.dismissed == Some(start) {
+            return;
+        }
+        let matches = self
+            .files
+            .as_deref()
+            .map(|files| complete::best(&query, files))
+            .unwrap_or_default();
+        let selected = match &self.completion {
+            Some(c) if c.start == start && c.query == query => {
+                c.selected.min(matches.len().saturating_sub(1))
+            }
+            _ => 0,
+        };
+        self.completion = Some(Completion {
+            start,
+            query,
+            matches,
+            selected,
+        });
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
@@ -415,6 +509,24 @@ impl App {
         if text.is_empty() {
             return Action::None;
         }
+        if let Some(command) = text.strip_prefix('!') {
+            let command = command.trim().to_owned();
+            if command.is_empty() {
+                return Action::None;
+            }
+            if self.busy {
+                self.entries.push(Entry::Notice(
+                    "wait for the prompt to finish to run a command, or press Ctrl+C".into(),
+                ));
+                return Action::None;
+            }
+            self.history.push(text.clone());
+            self.history_pos = None;
+            self.set_input(String::new());
+            self.busy = true;
+            self.scroll = 0;
+            return Action::Shell(command);
+        }
         if let Some(command) = text.strip_prefix('/') {
             self.set_input(String::new());
             let (command, arg) = command
@@ -470,6 +582,7 @@ impl App {
                 "undo" => Action::Undo,
                 "clear" | "new" => {
                     self.entries.clear();
+                    self.status.context = None;
                     Action::Clear
                 }
                 "resume" if arg.is_empty() => Action::Sessions,
@@ -481,12 +594,17 @@ impl App {
                 }
             };
         }
-        if self.busy {
-            return Action::None;
-        }
         self.history.push(text.clone());
         self.history_pos = None;
         self.set_input(String::new());
+        if self.busy {
+            self.entries.push(Entry::Notice(format!(
+                "queued, runs after this prompt: {}",
+                text.lines().next().unwrap_or_default()
+            )));
+            self.queued.push_back(text);
+            return Action::None;
+        }
         Action::Submit(self.start_prompt(text))
     }
 
@@ -771,18 +889,52 @@ impl App {
                     *full = output;
                 }
             }
-            AgentEvent::Usage { usage, cost_usd } => {
+            AgentEvent::Usage {
+                usage,
+                cost_usd,
+                context_tokens,
+                context_window,
+            } => {
                 self.status.tokens = usage.total();
                 self.status.cost_usd = cost_usd;
+                // Providers that don't report usage send zeros; keep the last real reading.
+                if context_tokens > 0 {
+                    self.status.context = Some((context_tokens, context_window));
+                }
             }
             AgentEvent::Notice { message } => self.entries.push(Entry::Notice(message)),
         }
     }
 
     /// A prompt finished.
+    /// The next queued prompt, started, when the last one finished and nothing is in the way.
+    pub fn next_queued(&mut self) -> Option<String> {
+        if self.busy || self.picker.is_some() || self.pending.is_some() {
+            return None;
+        }
+        let next = self.queued.pop_front()?;
+        Some(self.start_prompt(next))
+    }
+
+    /// Puts the queued prompts back in the input, for the user to send or change.
+    fn unqueue(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let mut texts: Vec<String> = self.queued.drain(..).collect();
+        if !self.input.trim().is_empty() {
+            texts.push(std::mem::take(&mut self.input));
+        }
+        self.set_input(texts.join("\n"));
+        self.entries.push(Entry::Notice(
+            "the queued prompts are back in the input".into(),
+        ));
+    }
+
     pub fn finished(&mut self, result: Result<TurnReport, String>) {
         self.busy = false;
         self.pending = None;
+        let ended_well = matches!(&result, Ok(r) if r.stop == StopReason::EndTurn);
         match result {
             Ok(report) => {
                 self.status.tokens = report.usage.total();
@@ -793,6 +945,7 @@ impl App {
                             && matches!(self.entries.last(), Some(Entry::Assistant(_)))
                         {
                             self.offer_plan();
+                            self.unqueue();
                         }
                         return;
                     }
@@ -805,6 +958,9 @@ impl App {
                 self.entries.push(Entry::Notice(why));
             }
             Err(e) => self.entries.push(Entry::Error(e)),
+        }
+        if !ended_well {
+            self.unqueue();
         }
     }
 }
@@ -871,20 +1027,108 @@ mod tests {
             Action::Submit("hél\nxo".into())
         );
         assert!(app.busy && app.input.is_empty());
-        // Busy: Enter doesn't send, Ctrl+C cancels.
+        // Busy: Enter queues the prompt, Ctrl+C cancels.
         typed(&mut app, "next");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.queued, ["next"]);
+        assert!(app.input.is_empty());
         assert_eq!(app.handle_key(ctrl('c')), Action::Cancel);
         app.finished(Err("boom".into()));
-        assert_eq!(app.entries.last(), Some(&Entry::Error("boom".into())));
+        // It failed, so the queued prompt is back in the input rather than sent.
+        assert!(app.entries.contains(&Entry::Error("boom".into())));
+        assert_eq!(app.input, "next");
+        assert!(app.queued.is_empty() && app.next_queued().is_none());
         // Idle: Ctrl+C clears the input, then quits.
         assert_eq!(app.handle_key(ctrl('c')), Action::None);
         assert!(app.input.is_empty());
+        // History has the queued prompt too, newest first.
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.input, "next");
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.input, "hél\nxo");
         app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
         assert!(app.input.is_empty());
         assert_eq!(app.handle_key(ctrl('c')), Action::Quit);
+    }
+
+    #[test]
+    fn queued_prompts_run_after_a_finished_one() {
+        let mut app = App::default();
+        typed(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        typed(&mut app, "second");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice(n)) if n.contains("queued") && n.contains("second"))
+        );
+        assert_eq!(app.next_queued(), None, "busy");
+        app.finished(Ok(TurnReport {
+            stop: StopReason::EndTurn,
+            text: "ok".into(),
+            turns: 1,
+            tool_calls: 0,
+            usage: smith_core::Usage::default(),
+            cost_usd: None,
+            duration_ms: 1,
+        }));
+        assert_eq!(app.next_queued(), Some("second".into()));
+        assert!(app.busy);
+        assert_eq!(app.entries.last(), Some(&Entry::User("second".into())));
+
+        // `!command` while idle runs it; while busy, it waits.
+        app.busy = false;
+        typed(&mut app, "!ls -la");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Shell("ls -la".into())
+        );
+        assert!(app.busy);
+        typed(&mut app, "!pwd");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input, "!pwd");
+    }
+
+    #[test]
+    fn at_completes_workspace_files() {
+        let mut app = App::default();
+        typed(&mut app, "look at @ap");
+        assert_eq!(
+            app.completion.as_ref().map(|c| c.query.as_str()),
+            Some("ap")
+        );
+        // The first `@` asks for the file list (here, the last key's action).
+        app.set_input("look at @a".into());
+        app.files_requested = false;
+        assert_eq!(app.handle_key(key(KeyCode::Char('p'))), Action::ListFiles);
+        app.files = Some(vec![
+            "src/app.rs".into(),
+            "docs/api.md".into(),
+            "src/ui.rs".into(),
+        ]);
+        app.update_completion();
+        let matches = app
+            .completion
+            .as_ref()
+            .map(|c| c.matches.clone())
+            .unwrap_or_default();
+        assert_eq!(matches, ["src/app.rs", "docs/api.md"]);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), Action::None);
+        assert_eq!(app.input, "look at @docs/api.md ");
+        assert!(app.completion.is_none());
+
+        // Esc closes the popup for this mention; Enter then sends.
+        typed(&mut app, "and @s");
+        assert!(app.completion.is_some());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.completion.is_none());
+        typed(&mut app, "r");
+        assert!(app.completion.is_none(), "stays closed for the same @");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Submit("look at @docs/api.md and @sr".into())
+        );
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //! the other front ends use.
 
 mod app;
+mod complete;
 mod picker;
+mod shell;
 mod ui;
 mod viewer;
 
@@ -116,6 +118,48 @@ pub fn transcript(session: &Session) -> Vec<Entry> {
     entries
 }
 
+/// Files listed for `@` completion at most.
+const MAX_LISTED_FILES: usize = 50_000;
+/// Largest file attached by an `@mention`, and most attached in one prompt, in bytes.
+const MAX_ATTACHED_FILE: usize = 100 * 1024;
+const MAX_ATTACHED_TOTAL: usize = 400 * 1024;
+
+/// `prompt` with the files it `@mentions` attached after it (those that exist and may be read; each is then
+/// counted as read, so the model can edit it), and what was attached, for the user.
+fn attach_mentions(session: &Session, prompt: &str) -> (String, Vec<String>) {
+    let workspace = session.workspace();
+    let mut text = prompt.to_owned();
+    let mut attached = Vec::new();
+    let mut total = 0usize;
+    for path in complete::mentions(prompt) {
+        let Ok(rel) = workspace.relative(&path) else {
+            continue;
+        };
+        if workspace.check_read(&rel).is_err() || !workspace.absolute(&rel).is_file() {
+            continue;
+        }
+        let Ok(content) = workspace.read_current(&rel) else {
+            continue;
+        };
+        if content.len() > MAX_ATTACHED_FILE || total + content.len() > MAX_ATTACHED_TOTAL {
+            text.push_str(&format!(
+                "\n\n<file path=\"{path}\">(not attached: too large; read it with read_file)</file>"
+            ));
+            attached.push(format!("{path} (too large; only named)"));
+            continue;
+        }
+        total += content.len();
+        workspace.note_seen(&rel, &content);
+        text.push_str(&format!("\n\n<file path=\"{path}\">\n{content}"));
+        if !content.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("</file>");
+        attached.push(format!("{path} ({} lines)", content.lines().count()));
+    }
+    (text, attached)
+}
+
 /// One approval the session is waiting for.
 #[derive(Debug)]
 struct Ask {
@@ -189,6 +233,9 @@ enum Job {
     Resume(String),
     /// A sibling session and host for a new chat, asking `Arc<dyn Approver>`.
     Fork(Arc<dyn Approver>),
+    /// A command the user typed after `!`.
+    Shell(String, CancellationToken),
+    ListFiles,
 }
 
 /// A new chat's session and host.
@@ -212,6 +259,10 @@ enum Report {
     Sessions(Vec<SessionInfo>),
     /// A conversation was resumed: its transcript, and what to say about it.
     Resumed(Vec<Entry>, String),
+    /// A `!command` finished.
+    ShellDone,
+    /// The workspace's files, for `@` completion.
+    Files(Vec<String>),
     /// The new chat's session and host, or why there isn't one.
     Forked(Result<Box<Forked>, String>),
     /// A job other than a prompt is done.
@@ -226,10 +277,15 @@ async fn worker(
 ) {
     // Saving is reported once, not after every prompt.
     let mut save_failed = false;
+    let mut shells = 0u32;
     while let Some(job) = jobs.recv().await {
-        let prompt = matches!(job, Job::Prompt(..));
+        let prompt = matches!(job, Job::Prompt(..) | Job::Shell(..));
         match job {
             Job::Prompt(prompt, cancel) => {
+                let (prompt, attached) = attach_mentions(&session, &prompt);
+                if !attached.is_empty() {
+                    let _ = out.send(Report::Note(format!("attached {}", attached.join(", "))));
+                }
                 let events = out.clone();
                 let mut on_event = move |e: AgentEvent| {
                     let _ = events.send(Report::Event(e));
@@ -262,6 +318,53 @@ async fn worker(
                     None => Vec::new(),
                 };
                 let _ = out.send(Report::Models(list));
+            }
+            Job::ListFiles => {
+                let workspace = session.workspace().clone();
+                let files = tokio::task::spawn_blocking(move || {
+                    workspace
+                        .walk_files(workspace.root())
+                        .into_iter()
+                        .filter(|rel| !workspace.guard().is_read_denied(&workspace.absolute(rel)))
+                        .map(|rel| smith_tools::Workspace::display(&rel))
+                        .filter(|path| !path.contains(char::is_whitespace))
+                        .take(MAX_LISTED_FILES)
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+                let _ = out.send(Report::Files(files));
+            }
+            Job::Shell(command, cancel) => {
+                shells += 1;
+                let id = format!("shell-{shells}");
+                let send = |e| {
+                    let _ = out.send(Report::Event(e));
+                };
+                send(AgentEvent::ToolCall {
+                    id: id.clone(),
+                    name: "shell".into(),
+                    input: serde_json::json!({ "command": command }),
+                    title: format!("! {command}"),
+                    activity: smith_core::Activity::Execute,
+                    locations: Vec::new(),
+                    preview: None,
+                });
+                let ran = shell::run(&command, session.workspace().root(), &cancel).await;
+                session.add_context(&ran.note_for_model(&command));
+                let mut output = ran.output.clone();
+                if let Some(why) = ran.stopped {
+                    output.push_str(&format!("\n[{why}]"));
+                } else if let Some(code) = ran.code.filter(|&c| c != 0) {
+                    output.push_str(&format!("\n[exit code {code}]"));
+                }
+                send(AgentEvent::ToolResult {
+                    id,
+                    name: "shell".into(),
+                    is_error: ran.failed(),
+                    output,
+                });
+                let _ = out.send(Report::ShellDone);
             }
             Job::Fork(approver) => {
                 let forked = session
@@ -571,11 +674,9 @@ impl Chat {
     }
 
     fn send(&mut self, job: Job) {
-        if !matches!(job, Job::Prompt(..)) {
-            self.waiting += 1;
-        }
-        if let Job::Prompt(_, token) = &job {
-            self.cancel = Some(token.clone());
+        match &job {
+            Job::Prompt(_, token) | Job::Shell(_, token) => self.cancel = Some(token.clone()),
+            _ => self.waiting += 1,
         }
         let _ = self.jobs.send(job);
     }
@@ -650,6 +751,8 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::Sessions => chat.send(Job::Sessions),
         app::Action::Resume(id) => chat.send(Job::Resume(id)),
         app::Action::Diff => chat.send(Job::Diff),
+        app::Action::Shell(command) => chat.send(Job::Shell(command, CancellationToken::new())),
+        app::Action::ListFiles => chat.send(Job::ListFiles),
         app::Action::NewChat(name) => return Control::New(name),
         app::Action::SelectChat(i) => return Control::Select(i),
         app::Action::NextChat(forward) => return Control::Next(forward),
@@ -668,6 +771,20 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
             app.finished(result);
             chat.cancel = None;
             chat.asks.clear();
+            if let Some(next) = chat.app.next_queued() {
+                chat.prompt(next);
+            }
+        }
+        Report::Files(files) => {
+            app.files = Some(files);
+            app.update_completion();
+        }
+        Report::ShellDone => {
+            app.busy = false;
+            chat.cancel = None;
+            if let Some(next) = chat.app.next_queued() {
+                chat.prompt(next);
+            }
         }
         Report::Note(text) => app.entries.push(Entry::Notice(text)),
         Report::Failed(text) => app.entries.push(Entry::Error(text)),

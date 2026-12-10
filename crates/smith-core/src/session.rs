@@ -215,6 +215,11 @@ impl Session {
         self.messages = messages;
     }
 
+    /// Adds `text` to the conversation for the model to see with the next prompt (say, a command the user ran).
+    pub fn add_context(&mut self, text: &str) {
+        self.push_user_text(text);
+    }
+
     /// The title frontends show for a call of tool `name` with `input`.
     pub fn call_title(&self, name: &str, input: &Value) -> String {
         self.summarize(name, input).title
@@ -380,6 +385,8 @@ impl Session {
             on_event(AgentEvent::Usage {
                 usage: self.usage,
                 cost_usd: self.cost_usd(),
+                context_tokens: step_usage.input_tokens,
+                context_window: self.config.context_window,
             });
 
             if timed_out || cancelled {

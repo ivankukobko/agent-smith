@@ -146,7 +146,8 @@ Edits show their diff in the transcript too.
 
 | Key | |
 |---|---|
-| Enter / Alt+Enter | send / new line (pasted text keeps its newlines) |
+| Enter / Alt+Enter | send / new line (pasted text keeps its newlines); while a prompt runs, Enter queues the next |
+| `@` | complete a workspace file path (fuzzy; Tab or Enter takes it, Esc closes) |
 | Ctrl+C | cancel the running prompt; when idle, clear the input, then quit |
 | Shift+Tab | switch mode: ask → auto-edit → auto → plan |
 | Up / Down | earlier prompts |
@@ -164,6 +165,13 @@ Commands: `/model` picks another model (Enter: for this session; `s`: also make 
 untracked files); `/undo` reverts the files the last prompt changed; `/new` (or `/clear`) starts a new
 conversation; `/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
+
+**Files and commands.** `@path` in a prompt attaches that file's contents (up to 100 KB each), and the agent
+counts it as read, so it can edit it straight away; files `read_deny` covers aren't listed or attached.
+`!command` runs a command in your own shell in the workspace, like a terminal would (no approval and no
+sandbox, since you typed it; Ctrl+C stops it), shows its output, and gives it to the model with your next
+prompt. Prompts sent while one is running wait their turn; if that one fails or is cancelled, they come back
+to the input. The status line shows how full the model's context is (yellow from 60%, red from 85%).
 
 **Several chats.** Ctrl+N (or `/chat new [name]`) opens another chat on the same workspace, with the same
 model and mode; a tab bar lists them, marking the ones working (●) or waiting for an approval (?). Each has

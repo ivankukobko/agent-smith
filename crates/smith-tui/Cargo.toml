@@ -15,7 +15,7 @@ serde_json.workspace = true
 smith-core.workspace = true
 smith-providers.workspace = true
 smith-tools.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
 tokio-util.workspace = true
 unicode-width.workspace = true
 
