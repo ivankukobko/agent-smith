@@ -1,0 +1,2 @@
+# Built into the binary as is: keep LF on every OS.
+crates/smith-core/prompts/*.md text eol=lf
