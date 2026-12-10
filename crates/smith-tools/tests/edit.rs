@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use smith_config::PathRules;
-use smith_policy::{PathGuard, ToolKind};
+use smith_policy::PathGuard;
 use smith_tools::{CheckpointStore, EditFile, ReadFile, Tool, ToolError, Workspace, WriteFile};
 
 struct Fx {
+    #[cfg_attr(not(unix), expect(dead_code, reason = "read by the symlink tests"))]
     tmp: tempfile::TempDir,
     root: PathBuf,
     ws: Arc<Workspace>,
@@ -218,7 +219,7 @@ async fn symlinks_cannot_redirect_writes() {
     let ok = WriteFile
         .action(&fx.ws, &json!({"path": "src/new.rs", "content": ""}))
         .expect("action");
-    assert_eq!(ok.kind, ToolKind::Edit);
+    assert_eq!(ok.kind, smith_policy::ToolKind::Edit);
     assert_eq!(ok.writes, vec![fx.root.join("src/new.rs")]);
 }
 
