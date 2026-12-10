@@ -9,6 +9,8 @@ use smith_tools::Workspace;
 const BASE: &str = include_str!("../prompts/base.md");
 const EDITING: &str = include_str!("../prompts/editing.md");
 const SHELL: &str = include_str!("../prompts/shell.md");
+/// Appended to the system prompt in plan mode (the policy is read-only meanwhile).
+pub const PLAN_MODE: &str = include_str!("../prompts/plan.md");
 
 /// Larger AGENTS.md files are cut to this size.
 pub const AGENTS_MD_MAX_BYTES: usize = 32 * 1024;
@@ -96,7 +98,12 @@ mod tests {
 
     #[test]
     fn prompt_files_are_plain_lines() {
-        for (name, text) in [("base", BASE), ("editing", EDITING), ("shell", SHELL)] {
+        for (name, text) in [
+            ("base", BASE),
+            ("editing", EDITING),
+            ("shell", SHELL),
+            ("plan", PLAN_MODE),
+        ] {
             assert!(
                 text.ends_with('\n') && !text.ends_with("\n\n"),
                 "{name}.md: end with one newline"

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::Value;
-use smith_config::Limits;
+use smith_config::{ApprovalMode, Limits};
 use smith_policy::{Decision, Policy};
 use smith_providers::{
     ChatRequest, ContentBlock, FinishReason, LlmProvider, Message, Role, StreamEvent, ToolDef,
@@ -148,6 +148,16 @@ impl Session {
     pub fn switch_model(&mut self, provider: Arc<dyn LlmProvider>, config: SessionConfig) {
         self.provider = provider;
         self.config = config;
+    }
+
+    /// Changes the approval mode for the next tool calls, with the system prompt that describes it.
+    pub fn set_approval(&mut self, approval: ApprovalMode, system_prompt: String) {
+        self.policy = Arc::new((*self.policy).clone().with_approval(approval));
+        self.config.system_prompt = system_prompt;
+    }
+
+    pub fn approval(&self) -> ApprovalMode {
+        self.policy.approval()
     }
 
     pub fn config(&self) -> &SessionConfig {

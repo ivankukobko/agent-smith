@@ -10,6 +10,7 @@ publish.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
 ratatui.workspace = true
+smith-config.workspace = true
 serde_json.workspace = true
 smith-core.workspace = true
 smith-tools.workspace = true
@@ -18,7 +19,6 @@ tokio-util.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
-smith-config.workspace = true
 smith-policy.workspace = true
 smith-providers.workspace = true
 tempfile.workspace = true

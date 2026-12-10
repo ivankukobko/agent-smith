@@ -147,8 +147,13 @@ that command or tool for the rest of the session.
 |---|---|
 | Enter / Alt+Enter | send / new line (pasted text keeps its newlines) |
 | Ctrl+C | cancel the running prompt; when idle, clear the input, then quit |
+| Shift+Tab | switch mode: ask → auto-edit → auto → plan |
 | Up / Down | earlier prompts |
 | PageUp / PageDown | scroll the transcript |
+
+**Plan mode** (Shift+Tab, or `/mode plan`): the agent only reads, then ends its answer with a numbered plan.
+When it finishes, smith asks whether to carry the plan out, in auto-edit or ask mode, or to keep planning.
+`/mode` lists the modes; `/mode read-only` is there too.
 
 Commands: `/model` picks another model (Enter: for this session; `s`: also make it the default), or
 `/model provider/name`; `/undo` reverts the files the last prompt changed; `/clear` starts a new conversation;

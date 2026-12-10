@@ -86,7 +86,6 @@ async fn a_prompt_streams_into_the_transcript() {
     let mut terminal = Terminal::new(TestBackend::new(60, 16)).expect("terminal");
     let status = Status {
         model: "fake/m".into(),
-        approval: "ask".into(),
         root: "/repo".into(),
         ..Status::default()
     };
@@ -115,7 +114,10 @@ async fn a_prompt_streams_into_the_transcript() {
     let shown = screen(&terminal);
     assert!(shown.contains("› what is the answer?"), "{shown}");
     assert!(shown.contains("✓ Read README.md"), "{shown}");
-    assert!(shown.contains("smith · fake/m · ask · /repo"), "{shown}");
+    assert!(
+        shown.contains("smith · fake/m · ask mode · /repo"),
+        "{shown}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -150,10 +152,11 @@ async fn slash_commands_run_without_the_model() {
 #[derive(Default)]
 struct FakeModels {
     switched: std::sync::Mutex<Vec<(String, bool)>>,
+    modes: std::sync::Mutex<Vec<smith_tui::Mode>>,
 }
 
-impl smith_tui::Models for FakeModels {
-    fn list(&self) -> futures_util::future::BoxFuture<'static, Vec<smith_tui::Choice>> {
+impl smith_tui::Host for FakeModels {
+    fn models(&self) -> futures_util::future::BoxFuture<'static, Vec<smith_tui::Choice>> {
         Box::pin(async {
             vec![
                 smith_tui::Choice::new("fake/a", "loaded"),
@@ -161,7 +164,7 @@ impl smith_tui::Models for FakeModels {
             ]
         })
     }
-    fn switch(&self, id: &str, _: &mut Session) -> Result<(), String> {
+    fn switch_model(&self, id: &str, _: &mut Session) -> Result<(), String> {
         if id == "fake/missing" {
             return Err("no such model".into());
         }
@@ -171,12 +174,16 @@ impl smith_tui::Models for FakeModels {
             .push((id.to_owned(), false));
         Ok(())
     }
-    fn save_default(&self, id: &str) -> Result<String, String> {
+    fn save_default_model(&self, id: &str) -> Result<String, String> {
         self.switched
             .lock()
             .expect("lock")
             .push((id.to_owned(), true));
         Ok("saved".into())
+    }
+    fn set_mode(&self, mode: smith_tui::Mode, _: &mut Session) -> Result<(), String> {
+        self.modes.lock().expect("lock").push(mode);
+        Ok(())
     }
 }
 
@@ -199,7 +206,7 @@ async fn model_command_lists_and_switches() {
         stream::iter(input),
         session,
         inbox,
-        Some(models.clone() as Arc<dyn smith_tui::Models>),
+        Some(models.clone() as Arc<dyn smith_tui::Host>),
         App::new(status),
     )
     .await
@@ -223,4 +230,52 @@ async fn model_command_lists_and_switches() {
     let shown = screen(&terminal);
     assert!(shown.contains("› fake/b"), "{shown}");
     assert!(shown.contains("make it the default"), "{shown}");
+}
+
+/// Shift+Tab cycles the mode; in plan mode a finished answer offers to carry the plan out, which switches to the
+/// chosen mode and sends the go-ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_mode_offers_to_carry_out_the_plan() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::text("1. Change a.rs\n2. Run the tests"),
+        Step::text("Done."),
+    ]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let host = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let back_tab = || {
+        Ok(Event::Key(KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        )))
+    };
+    // ask → auto-edit → auto → plan
+    let mut input: Vec<io::Result<Event>> = vec![back_tab(), back_tab(), back_tab()];
+    input.extend(keys("plan the change"));
+    let app = run_app(
+        &mut terminal,
+        stream::iter(input),
+        session,
+        inbox,
+        Some(host.clone() as Arc<dyn smith_tui::Host>),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    use smith_config::ApprovalMode as A;
+    use smith_tui::Mode;
+    assert_eq!(
+        *host.modes.lock().expect("lock"),
+        [
+            Mode::Approval(A::AutoEdit),
+            Mode::Approval(A::Auto),
+            Mode::Plan
+        ]
+    );
+    assert_eq!(app.status.mode, Mode::Plan);
+    let picker = app.picker.as_ref().expect("the plan offer");
+    assert_eq!(picker.title, "Carry out this plan?");
+    assert!(screen(&terminal).contains("plan mode"));
 }

@@ -171,8 +171,12 @@ Rules that hold the shape together:
      `/api/ps`, an unconfigured LM Studio on :1234, and Anthropic's models with `ANTHROPIC_API_KEY`; the choice
      is written with `toml_edit`, validated, and put back if it doesn't load); and `/model`, through a `Models`
      trait the CLI implements: `Session::switch_model` swaps provider and settings and keeps the conversation.
-  3. Next: a diff view for edits, a scrollable full tool output, `@file` mentions, `/approval`, session
-     resume.
+  3. *(done)* Modes. Shift+Tab and `/mode` switch between ask, auto-edit, auto and plan (read-only via
+     `/mode`): `Host::set_mode` rebuilds the policy (`Policy::with_approval`) and the system prompt
+     (`Session::set_approval`). Plan mode runs read-only with `prompts/plan.md` appended; a finished answer
+     there opens a picker to carry the plan out, which switches mode and sends the go-ahead.
+  4. Next: diffs in approvals and `/diff`; saved sessions (`/resume`, `/new`), then several chats; `@file`,
+     `!command`, queued prompts, full tool output, a context gauge; rewind, a to-do panel, custom commands.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

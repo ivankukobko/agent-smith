@@ -18,17 +18,20 @@ use ratatui::backend::Backend;
 use smith_core::{AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, TurnReport};
 use tokio::sync::{mpsc, oneshot};
 
-pub use app::{App, Entry, Status, ToolState};
+pub use app::{App, Entry, Mode, Status, ToolState};
 pub use picker::{Choice, Picked, Picker};
 
-/// The models `/model` offers, and how to switch to one. The CLI implements it: it knows the config.
-pub trait Models: Send + Sync {
+/// What the TUI asks of the program hosting it, which knows the config: models to offer, and rebuilding the
+/// session for another model or mode.
+pub trait Host: Send + Sync {
     /// The models to offer, labelled `provider/model`. May ask local servers what they have.
-    fn list(&self) -> BoxFuture<'static, Vec<Choice>>;
+    fn models(&self) -> BoxFuture<'static, Vec<Choice>>;
     /// Points `session` at model `id` (`provider/model`) for the next prompts.
-    fn switch(&self, id: &str, session: &mut Session) -> Result<(), String>;
+    fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String>;
     /// Makes `id` the default in the user config; returns what to tell the user.
-    fn save_default(&self, id: &str) -> Result<String, String>;
+    fn save_default_model(&self, id: &str) -> Result<String, String>;
+    /// Puts `session` in `mode` for the next prompts.
+    fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String>;
 }
 
 /// One approval the session is waiting for.
@@ -92,6 +95,7 @@ enum Job {
     Clear,
     ListModels,
     SwitchModel { id: String, save: bool },
+    SetMode { mode: Mode, previous: Mode },
 }
 
 /// What that task reports back.
@@ -104,13 +108,17 @@ enum Report {
     Models(Vec<Choice>),
     /// Now on this model.
     Model(String),
+    /// Now in this mode.
+    Mode(Mode),
+    /// Still in this mode: the switch failed.
+    ModeKept(Mode),
     /// A job other than a prompt is done.
     JobDone,
 }
 
 async fn worker(
     mut session: Session,
-    models: Option<Arc<dyn Models>>,
+    models: Option<Arc<dyn Host>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
     out: mpsc::UnboundedSender<Report>,
 ) {
@@ -134,10 +142,26 @@ async fn worker(
             }
             Job::ListModels => {
                 let list = match &models {
-                    Some(models) => models.list().await,
+                    Some(host) => host.models().await,
                     None => Vec::new(),
                 };
                 let _ = out.send(Report::Models(list));
+            }
+            Job::SetMode { mode, previous } => {
+                let result = match &models {
+                    None => Err("changing modes isn't available here".to_owned()),
+                    Some(host) => host.set_mode(mode, &mut session),
+                };
+                match result {
+                    Ok(()) => {
+                        let _ = out.send(Report::Mode(mode));
+                    }
+                    Err(e) => {
+                        let _ =
+                            out.send(Report::Failed(format!("can't switch to {mode} mode: {e}")));
+                        let _ = out.send(Report::ModeKept(previous));
+                    }
+                }
             }
             Job::SwitchModel { id, save } => {
                 for report in switch_model(models.as_deref(), &mut session, &id, save) {
@@ -153,23 +177,23 @@ async fn worker(
 
 /// Switches `session` to `id`; what to tell the UI.
 fn switch_model(
-    models: Option<&dyn Models>,
+    host: Option<&dyn Host>,
     session: &mut Session,
     id: &str,
     save: bool,
 ) -> Vec<Report> {
-    let Some(models) = models else {
+    let Some(host) = host else {
         return vec![Report::Failed(
             "switching models isn't available here".into(),
         )];
     };
-    if let Err(e) = models.switch(id, session) {
+    if let Err(e) = host.switch_model(id, session) {
         return vec![Report::Failed(format!("can't switch to {id}: {e}"))];
     }
     let mut reports = vec![Report::Model(id.to_owned())];
     let mut note = format!("now using {id}");
     if save {
-        match models.save_default(id) {
+        match host.save_default_model(id) {
             Ok(saved) => note = format!("{note}; {saved}"),
             Err(e) => reports.push(Report::Failed(format!("not saved as the default: {e}"))),
         }
@@ -259,7 +283,7 @@ impl Tui {
         mut self,
         session: Session,
         approvals: Approvals,
-        models: Option<Arc<dyn Models>>,
+        models: Option<Arc<dyn Host>>,
         status: Status,
         notices: Vec<String>,
     ) -> io::Result<()> {
@@ -327,7 +351,7 @@ pub async fn run_app<B>(
     input: impl Stream<Item = io::Result<Event>> + Unpin,
     session: Session,
     mut approvals: Approvals,
-    models: Option<Arc<dyn Models>>,
+    models: Option<Arc<dyn Host>>,
     mut app: App,
 ) -> io::Result<App>
 where
@@ -385,6 +409,17 @@ where
                         waiting += 1;
                         let _ = jobs.send(Job::SwitchModel { id, save });
                     }
+                    app::Action::SetMode(mode, previous) => {
+                        waiting += 1;
+                        let _ = jobs.send(Job::SetMode { mode, previous });
+                    }
+                    app::Action::SetModeAndSend(mode, previous, prompt) => {
+                        waiting += 1;
+                        let _ = jobs.send(Job::SetMode { mode, previous });
+                        let token = CancellationToken::new();
+                        cancel = Some(token.clone());
+                        let _ = jobs.send(Job::Prompt(prompt, token));
+                    }
                     app::Action::Quit => break,
                 },
                 Some(Ok(Event::Paste(text))) => app.paste(&text),
@@ -414,6 +449,10 @@ where
                     app.open_models(list);
                 }
                 Report::Model(id) => app.status.model = id,
+                Report::Mode(mode) => {
+                    app.entries.push(Entry::Notice(format!("{mode} mode: {}", mode.describe())));
+                }
+                Report::ModeKept(mode) => app.status.mode = mode,
                 Report::JobDone => waiting = waiting.saturating_sub(1),
             },
             Some(ask) = approvals.asks.recv() => {

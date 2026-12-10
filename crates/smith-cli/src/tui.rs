@@ -53,11 +53,11 @@ pub(crate) fn run(opts: &LoadOptions) -> Result<ExitCode> {
     } = build_session(opts, approver, None, Vec::new())?;
     let status = smith_tui::Status {
         model,
-        approval: approval.to_string(),
+        mode: smith_tui::Mode::Approval(approval),
         root: shorten_home(&root.display().to_string()),
         ..smith_tui::Status::default()
     };
-    let models: Arc<dyn smith_tui::Models> = models;
+    let models: Arc<dyn smith_tui::Host> = models;
     tui.run(session, approvals, Some(models), status, notices)?;
     Ok(ExitCode::SUCCESS)
 }

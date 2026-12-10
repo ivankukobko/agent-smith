@@ -226,6 +226,13 @@ impl Policy {
         self
     }
 
+    /// The same policy in another approval mode.
+    #[must_use]
+    pub fn with_approval(mut self, approval: ApprovalMode) -> Self {
+        self.approval = approval;
+        self
+    }
+
     pub fn sandboxed(&self) -> bool {
         self.sandboxed
     }

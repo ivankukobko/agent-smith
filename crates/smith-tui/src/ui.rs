@@ -147,7 +147,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let s = &app.status;
     let mut parts = vec![
         format!("smith · {}", s.model),
-        s.approval.clone(),
+        format!("{} mode", s.mode),
         s.root.clone(),
     ];
     if s.tokens > 0 {

@@ -12,9 +12,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use smith_config::{ApprovalMode, Config, ProviderConfig, ProviderKind, SecretRef};
+use smith_config::{Config, ProviderConfig, ProviderKind, SecretRef};
 use smith_core::{Session, SessionConfig};
-use smith_tui::Choice;
+use smith_tui::{Choice, Mode};
 
 const LMSTUDIO_URL: &str = "http://localhost:1234/v1";
 const ANTHROPIC_MODELS: [(&str, &str); 3] = [
@@ -336,7 +336,9 @@ pub(crate) struct Switcher {
     pub config: Mutex<Config>,
     pub env: BTreeMap<String, String>,
     pub user_file: Option<PathBuf>,
-    pub approval: ApprovalMode,
+    /// The mode and model the session is in, for its system prompt.
+    pub mode: Mutex<Mode>,
+    pub model: Mutex<String>,
     pub tool_names: Vec<String>,
     pub sandbox_note: Option<String>,
     /// What the last listing found.
@@ -353,8 +355,23 @@ impl Switcher {
     }
 }
 
-impl smith_tui::Models for Switcher {
-    fn list(&self) -> BoxFuture<'static, Vec<Choice>> {
+impl Switcher {
+    /// The system prompt for `model` in the current mode.
+    fn prompt(&self, session: &Session, model: &str) -> String {
+        let mode = *lock(&self.mode);
+        let names: Vec<&str> = self.tool_names.iter().map(String::as_str).collect();
+        let mut prompt =
+            smith_core::system_prompt(session.workspace(), mode.approval(), &names, model);
+        prompt.extend(self.sandbox_note.clone());
+        if mode == Mode::Plan {
+            prompt.push_str(smith_core::PLAN_MODE);
+        }
+        prompt
+    }
+}
+
+impl smith_tui::Host for Switcher {
+    fn models(&self) -> BoxFuture<'static, Vec<Choice>> {
         let config = lock(&self.config).clone();
         let env = self.env.clone();
         let found = self.found.clone();
@@ -366,24 +383,23 @@ impl smith_tui::Models for Switcher {
         })
     }
 
-    fn switch(&self, id: &str, session: &mut Session) -> Result<(), String> {
+    fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String> {
         let found = self.found(id);
         let provider = id
             .split_once('/')
             .map(|(p, _)| p)
             .ok_or_else(|| format!("{id} isn't <provider>/<model>"))?;
-        let mut config = lock(&self.config);
-        if !config.providers.contains_key(provider)
-            && let Some(new) = found.as_ref().and_then(|f| f.new_provider)
-        {
-            config.providers.insert(new.name().to_owned(), new.config());
-        }
-        let setup = crate::setup::model_setup(&config, id, found.and_then(|f| f.context_window))
-            .map_err(|e| format!("{e:#}"))?;
-        let names: Vec<&str> = self.tool_names.iter().map(String::as_str).collect();
-        let mut system_prompt =
-            smith_core::system_prompt(session.workspace(), self.approval, &names, id);
-        system_prompt.extend(self.sandbox_note.clone());
+        let setup = {
+            let mut config = lock(&self.config);
+            if !config.providers.contains_key(provider)
+                && let Some(new) = found.as_ref().and_then(|f| f.new_provider)
+            {
+                config.providers.insert(new.name().to_owned(), new.config());
+            }
+            crate::setup::model_setup(&config, id, found.and_then(|f| f.context_window))
+                .map_err(|e| format!("{e:#}"))?
+        };
+        let system_prompt = self.prompt(session, id);
         let limits = session.config().limits.clone();
         session.switch_model(
             setup.provider,
@@ -396,10 +412,11 @@ impl smith_tui::Models for Switcher {
                 price: setup.price,
             },
         );
+        *lock(&self.model) = id.to_owned();
         Ok(())
     }
 
-    fn save_default(&self, id: &str) -> Result<String, String> {
+    fn save_default_model(&self, id: &str) -> Result<String, String> {
         let Some(path) = &self.user_file else {
             return Err(
                 "there is no user config directory (set HOME or AGENT_SMITH_CONFIG_DIR)".into(),
@@ -413,6 +430,14 @@ impl smith_tui::Models for Switcher {
         });
         save_default(path, &found).map_err(|e| format!("{e:#}"))?;
         Ok(format!("saved as default_model in {}", path.display()))
+    }
+
+    fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {
+        *lock(&self.mode) = mode;
+        let model = lock(&self.model).clone();
+        let prompt = self.prompt(session, &model);
+        session.set_approval(mode.approval(), prompt);
+        Ok(())
     }
 }
 

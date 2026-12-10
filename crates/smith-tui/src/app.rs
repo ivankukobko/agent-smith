@@ -3,7 +3,85 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use smith_core::{AgentEvent, ApprovalRequest, StopReason, TurnReport};
 
+use smith_config::ApprovalMode;
+
 use crate::picker::{Choice, Picked, Picker};
+
+/// How the agent works: plan first (read-only, ends with a plan), or one of the approval modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Plan,
+    Approval(ApprovalMode),
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Mode::Approval(ApprovalMode::Ask)
+    }
+}
+
+impl Mode {
+    /// Shift+Tab goes ask → auto-edit → auto → plan → ask. Read-only is left out (`/mode read-only`).
+    pub fn next(self) -> Self {
+        match self {
+            Mode::Approval(ApprovalMode::Ask) => Mode::Approval(ApprovalMode::AutoEdit),
+            Mode::Approval(ApprovalMode::AutoEdit) => Mode::Approval(ApprovalMode::Auto),
+            Mode::Approval(ApprovalMode::Auto) => Mode::Plan,
+            Mode::Plan | Mode::Approval(ApprovalMode::ReadOnly) => {
+                Mode::Approval(ApprovalMode::Ask)
+            }
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        if name == "plan" {
+            return Some(Mode::Plan);
+        }
+        ApprovalMode::ALL
+            .into_iter()
+            .find(|m| m.as_str() == name)
+            .map(Mode::Approval)
+    }
+
+    /// The approval mode the policy runs in: plan mode only reads.
+    pub fn approval(self) -> ApprovalMode {
+        match self {
+            Mode::Plan => ApprovalMode::ReadOnly,
+            Mode::Approval(m) => m,
+        }
+    }
+
+    /// What the mode lets the agent do, for the user.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Mode::Plan => "reads and proposes a plan; changes nothing",
+            Mode::Approval(ApprovalMode::ReadOnly) => "only reads",
+            Mode::Approval(ApprovalMode::Ask) => "asks before each edit and command",
+            Mode::Approval(ApprovalMode::AutoEdit) => "edits without asking; asks before commands",
+            Mode::Approval(ApprovalMode::Auto) => {
+                "edits and runs sandboxed commands without asking"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Mode::Plan => f.write_str("plan"),
+            Mode::Approval(m) => f.write_str(m.as_str()),
+        }
+    }
+}
+
+/// What the open picker is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerKind {
+    #[default]
+    Model,
+    /// After a plan: carry it out, and in which mode.
+    Plan,
+}
 
 /// Lines of a tool's output shown under it.
 const OUTPUT_PREVIEW_LINES: usize = 4;
@@ -53,6 +131,10 @@ pub enum Action {
         id: String,
         save: bool,
     },
+    /// Switch to the mode (the first); the second is the one before, to go back to if that fails.
+    SetMode(Mode, Mode),
+    /// Switch to the mode, then send the prompt.
+    SetModeAndSend(Mode, Mode, String),
 }
 
 /// An approval waiting for the user.
@@ -65,7 +147,7 @@ pub struct Pending {
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub model: String,
-    pub approval: String,
+    pub mode: Mode,
     pub root: String,
     pub tokens: u64,
     pub cost_usd: Option<f64>,
@@ -83,6 +165,7 @@ pub struct App {
     pub pending: Option<Pending>,
     /// The model picker, when open.
     pub picker: Option<Picker>,
+    pub picker_kind: PickerKind,
     /// Lines scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
     history: Vec<String>,
@@ -90,9 +173,12 @@ pub struct App {
     history_pos: Option<usize>,
 }
 
-pub const HELP: &str = "Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
+/// Sent when the user accepts a plan.
+const PLAN_GO: &str = "Go ahead: carry out the plan.";
+
+pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
 quits · PageUp/PageDown scroll · Up/Down recall earlier prompts\n\
-/model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /clear starts \
+/mode shows the modes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /clear starts \
 a new conversation · /help · /quit";
 
 impl App {
@@ -127,7 +213,22 @@ impl App {
                 Picked::Chosen { index, save } => {
                     let id = picker.choices[index].label.clone();
                     self.picker = None;
-                    Action::SwitchModel { id, save }
+                    match self.picker_kind {
+                        PickerKind::Model => Action::SwitchModel { id, save },
+                        PickerKind::Plan => {
+                            let mode = match index {
+                                0 => Mode::Approval(ApprovalMode::AutoEdit),
+                                1 => Mode::Approval(ApprovalMode::Ask),
+                                _ => return Action::None,
+                            };
+                            let previous = std::mem::replace(&mut self.status.mode, mode);
+                            Action::SetModeAndSend(
+                                mode,
+                                previous,
+                                self.start_prompt(PLAN_GO.to_owned()),
+                            )
+                        }
+                    }
                 }
             };
         }
@@ -143,6 +244,7 @@ impl App {
                 }
             }
             KeyCode::Char('d') if ctrl && self.input.is_empty() && !self.busy => Action::Quit,
+            KeyCode::BackTab => self.change_mode(self.status.mode.next()),
             KeyCode::Char('u') if ctrl => {
                 self.set_input(String::new());
                 Action::None
@@ -259,6 +361,33 @@ impl App {
                     ));
                     Action::None
                 }
+                "mode" if arg.is_empty() => {
+                    let modes: Vec<String> = [
+                        Mode::Plan,
+                        Mode::Approval(ApprovalMode::ReadOnly),
+                        Mode::Approval(ApprovalMode::Ask),
+                        Mode::Approval(ApprovalMode::AutoEdit),
+                        Mode::Approval(ApprovalMode::Auto),
+                    ]
+                    .iter()
+                    .map(|m| format!("{m}: {}", m.describe()))
+                    .collect();
+                    self.entries.push(Entry::Notice(format!(
+                        "mode: {}. Shift+Tab cycles; /mode <name> picks one:\n{}",
+                        self.status.mode,
+                        modes.join("\n")
+                    )));
+                    Action::None
+                }
+                "mode" => match Mode::parse(arg) {
+                    Some(mode) => self.change_mode(mode),
+                    None => {
+                        self.entries.push(Entry::Error(format!(
+                            "unknown mode {arg:?}: plan, read-only, ask, auto-edit or auto"
+                        )));
+                        Action::None
+                    }
+                },
                 "model" if arg.is_empty() => Action::Models,
                 "model" => Action::SwitchModel {
                     id: arg.to_owned(),
@@ -282,10 +411,44 @@ impl App {
         self.history.push(text.clone());
         self.history_pos = None;
         self.set_input(String::new());
+        Action::Submit(self.start_prompt(text))
+    }
+
+    /// Shows `text` as the user's prompt and marks the app busy; returns it, to send.
+    fn start_prompt(&mut self, text: String) -> String {
         self.entries.push(Entry::User(text.clone()));
         self.busy = true;
         self.scroll = 0;
-        Action::Submit(text)
+        text
+    }
+
+    fn change_mode(&mut self, mode: Mode) -> Action {
+        if self.busy {
+            self.entries.push(Entry::Notice(
+                "the mode can change when this prompt finishes (or press Ctrl+C)".into(),
+            ));
+            return Action::None;
+        }
+        // Shown at once, so a quick second Shift+Tab moves on from here.
+        let previous = std::mem::replace(&mut self.status.mode, mode);
+        Action::SetMode(mode, previous)
+    }
+
+    /// After a prompt in plan mode: offer to carry the plan out.
+    fn offer_plan(&mut self) {
+        self.picker_kind = PickerKind::Plan;
+        self.picker = Some(Picker::new(
+            "Carry out this plan?",
+            "The agent proposed a plan above. Carrying it out leaves plan mode.",
+            vec![
+                Choice::new(
+                    "Yes, in auto-edit mode",
+                    "edits without asking; asks before commands",
+                ),
+                Choice::new("Yes, in ask mode", "asks before each edit and command"),
+                Choice::new("No, keep planning", "stay in plan mode; say what to change"),
+            ],
+        ));
     }
 
     fn recall(&mut self, older: bool) {
@@ -345,6 +508,7 @@ impl App {
             .iter()
             .position(|m| m.label == self.status.model)
             .unwrap_or(0);
+        self.picker_kind = PickerKind::Model;
         self.picker = Some(
             Picker::new(
                 "Model",
@@ -427,7 +591,14 @@ impl App {
                 self.status.tokens = report.usage.total();
                 self.status.cost_usd = report.cost_usd;
                 let why = match report.stop {
-                    StopReason::EndTurn => return,
+                    StopReason::EndTurn => {
+                        if self.status.mode == Mode::Plan
+                            && matches!(self.entries.last(), Some(Entry::Assistant(_)))
+                        {
+                            self.offer_plan();
+                        }
+                        return;
+                    }
                     StopReason::Cancelled => "cancelled".to_owned(),
                     StopReason::LimitReached { limit } => format!("stopped: {limit} limit reached"),
                     StopReason::Stuck { detail } => {
@@ -537,6 +708,45 @@ mod tests {
             app.entries.last(),
             Some(&Entry::Notice("denied: Run cargo test".into()))
         );
+    }
+
+    #[test]
+    fn accepting_a_plan_switches_mode_and_sends_the_go_ahead() {
+        let mut app = App::new(Status {
+            mode: Mode::Plan,
+            ..Status::default()
+        });
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Enter));
+        app.on_event(AgentEvent::TextDelta {
+            text: "1. Do it".into(),
+        });
+        app.finished(Ok(TurnReport {
+            stop: StopReason::EndTurn,
+            text: "1. Do it".into(),
+            turns: 1,
+            tool_calls: 0,
+            usage: smith_core::Usage::default(),
+            cost_usd: None,
+            duration_ms: 1,
+        }));
+        assert!(app.picker.is_some());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::SetModeAndSend(
+                Mode::Approval(ApprovalMode::AutoEdit),
+                Mode::Plan,
+                PLAN_GO.to_owned()
+            )
+        );
+        assert_eq!(app.status.mode, Mode::Approval(ApprovalMode::AutoEdit));
+        assert!(app.busy);
+        assert_eq!(app.entries.last(), Some(&Entry::User(PLAN_GO.to_owned())));
+        assert_eq!(
+            Mode::parse("auto-edit"),
+            Some(Mode::Approval(ApprovalMode::AutoEdit))
+        );
+        assert_eq!(Mode::parse("nope"), None);
     }
 
     #[test]

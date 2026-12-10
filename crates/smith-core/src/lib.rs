@@ -18,7 +18,7 @@ mod session;
 mod stuck;
 mod tool_search;
 
-pub use prompt::{AGENTS_MD_MAX_BYTES, system_prompt};
+pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
 pub use session::{Price, Session, SessionConfig};
 pub use smith_providers::Usage;
 
