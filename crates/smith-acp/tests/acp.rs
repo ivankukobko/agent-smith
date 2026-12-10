@@ -662,6 +662,7 @@ where
     seen
 }
 
+#[cfg(unix)]
 fn tool_output(updates: &[acp::SessionUpdate], call: &str) -> Vec<acp::ToolCallContent> {
     updates
         .iter()
@@ -677,6 +678,7 @@ fn tool_output(updates: &[acp::SessionUpdate], call: &str) -> Vec<acp::ToolCallC
         .expect("a final update")
 }
 
+#[cfg(unix)]
 fn content_text(content: &[acp::ToolCallContent]) -> String {
     content
         .iter()
