@@ -1,6 +1,6 @@
 //! Building a session from config: shared by `smith exec` and `smith acp`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ pub(crate) struct Built {
 /// Loads config for `opts.cwd` and builds a session in its workspace root.
 pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> Result<Built> {
     let loaded = smith_config::load(opts)?;
-    let notices = ignored_notice(&loaded).into_iter().collect();
+    let mut notices: Vec<String> = ignored_notice(&loaded).into_iter().collect();
     let config = loaded.config;
 
     let (provider_name, model) = split_model(&config)?;
@@ -62,6 +62,10 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
 
     let root = smith_core::find_workspace_root(&opts.cwd);
+    notices.extend(broad_workspace_warning(
+        &root,
+        smith_policy::home_dir().as_deref(),
+    ));
     let policy = Policy::new(&config, smith_policy::home_dir().as_deref())?;
     let workspace = Workspace::open(&root, policy.paths().clone())
         .with_context(|| format!("opening workspace {}", root.display()))?;
@@ -93,6 +97,27 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
     })
 }
 
+/// Warns when the workspace is the home directory, one of its parents, or a filesystem root: that happens when
+/// `smith` starts outside any project (no `.git` or `.agent-smith/` above the current directory), and gives the
+/// agent far more to read than the user probably meant.
+fn broad_workspace_warning(root: &Path, home: Option<&Path>) -> Option<String> {
+    let what = if root.parent().is_none() {
+        "a filesystem root"
+    } else if home == Some(root) {
+        "your home directory"
+    } else if home.is_some_and(|h| h.starts_with(root)) {
+        "a folder above your home directory"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "warning: the workspace is {what} ({}), because no .git or .agent-smith/ was found above the current \
+         directory. The agent can read everything under it except denied paths. Start smith inside a project \
+         folder, or pass -C <project>.",
+        root.display()
+    ))
+}
+
 /// Says which settings of an untrusted project config were ignored, if any.
 fn ignored_notice(loaded: &smith_config::LoadedConfig) -> Option<String> {
     let project = loaded.project.as_ref()?;
@@ -115,4 +140,21 @@ fn split_model(config: &Config) -> Result<(&str, &str)> {
     model_ref
         .split_once('/')
         .ok_or_else(|| anyhow!("model {model_ref:?} must look like <provider>/<model>"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warns_only_for_home_its_parents_and_roots() {
+        let home = Path::new("/home/u");
+        let warn = |root: &str| broad_workspace_warning(Path::new(root), Some(home));
+        assert!(warn("/home/u").is_some_and(|w| w.contains("your home directory")));
+        assert!(warn("/home").is_some_and(|w| w.contains("above your home")));
+        assert!(warn("/").is_some_and(|w| w.contains("filesystem root")));
+        assert_eq!(warn("/home/u/code/app"), None);
+        assert_eq!(warn("/tmp/scratch"), None);
+        assert!(broad_workspace_warning(Path::new("/"), None).is_some());
+    }
 }

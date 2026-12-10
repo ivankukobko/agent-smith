@@ -221,3 +221,42 @@ async fn exec_reports_ignored_untrusted_project_settings() {
         "the user's model is used: {stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_warns_when_the_workspace_is_the_home_directory() {
+    let server = FakeServer::start(vec![Reply::sse(ANSWER), Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    let home = fx.user.parent().expect("parent").join("home");
+    fs::create_dir_all(&home).expect("mkdir");
+    let run = |cwd: PathBuf| {
+        let (user, home) = (fx.user.clone(), home.clone());
+        tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_smith"))
+                .args(["exec", "hi"])
+                .current_dir(cwd)
+                .env("AGENT_SMITH_CONFIG_DIR", user)
+                .env("HOME", home)
+                .env_remove("AGENT_SMITH_MODEL")
+                .env_remove("AGENT_SMITH_APPROVAL")
+                .output()
+                .expect("run smith")
+        })
+    };
+
+    let out = run(home.clone()).await.expect("join");
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the workspace is your home directory") && stderr.contains("-C <project>"),
+        "{stderr}"
+    );
+
+    let out = run(fx.work.clone()).await.expect("join");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("warning: the workspace"),
+        "a project: {stderr}"
+    );
+}

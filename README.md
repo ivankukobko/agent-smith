@@ -65,6 +65,11 @@ Ollama does not reject an oversized prompt, it silently drops the start of the c
 `3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C).
 Tools that would need approval are refused in `exec` (there is nobody to ask).
 
+The agent works in one folder, the *workspace*, and can't reach outside it. It is found from where you start
+`smith` (or `-C <dir>`): the nearest folder above with `.agent-smith/`, else the nearest with `.git`, else the
+current directory. Started outside any project, that can be your whole home directory; `smith` warns when the
+workspace is your home directory, a folder above it, or a filesystem root.
+
 ## Editors (ACP)
 
 `smith acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) (v1) on stdin/stdout. The editor
