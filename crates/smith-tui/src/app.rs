@@ -82,6 +82,8 @@ pub enum PickerKind {
     Model,
     /// After a plan: carry it out, and in which mode.
     Plan,
+    /// A saved conversation to resume.
+    Session,
 }
 
 /// Lines of a tool's output shown under it.
@@ -142,6 +144,10 @@ pub enum Action {
     SetModeAndSend(Mode, Mode, String),
     /// Show the workspace's changes (`git diff`).
     Diff,
+    /// List the saved conversations, to pick one to resume.
+    Sessions,
+    /// Resume the saved conversation with this id.
+    Resume(String),
 }
 
 /// An approval waiting for the user.
@@ -175,6 +181,10 @@ pub struct App {
     pub picker_kind: PickerKind,
     /// A full-screen view over everything, when open.
     pub viewer: Option<Viewer>,
+    /// The ids of the conversations in the resume picker, in its order.
+    pub session_ids: Vec<String>,
+    /// A saved conversation to resume as the app starts.
+    pub resume: Option<String>,
     /// Lines scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
     history: Vec<String>,
@@ -187,8 +197,8 @@ const PLAN_GO: &str = "Go ahead: carry out the plan.";
 
 pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
 quits · PageUp/PageDown scroll · Up/Down recall earlier prompts\n\
-/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /clear starts \
-a new conversation · /help · /quit";
+/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /undo reverts the files changed by the last prompt · /new (or /clear) starts \
+a new conversation · /resume picks up a saved one · /help · /quit";
 
 impl App {
     pub fn new(status: Status) -> Self {
@@ -236,6 +246,10 @@ impl App {
                     self.picker = None;
                     match self.picker_kind {
                         PickerKind::Model => Action::SwitchModel { id, save },
+                        PickerKind::Session => match self.session_ids.get(index) {
+                            Some(id) => Action::Resume(id.clone()),
+                            None => Action::None,
+                        },
                         PickerKind::Plan => {
                             let mode = match index {
                                 0 => Mode::Approval(ApprovalMode::AutoEdit),
@@ -380,7 +394,7 @@ impl App {
                     self.entries.push(Entry::Notice(HELP.to_owned()));
                     Action::None
                 }
-                "model" | "undo" | "clear" if self.busy => {
+                "model" | "undo" | "clear" | "new" | "resume" if self.busy => {
                     self.entries.push(Entry::Notice(
                         "wait for the prompt to finish, or press Ctrl+C".into(),
                     ));
@@ -420,10 +434,12 @@ impl App {
                     save: false,
                 },
                 "undo" => Action::Undo,
-                "clear" => {
+                "clear" | "new" => {
                     self.entries.clear();
                     Action::Clear
                 }
+                "resume" if arg.is_empty() => Action::Sessions,
+                "resume" => Action::Resume(arg.to_owned()),
                 other => {
                     self.entries
                         .push(Entry::Error(format!("unknown command /{other}; try /help")));
@@ -563,6 +579,38 @@ impl App {
     }
 
     /// Opens the model picker on `models`, with the current one selected.
+    /// Offers the saved conversations to resume.
+    pub fn open_sessions(&mut self, sessions: Vec<smith_core::SessionInfo>, now: u64) {
+        if sessions.is_empty() {
+            self.entries.push(Entry::Notice(
+                "no saved conversations in this workspace".into(),
+            ));
+            return;
+        }
+        let choices = sessions
+            .iter()
+            .map(|s| {
+                let prompts = if s.prompts == 1 { "prompt" } else { "prompts" };
+                Choice::new(
+                    &s.title,
+                    format!(
+                        "{} · {} {prompts} · {}",
+                        ago(now, s.updated),
+                        s.prompts,
+                        s.model
+                    ),
+                )
+            })
+            .collect();
+        self.session_ids = sessions.into_iter().map(|s| s.id).collect();
+        self.picker = Some(Picker::new(
+            "Resume a conversation",
+            "Its messages replace the current ones; the files stay as they are now.",
+            choices,
+        ));
+        self.picker_kind = PickerKind::Session;
+    }
+
     pub fn open_models(&mut self, models: Vec<Choice>) {
         if models.is_empty() {
             self.entries.push(Entry::Error(
@@ -685,7 +733,19 @@ impl App {
     }
 }
 
-fn preview_of(output: &str) -> String {
+/// How long before `now` the unix time `then` was, roughly.
+pub(crate) fn ago(now: u64, then: u64) -> String {
+    let secs = now.saturating_sub(then);
+    match secs {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        86_400..172_800 => "yesterday".to_owned(),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+pub(crate) fn preview_of(output: &str) -> String {
     let lines: Vec<&str> = output.lines().collect();
     let mut preview: Vec<String> = lines
         .iter()

@@ -109,6 +109,14 @@
         "lazy_over": 30,
         "editor_servers": true
       }
+    },
+    "sessions": {
+      "description": "Saved conversations, for `/resume` and `smith --continue`.",
+      "$ref": "#/$defs/SessionsConfig",
+      "default": {
+        "save": true,
+        "keep": 50
+      }
     }
   },
   "additionalProperties": false,
@@ -581,6 +589,25 @@
         "eager",
         "lazy"
       ]
+    },
+    "SessionsConfig": {
+      "description": "Saved conversations. They hold whatever the model read, so they are private to you (0600 on Unix) and only\nthe newest `keep` per workspace stay.",
+      "type": "object",
+      "properties": {
+        "save": {
+          "description": "Save each conversation in the state directory after every prompt.",
+          "type": "boolean",
+          "default": true
+        },
+        "keep": {
+          "description": "Saved conversations kept per workspace; older ones are deleted.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 50
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

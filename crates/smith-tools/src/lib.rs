@@ -21,7 +21,7 @@ mod shell;
 mod workspace;
 
 pub use audit::{AuditEntry, AuditEvent, AuditLog, error_head};
-pub use checkpoint::{Checkpoint, CheckpointStore, Entry, Manifest, Undone};
+pub use checkpoint::{Checkpoint, CheckpointStore, Entry, Manifest, Undone, workspace_key};
 pub use diff::unified_diff;
 pub use edit::{EditFile, WriteFile};
 pub use editor::{Editor, TerminalCommand, TerminalOutput};

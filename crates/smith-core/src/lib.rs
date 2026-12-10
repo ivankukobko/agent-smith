@@ -15,12 +15,16 @@ use serde_json::Value;
 mod context;
 mod prompt;
 mod session;
+mod store;
 mod stuck;
 mod tool_search;
 
 pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
 pub use session::{Price, Session, SessionConfig};
 pub use smith_providers::Usage;
+pub use store::{
+    SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, unix_now,
+};
 
 /// Why a prompt stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

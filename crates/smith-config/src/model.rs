@@ -36,6 +36,28 @@ pub struct Config {
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     /// How MCP tools reach the model, and whether editors may add servers.
     pub mcp: McpConfig,
+    /// Saved conversations, for `/resume` and `smith --continue`.
+    pub sessions: SessionsConfig,
+}
+
+/// Saved conversations. They hold whatever the model read, so they are private to you (0600 on Unix) and only
+/// the newest `keep` per workspace stay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionsConfig {
+    /// Save each conversation in the state directory after every prompt.
+    pub save: bool,
+    /// Saved conversations kept per workspace; older ones are deleted.
+    pub keep: usize,
+}
+
+impl Default for SessionsConfig {
+    fn default() -> Self {
+        Self {
+            save: true,
+            keep: 50,
+        }
+    }
 }
 
 /// How MCP tools reach the model, and whether editors may add servers.
@@ -94,6 +116,7 @@ impl Default for Config {
             policy: PolicyConfig::default(),
             mcp_servers: BTreeMap::new(),
             mcp: McpConfig::default(),
+            sessions: SessionsConfig::default(),
         }
     }
 }

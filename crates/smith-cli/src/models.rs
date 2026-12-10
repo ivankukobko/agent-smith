@@ -14,6 +14,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use smith_config::{Config, ProviderConfig, ProviderKind, SecretRef};
 use smith_core::{Session, SessionConfig};
+use smith_core::{SessionInfo, SessionStore};
 use smith_tui::{Choice, Mode};
 
 const LMSTUDIO_URL: &str = "http://localhost:1234/v1";
@@ -343,6 +344,15 @@ pub(crate) struct Switcher {
     pub sandbox_note: Option<String>,
     /// What the last listing found.
     pub found: Arc<Mutex<Vec<Found>>>,
+    /// Where conversations are saved; `None` when saving is off or there's no state directory.
+    pub sessions: Option<SessionStore>,
+    /// The conversation being saved to: its id and when it started.
+    pub conversation: Mutex<(String, u64)>,
+}
+
+/// A new conversation's id and start time.
+pub(crate) fn new_conversation() -> (String, u64) {
+    (SessionStore::new_id(), smith_core::unix_now())
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -434,6 +444,47 @@ impl smith_tui::Host for Switcher {
 
     fn diff(&self, session: &Session) -> Result<String, String> {
         crate::gitdiff::workspace_diff(session.workspace().root())
+    }
+
+    fn save_session(&self, session: &Session) -> Result<(), String> {
+        let Some(store) = &self.sessions else {
+            return Ok(());
+        };
+        let (id, created) = lock(&self.conversation).clone();
+        let model = lock(&self.model).clone();
+        store
+            .save(&id, created, &model, session.messages())
+            .map_err(|e| format!("{}: {e}", store.dir().display()))
+    }
+
+    fn saved_sessions(&self) -> Vec<SessionInfo> {
+        self.sessions
+            .as_ref()
+            .map(SessionStore::list)
+            .unwrap_or_default()
+    }
+
+    fn resume_session(&self, id: &str, session: &mut Session) -> Result<String, String> {
+        let Some(store) = &self.sessions else {
+            return Err("saving conversations is off ([sessions] save = false) or there is no state directory".into());
+        };
+        let saved = store.load(id).map_err(|e| e.to_string())?;
+        session.restore(saved.messages);
+        *lock(&self.conversation) = (saved.id, saved.created);
+        let model = lock(&self.model).clone();
+        let used = if saved.model == model {
+            String::new()
+        } else {
+            format!(" (saved with {}; continuing with {model})", saved.model)
+        };
+        Ok(format!(
+            "resumed \"{}\"{used}; the files are as they are now, not as they were then",
+            saved.title
+        ))
+    }
+
+    fn new_session(&self) {
+        *lock(&self.conversation) = new_conversation();
     }
 
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {

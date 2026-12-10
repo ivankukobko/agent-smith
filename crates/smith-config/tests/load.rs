@@ -312,6 +312,25 @@ fn untrusted_project_can_turn_editor_mcp_servers_off_but_not_on() {
 }
 
 #[test]
+fn untrusted_project_can_stop_saving_sessions_but_not_keep_more() {
+    let f = Fixture::new();
+    f.user("[sessions]\nkeep = 10");
+    f.project("[sessions]\nsave = false\nkeep = 500");
+    let loaded = f.load();
+    assert!(!loaded.config.sessions.save);
+    assert_eq!(loaded.config.sessions.keep, 10);
+    assert_eq!(loaded.ignored_project_keys, ["sessions.keep"]);
+
+    let f = Fixture::new();
+    f.user("[sessions]\nsave = false");
+    f.project("[sessions]\nsave = true\nkeep = 3");
+    let loaded = f.load();
+    assert!(!loaded.config.sessions.save);
+    assert_eq!(loaded.config.sessions.keep, 3);
+    assert_eq!(loaded.ignored_project_keys, ["sessions.save"]);
+}
+
+#[test]
 fn policy_lists_concatenate_across_layers() {
     let f = Fixture::new();
     f.system("[policy.commands]\ndeny = [[\"sudo\"]]");

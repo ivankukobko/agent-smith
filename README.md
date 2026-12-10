@@ -159,9 +159,16 @@ When it finishes, smith asks whether to carry the plan out, in auto-edit or ask 
 
 Commands: `/model` picks another model (Enter: for this session; `s`: also make it the default), or
 `/model provider/name`; `/diff` shows the workspace's uncommitted changes (`git diff` against `HEAD`, plus
-untracked files); `/undo` reverts the files the last prompt changed; `/clear` starts a new conversation;
-`/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
+untracked files); `/undo` reverts the files the last prompt changed; `/new` (or `/clear`) starts a new
+conversation; `/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
+
+**Saved conversations.** Each conversation is saved after every prompt, under the state directory
+(`~/.local/state/agent-smith/sessions/`, one folder per workspace). `/resume` lists this workspace's, newest
+first; `smith --continue` (`-c`) starts with the latest and `smith --resume <id>` with a given one. Resuming
+brings back the messages, not the files: they stay as they are now. The files hold whatever the model read, so
+they are readable only by you (0600) and only the newest 50 per workspace are kept; `[sessions] save = false`
+turns saving off and `keep` changes the number.
 
 **First run.** With no model set up, `smith` finds what you have (the same list) and asks which to use. It shows
 the user config it would write (`default_model`, the provider if new, and the context window a local server

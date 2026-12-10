@@ -110,6 +110,10 @@ pub(crate) fn build_session(
         tool_names: tool_names.iter().map(|&n| n.to_owned()).collect(),
         sandbox_note,
         found: Arc::default(),
+        sessions: state_dir().filter(|_| config.sessions.save).map(|state| {
+            smith_core::SessionStore::new(&state, workspace.root(), config.sessions.keep)
+        }),
+        conversation: std::sync::Mutex::new(crate::models::new_conversation()),
     });
 
     let audit = state_dir().map(|state| Arc::new(AuditLog::new(&state, workspace.root())));

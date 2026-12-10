@@ -299,6 +299,17 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                     }
                 }
             }
+            "sessions" => {
+                for sk in sub("sessions").into_iter().flat_map(Table::keys) {
+                    match sk.as_str() {
+                        "save" if !project.sessions.save => config.sessions.save = false,
+                        "keep" if project.sessions.keep <= config.sessions.keep => {
+                            config.sessions.keep = project.sessions.keep;
+                        }
+                        _ => ignored.push(format!("sessions.{sk}")),
+                    }
+                }
+            }
             "policy" => {
                 let policy = sub("policy");
                 let section =

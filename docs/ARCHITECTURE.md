@@ -179,7 +179,12 @@ Rules that hold the shape together:
      on `similar`); it rides on `AgentEvent::ToolCall` and `ApprovalRequest`, so approvals and the transcript
      show it. A full-screen viewer shows long diffs (`v` in an approval), the latest tool call (Ctrl+O) and
      `/diff`, which runs git with external diff drivers, textconv and fsmonitor off (it runs unsandboxed).
-  5. Next: saved sessions (`/resume`, `/new`), then several chats; `@file`,
+  5. *(done)* Saved conversations. `smith_core::SessionStore` writes one JSON file per conversation
+     (`<state>/sessions/<workspace key>/<id>.json`, rewritten atomically after each prompt, 0600, newest
+     `sessions.keep` kept). `Host::{save_session, saved_sessions, resume_session, new_session}`; resuming
+     calls `Session::restore` and rebuilds the transcript from the messages. `/resume`, `/new`, `--continue`,
+     `--resume <id>`. ACP `session/load` can use the same store later.
+  6. Next: several chats; `@file`,
      `!command`, queued prompts, full tool output, a context gauge; rewind, a to-do panel, custom commands.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.

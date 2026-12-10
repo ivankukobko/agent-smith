@@ -34,6 +34,14 @@ struct Cli {
     #[arg(short = 'C', long = "cwd", global = true, value_name = "DIR")]
     cwd: Option<PathBuf>,
 
+    /// Pick up this workspace's latest saved conversation (interactive UI).
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    continue_latest: bool,
+
+    /// Pick up the saved conversation with this id (interactive UI; `/resume` lists them).
+    #[arg(long, value_name = "ID")]
+    resume: Option<String>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -166,7 +174,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Some(Command::Exec { json, prompt }) => return exec::run(&opts, prompt, json),
         Some(Command::Acp) => return acp::run(&opts),
-        None => return tui::run(&opts),
+        None => {
+            let resume = match (cli.continue_latest, cli.resume) {
+                (true, _) => tui::Resume::Latest,
+                (false, Some(id)) => tui::Resume::Id(id),
+                (false, None) => tui::Resume::No,
+            };
+            return tui::run(&opts, resume);
+        }
         _ => {}
     }
     let mut out = io::stdout().lock();

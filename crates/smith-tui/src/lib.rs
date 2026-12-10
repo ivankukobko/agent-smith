@@ -16,7 +16,10 @@ use futures_util::future::{self, BoxFuture};
 use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use smith_core::{AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, TurnReport};
+use smith_core::{
+    AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, SessionInfo, TurnReport,
+};
+use smith_providers::{ContentBlock, Role};
 use tokio::sync::{mpsc, oneshot};
 
 pub use app::{App, Entry, Mode, Status, ToolState};
@@ -36,6 +39,76 @@ pub trait Host: Send + Sync {
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String>;
     /// The changes in `session`'s workspace, as a unified diff (`git diff`, untracked files listed).
     fn diff(&self, session: &Session) -> Result<String, String>;
+    /// Saves the conversation so far; called after each prompt.
+    fn save_session(&self, session: &Session) -> Result<(), String> {
+        let _ = session;
+        Ok(())
+    }
+    /// This workspace's saved conversations, newest first.
+    fn saved_sessions(&self) -> Vec<SessionInfo> {
+        Vec::new()
+    }
+    /// Loads the saved conversation `id` into `session`; later saves go to it. Returns what to tell the user.
+    fn resume_session(&self, id: &str, session: &mut Session) -> Result<String, String> {
+        let _ = (id, session);
+        Err("saved conversations aren't available here".into())
+    }
+    /// Starts a new conversation: later saves go to a new file.
+    fn new_session(&self) {}
+}
+
+/// The transcript of `session`'s conversation, as the app shows it: prompts, answers, and tool calls with their
+/// results.
+pub fn transcript(session: &Session) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for message in session.messages() {
+        for block in &message.content {
+            match (message.role, block) {
+                (Role::User, ContentBlock::Text { text }) => {
+                    entries.push(Entry::User(text.clone()))
+                }
+                (Role::Assistant, ContentBlock::Text { text }) if !text.trim().is_empty() => {
+                    entries.push(Entry::Assistant(text.clone()));
+                }
+                (_, ContentBlock::ToolUse { id, name, input }) => entries.push(Entry::Tool {
+                    id: id.clone(),
+                    title: session.call_title(name, input),
+                    state: app::ToolState::Done,
+                    preview: String::new(),
+                    diff: String::new(),
+                    output: String::new(),
+                }),
+                (
+                    _,
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    },
+                ) => {
+                    let call = entries.iter_mut().rev().find_map(|e| match e {
+                        Entry::Tool {
+                            id,
+                            state,
+                            preview,
+                            output,
+                            ..
+                        } if id == tool_use_id => Some((state, preview, output)),
+                        _ => None,
+                    });
+                    if let Some((state, preview, output)) = call {
+                        if *is_error {
+                            *state = app::ToolState::Failed;
+                        }
+                        *preview = app::preview_of(content);
+                        output.clone_from(content);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    entries
 }
 
 /// One approval the session is waiting for.
@@ -101,6 +174,8 @@ enum Job {
     SwitchModel { id: String, save: bool },
     SetMode { mode: Mode, previous: Mode },
     Diff,
+    Sessions,
+    Resume(String),
 }
 
 /// What that task reports back.
@@ -119,6 +194,9 @@ enum Report {
     ModeKept(Mode),
     /// Text for the viewer: title, whether it's a diff, the text.
     Show(String, bool, String),
+    Sessions(Vec<SessionInfo>),
+    /// A conversation was resumed: its transcript, and what to say about it.
+    Resumed(Vec<Entry>, String),
     /// A job other than a prompt is done.
     JobDone,
 }
@@ -129,6 +207,8 @@ async fn worker(
     mut jobs: mpsc::UnboundedReceiver<Job>,
     out: mpsc::UnboundedSender<Report>,
 ) {
+    // Saving is reported once, not after every prompt.
+    let mut save_failed = false;
     while let Some(job) = jobs.recv().await {
         let prompt = matches!(job, Job::Prompt(..));
         match job {
@@ -139,12 +219,24 @@ async fn worker(
                 };
                 let result = session.run(&prompt, &mut on_event, &cancel).await;
                 let _ = out.send(Report::Finished(result.map_err(|e| e.to_string())));
+                if let Some(host) = &models
+                    && let Err(e) = host.save_session(&session)
+                    && !save_failed
+                {
+                    save_failed = true;
+                    let _ = out.send(Report::Failed(format!(
+                        "couldn't save the conversation: {e}"
+                    )));
+                }
             }
             Job::Undo => {
                 let _ = out.send(undo(&session));
             }
             Job::Clear => {
                 session.clear();
+                if let Some(host) = &models {
+                    host.new_session();
+                }
                 let _ = out.send(Report::Note("new conversation".into()));
             }
             Job::ListModels => {
@@ -153,6 +245,23 @@ async fn worker(
                     None => Vec::new(),
                 };
                 let _ = out.send(Report::Models(list));
+            }
+            Job::Sessions => {
+                let list = models
+                    .as_ref()
+                    .map(|h| h.saved_sessions())
+                    .unwrap_or_default();
+                let _ = out.send(Report::Sessions(list));
+            }
+            Job::Resume(id) => {
+                let report = match &models {
+                    None => Report::Failed("saved conversations aren't available here".into()),
+                    Some(host) => match host.resume_session(&id, &mut session) {
+                        Ok(note) => Report::Resumed(transcript(&session), note),
+                        Err(e) => Report::Failed(format!("can't resume {id}: {e}")),
+                    },
+                };
+                let _ = out.send(report);
             }
             Job::Diff => {
                 let report = match &models {
@@ -306,8 +415,10 @@ impl Tui {
         models: Option<Arc<dyn Host>>,
         status: Status,
         notices: Vec<String>,
+        resume: Option<String>,
     ) -> io::Result<()> {
         let mut app = App::new(status);
+        app.resume = resume;
         for notice in notices {
             app.entries.push(Entry::Notice(notice));
         }
@@ -387,6 +498,10 @@ where
     let mut input_open = true;
     // Jobs other than prompts not yet done (undo, model switches): `input` ending waits for them too.
     let mut waiting = 0usize;
+    if let Some(id) = app.resume.take() {
+        waiting += 1;
+        let _ = jobs.send(Job::Resume(id));
+    }
     loop {
         terminal
             .draw(|frame| ui::draw(frame, &mut app))
@@ -440,6 +555,14 @@ where
                         cancel = Some(token.clone());
                         let _ = jobs.send(Job::Prompt(prompt, token));
                     }
+                    app::Action::Sessions => {
+                        waiting += 1;
+                        let _ = jobs.send(Job::Sessions);
+                    }
+                    app::Action::Resume(id) => {
+                        waiting += 1;
+                        let _ = jobs.send(Job::Resume(id));
+                    }
                     app::Action::Diff => {
                         waiting += 1;
                         let _ = jobs.send(Job::Diff);
@@ -478,6 +601,12 @@ where
                 }
                 Report::ModeKept(mode) => app.status.mode = mode,
                 Report::Show(title, diff, text) => app.show(&title, diff, &text),
+                Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
+                Report::Resumed(entries, note) => {
+                    app.entries = entries;
+                    app.entries.push(Entry::Notice(note));
+                    app.scroll = 0;
+                }
                 Report::JobDone => waiting = waiting.saturating_sub(1),
             },
             Some(ask) = approvals.asks.recv() => {

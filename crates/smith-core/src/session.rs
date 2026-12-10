@@ -169,6 +169,17 @@ impl Session {
         self.messages.clear();
     }
 
+    /// Picks up a saved conversation: its messages replace the history. Files the model read before aren't
+    /// remembered as read, so it reads them again before changing them.
+    pub fn restore(&mut self, messages: Vec<Message>) {
+        self.messages = messages;
+    }
+
+    /// The title frontends show for a call of tool `name` with `input`.
+    pub fn call_title(&self, name: &str, input: &Value) -> String {
+        self.summarize(name, input).title
+    }
+
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }

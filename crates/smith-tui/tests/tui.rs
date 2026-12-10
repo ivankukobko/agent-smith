@@ -13,6 +13,7 @@ use smith_config::{ApprovalMode, Config, Limits};
 use smith_core::{Approver, Session, SessionConfig};
 use smith_policy::Policy;
 use smith_providers::mock::{ScriptedProvider, Step};
+use smith_providers::{ContentBlock, Message, Role};
 use smith_tools::Workspace;
 use smith_tui::{App, Entry, Status, ToolState, approvals, run_app};
 
@@ -162,6 +163,8 @@ async fn slash_commands_run_without_the_model() {
 struct FakeModels {
     switched: std::sync::Mutex<Vec<(String, bool)>>,
     modes: std::sync::Mutex<Vec<smith_tui::Mode>>,
+    /// The message counts saved, one per save.
+    saves: std::sync::Mutex<Vec<usize>>,
 }
 
 impl smith_tui::Host for FakeModels {
@@ -189,6 +192,51 @@ impl smith_tui::Host for FakeModels {
             .expect("lock")
             .push((id.to_owned(), true));
         Ok("saved".into())
+    }
+    fn save_session(&self, session: &Session) -> Result<(), String> {
+        self.saves
+            .lock()
+            .expect("lock")
+            .push(session.messages().len());
+        Ok(())
+    }
+    fn saved_sessions(&self) -> Vec<smith_core::SessionInfo> {
+        vec![smith_core::SessionInfo {
+            id: "1-a".into(),
+            title: "where is the answer".into(),
+            model: "fake/m".into(),
+            updated: smith_core::unix_now() - 120,
+            prompts: 1,
+        }]
+    }
+    fn resume_session(&self, id: &str, session: &mut Session) -> Result<String, String> {
+        assert_eq!(id, "1-a");
+        session.restore(vec![
+            Message::user_text("where is the answer"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "r1".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "README.md"}),
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "r1".into(),
+                    content: "1\tThe answer is 42.".into(),
+                    is_error: false,
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "It's 42.".into(),
+                }],
+            },
+        ]);
+        Ok("resumed it".into())
     }
     fn diff(&self, _: &Session) -> Result<String, String> {
         Ok("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n".into())
@@ -357,4 +405,66 @@ async fn diff_opens_the_viewer() {
             .any(|(l, k)| l == "+new" && *k == smith_tui::LineKind::Added)
     );
     assert!(screen(&terminal).contains("Workspace changes"));
+}
+
+/// Each finished prompt saves the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn prompts_save_the_conversation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("hi")]));
+    let session = session(tmp.path(), provider, approver);
+    let host = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    run_app(
+        &mut terminal,
+        stream::iter(keys("hello")),
+        session,
+        inbox,
+        Some(host.clone() as Arc<dyn smith_tui::Host>),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert_eq!(*host.saves.lock().expect("lock"), [2]);
+}
+
+/// A conversation resumed at start shows its transcript; `/resume` lists the saved ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_rebuilds_the_transcript() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let host = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let mut app = App::new(Status::default());
+    app.resume = Some("1-a".into());
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("/resume")),
+        session,
+        inbox,
+        Some(host as Arc<dyn smith_tui::Host>),
+        app,
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.entries[0], Entry::User("where is the answer".into()));
+    assert!(
+        matches!(&app.entries[1], Entry::Tool { title, state: ToolState::Done, preview, .. }
+            if title == "Read README.md" && preview.contains("42")),
+        "{:#?}",
+        app.entries
+    );
+    assert_eq!(app.entries[2], Entry::Assistant("It's 42.".into()));
+    assert!(app.entries.contains(&Entry::Notice("resumed it".into())));
+    let picker = app.picker.as_ref().expect("the resume picker");
+    assert_eq!(picker.title, "Resume a conversation");
+    assert_eq!(picker.choices[0].label, "where is the answer");
+    assert!(
+        picker.choices[0]
+            .detail
+            .starts_with("2 min ago · 1 prompt · fake/m")
+    );
+    assert_eq!(app.session_ids, ["1-a"]);
 }

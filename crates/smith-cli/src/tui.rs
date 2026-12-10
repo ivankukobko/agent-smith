@@ -16,7 +16,15 @@ use crate::setup::{Built, build_session};
 /// The most of a project config shown for review.
 const REVIEW_BYTES: usize = 8 * 1024;
 
-pub(crate) fn run(opts: &LoadOptions) -> Result<ExitCode> {
+/// Which saved conversation to start with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Resume {
+    No,
+    Latest,
+    Id(String),
+}
+
+pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("the interactive UI needs a terminal; for scripts and pipes use `smith exec`");
     }
@@ -48,9 +56,20 @@ pub(crate) fn run(opts: &LoadOptions) -> Result<ExitCode> {
         model,
         approval,
         root,
-        notices,
+        mut notices,
         models,
     } = build_session(opts, approver, None, Vec::new())?;
+    let resume = match resume {
+        Resume::No => None,
+        Resume::Id(id) => Some(id),
+        Resume::Latest => {
+            let latest = smith_tui::Host::saved_sessions(&*models).into_iter().next();
+            if latest.is_none() {
+                notices.push("no saved conversation to continue in this workspace".into());
+            }
+            latest.map(|s| s.id)
+        }
+    };
     let status = smith_tui::Status {
         model,
         mode: smith_tui::Mode::Approval(approval),
@@ -58,7 +77,7 @@ pub(crate) fn run(opts: &LoadOptions) -> Result<ExitCode> {
         ..smith_tui::Status::default()
     };
     let models: Arc<dyn smith_tui::Host> = models;
-    tui.run(session, approvals, Some(models), status, notices)?;
+    tui.run(session, approvals, Some(models), status, notices, resume)?;
     Ok(ExitCode::SUCCESS)
 }
 

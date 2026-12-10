@@ -1,0 +1,305 @@
+//! Saved conversations, so a session can be picked up later (`/resume`, `smith --continue`).
+//!
+//! One JSON file per conversation under `<state>/sessions/<workspace key>/`, rewritten after each prompt (context
+//! management rewrites old messages, so appending wouldn't do). Transcripts hold whatever the model read, secrets
+//! included: the directory is 0700 and the files 0600 on Unix, and only the newest `keep` per workspace stay.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use smith_providers::{ContentBlock, Message, Role};
+
+/// The saved-file format this build writes and reads.
+pub const SESSION_FILE_VERSION: u32 = 1;
+
+/// Characters of the first prompt kept as a conversation's title.
+const TITLE_CHARS: usize = 80;
+
+/// A saved conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub version: u32,
+    pub id: String,
+    pub workspace: PathBuf,
+    /// The model last used, as `provider/model`.
+    pub model: String,
+    /// Unix seconds.
+    pub created: u64,
+    pub updated: u64,
+    /// The first prompt, shortened.
+    pub title: String,
+    pub messages: Vec<Message>,
+}
+
+/// A saved conversation without its messages, for listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub updated: u64,
+    /// Prompts the user sent.
+    pub prompts: usize,
+}
+
+/// The saved conversations of one workspace.
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    dir: PathBuf,
+    workspace: PathBuf,
+    keep: usize,
+}
+
+impl SessionStore {
+    /// The store for `workspace` (a canonical root) under `state_dir`, keeping the newest `keep` conversations.
+    pub fn new(state_dir: &Path, workspace: &Path, keep: usize) -> Self {
+        Self {
+            dir: state_dir
+                .join("sessions")
+                .join(smith_tools::workspace_key(workspace)),
+            workspace: workspace.to_owned(),
+            keep: keep.max(1),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// A new conversation id: the time it started, plus a few bits so two started at once don't collide.
+    pub fn new_id() -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let salt = (now.subsec_nanos() ^ std::process::id().rotate_left(16)) & 0xffff;
+        format!("{}-{salt:04x}", now.as_secs())
+    }
+
+    /// Saves the conversation `id` (created at `created`) with `messages`, then drops the oldest beyond `keep`.
+    /// Does nothing for an empty conversation.
+    pub fn save(
+        &self,
+        id: &str,
+        created: u64,
+        model: &str,
+        messages: &[Message],
+    ) -> io::Result<()> {
+        let path = self.path(id)?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let saved = SavedSession {
+            version: SESSION_FILE_VERSION,
+            id: id.to_owned(),
+            workspace: self.workspace.clone(),
+            model: model.to_owned(),
+            created,
+            updated: unix_now(),
+            title: title_of(messages),
+            messages: messages.to_vec(),
+        };
+        let json = serde_json::to_vec(&saved).map_err(io::Error::other)?;
+        self.make_dir()?;
+        let tmp = self.dir.join(format!(".{id}.tmp"));
+        {
+            let mut file = private_file(&tmp)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, &path)?;
+        self.prune(id);
+        Ok(())
+    }
+
+    /// The saved conversation `id`.
+    pub fn load(&self, id: &str) -> io::Result<SavedSession> {
+        let text = fs::read(self.path(id)?)?;
+        let saved: SavedSession = serde_json::from_slice(&text).map_err(io::Error::other)?;
+        if saved.version > SESSION_FILE_VERSION {
+            return Err(io::Error::other(format!(
+                "saved by a newer smith (format {}; this one reads {SESSION_FILE_VERSION})",
+                saved.version
+            )));
+        }
+        Ok(saved)
+    }
+
+    /// This workspace's saved conversations, newest first. Unreadable files are skipped.
+    pub fn list(&self) -> Vec<SessionInfo> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut all: Vec<SessionInfo> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let id = name.strip_suffix(".json")?;
+                let saved = self.load(id).ok()?;
+                Some(SessionInfo {
+                    prompts: saved.messages.iter().filter(|m| is_prompt(m)).count(),
+                    id: saved.id,
+                    title: saved.title,
+                    model: saved.model,
+                    updated: saved.updated,
+                })
+            })
+            .collect();
+        all.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| b.id.cmp(&a.id)));
+        all
+    }
+
+    /// The newest saved conversation, if any.
+    pub fn latest(&self) -> Option<SessionInfo> {
+        self.list().into_iter().next()
+    }
+
+    fn path(&self, id: &str) -> io::Result<PathBuf> {
+        let valid = !id.is_empty()
+            && id.len() <= 64
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{id:?} isn't a session id"),
+            ));
+        }
+        Ok(self.dir.join(format!("{id}.json")))
+    }
+
+    fn make_dir(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(sessions) = self.dir.parent() {
+                fs::set_permissions(sessions, fs::Permissions::from_mode(0o700))?;
+            }
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    /// Removes the oldest conversations beyond `keep`, never `current`.
+    fn prune(&self, current: &str) {
+        for old in self.list().into_iter().skip(self.keep) {
+            if old.id != current
+                && let Ok(path) = self.path(&old.id)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// A message the user typed (not one carrying tool results).
+pub fn is_prompt(message: &Message) -> bool {
+    message.role == Role::User
+        && message
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { .. }))
+}
+
+/// The first prompt on one line, shortened.
+fn title_of(messages: &[Message]) -> String {
+    let first = messages
+        .iter()
+        .find(|m| is_prompt(m))
+        .map(Message::text)
+        .unwrap_or_default();
+    let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title: String = line.chars().take(TITLE_CHARS).collect();
+    if title.len() < line.len() {
+        title.push('…');
+    }
+    if title.is_empty() {
+        title = "(no prompt)".to_owned();
+    }
+    title
+}
+
+fn private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn convo(prompt: &str) -> Vec<Message> {
+        vec![
+            Message::user_text(prompt),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: "ok".into() }],
+            },
+        ]
+    }
+
+    #[test]
+    fn saves_lists_loads_and_prunes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::new(tmp.path(), Path::new("/repo"), 2);
+        assert!(store.list().is_empty());
+        store.save("1-a", 5, "m/x", &[]).expect("empty");
+        assert!(store.list().is_empty(), "empty conversations aren't saved");
+
+        let long = format!("fix   the\nbug {}", "x".repeat(100));
+        store.save("1-a", 5, "m/x", &convo(&long)).expect("save");
+        let saved = store.load("1-a").expect("load");
+        assert_eq!(saved.messages, convo(&long));
+        assert_eq!(saved.created, 5);
+        assert!(saved.title.starts_with("fix the bug xxx") && saved.title.ends_with('…'));
+        assert_eq!(saved.title.chars().count(), TITLE_CHARS + 1);
+
+        store.save("2-b", 6, "m/y", &convo("second")).expect("save");
+        store.save("3-c", 7, "m/y", &convo("third")).expect("save");
+        let ids: Vec<String> = store.list().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), 2, "keep = 2: {ids:?}");
+        assert!(ids.contains(&"3-c".to_owned()));
+        assert_eq!(store.latest().map(|s| s.prompts), Some(1));
+
+        assert!(store.load("../etc/passwd").is_err());
+        assert!(store.save("a/b", 1, "m", &convo("x")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::new(tmp.path(), Path::new("/repo"), 5);
+        store.save("1-a", 1, "m", &convo("hi")).expect("save");
+        let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&store.dir().join("1-a.json")), 0o600);
+        assert_eq!(mode(store.dir()), 0o700);
+        assert_eq!(mode(&tmp.path().join("sessions")), 0o700);
+    }
+
+    #[test]
+    fn ids_are_valid() {
+        let id = SessionStore::new_id();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::new(tmp.path(), Path::new("/repo"), 5);
+        assert!(store.path(&id).is_ok(), "{id}");
+    }
+}
