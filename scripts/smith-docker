@@ -69,8 +69,13 @@ else
 fi
 
 # Attach stdin only when something is piped in (`smith acp` under an editor, `echo … | smith exec`);
-# otherwise `smith exec` with no prompt would wait forever.
-[ -t 0 ] || args+=(--interactive)
+# otherwise `smith exec` with no prompt would wait forever. The interactive UI (`smith` with no command, in a
+# terminal) gets a TTY.
+if [ ! -t 0 ]; then
+  args+=(--interactive)
+elif [ -z "$subcommand" ] && [ -t 1 ]; then
+  args+=(--interactive --tty --env TERM="${TERM:-xterm-256color}")
+fi
 
 for var in AGENT_SMITH_MODEL AGENT_SMITH_APPROVAL \
            ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY GEMINI_API_KEY; do

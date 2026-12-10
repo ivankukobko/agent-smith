@@ -11,6 +11,7 @@ use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustS
 mod acp;
 mod exec;
 mod setup;
+mod tui;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -163,6 +164,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Some(Command::Exec { json, prompt }) => return exec::run(&opts, prompt, json),
         Some(Command::Acp) => return acp::run(&opts),
+        None => return tui::run(&opts),
         _ => {}
     }
     let mut out = io::stdout().lock();
@@ -213,7 +215,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
         Some(Command::Doctor) => return not_yet("doctor", 3),
         Some(Command::Mcp { command }) => mcp(&mut out, &opts, command)?,
-        None => return not_yet("the interactive TUI", 5),
+        None => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
 }

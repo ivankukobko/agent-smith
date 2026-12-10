@@ -11,12 +11,16 @@ publish = false
 [workspace.dependencies]
 # Canonical paths without the `\\?\` prefix on Windows, which editors and users can't use.
 dunce = "1"
+ratatui = "0.30"
+unicode-width = "0.2"
+crossterm = { version = "0.29", features = ["event-stream"] }
 base64 = "0.23"
 getrandom = "0.4"
 url = "2"
 smith-acp = { path = "crates/smith-acp" }
 smith-config = { path = "crates/smith-config" }
 smith-core = { path = "crates/smith-core" }
+smith-tui = { path = "crates/smith-tui" }
 smith-policy = { path = "crates/smith-policy" }
 smith-providers = { path = "crates/smith-providers" }
 smith-mcp = { path = "crates/smith-mcp" }

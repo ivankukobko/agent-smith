@@ -139,6 +139,15 @@ impl Session {
         self.audit.as_deref()
     }
 
+    pub fn workspace(&self) -> &Arc<Workspace> {
+        &self.workspace
+    }
+
+    /// Starts a new conversation: the history goes, the totals (usage, tool calls) and loaded tools stay.
+    pub fn clear(&mut self) {
+        self.messages.clear();
+    }
+
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }

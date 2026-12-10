@@ -17,7 +17,7 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 > `smith acp` serves the same agent to editors (Zed, Neovim's CodeCompanion, …) over the Agent Client Protocol.
 > Tools: `read_file`, `glob`, `grep`, `edit_file` / `write_file` with checkpoints and `smith undo`, and `shell`;
 > works with any OpenAI-compatible or Anthropic model, under enforced limits. Commands and local MCP servers
-> run in an OS sandbox on Linux and macOS; remote MCP servers work over HTTP with OAuth. The TUI comes next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> run in an OS sandbox on Linux and macOS; remote MCP servers work over HTTP with OAuth. Run `smith` on its own for the terminal UI. See the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -130,6 +130,27 @@ commands are not in checkpoints; only edits made with the edit tools can be undo
 Before the first change in each prompt, the original of every file it touches is saved to a checkpoint in
 `~/.local/state/agent-smith/checkpoints/` (`$XDG_STATE_HOME` or `$AGENT_SMITH_STATE_DIR` if set). Undo restores
 those originals and deletes files the agent created; edits you made to those files afterwards are overwritten.
+
+## Terminal UI
+
+Run `smith` with no command, in your project:
+
+```bash
+smith                          # or: smith --model ollama/qwen3-coder --approval auto-edit
+```
+
+The model's answer streams into the transcript, with each tool call and the first lines of its output. When a
+call needs approval a popup shows what it is and why: `y` allows it, `n` denies it, and `a` (when offered) allows
+that command or tool for the rest of the session.
+
+| Key | |
+|---|---|
+| Enter / Alt+Enter | send / new line (pasted text keeps its newlines) |
+| Ctrl+C | cancel the running prompt; when idle, clear the input, then quit |
+| Up / Down | earlier prompts |
+| PageUp / PageDown | scroll the transcript |
+
+Commands: `/undo` reverts the files the last prompt changed, `/clear` starts a new conversation, `/help`, `/quit`.
 
 ## Editors (ACP)
 

@@ -32,8 +32,9 @@
 
 Rules that hold the shape together:
 
-1. **The core never touches a terminal.** All UI goes through ACP. The TUI is an ACP client over an in-process
-   transport using the same message types, so no feature can exist only in the TUI.
+1. **The core never touches a terminal.** Front ends see the same events (`AgentEvent`) and answer the same
+   approvals (`Approver`): ACP maps them to JSON-RPC; the TUI drives a `Session` directly with them. The TUI may
+   later speak ACP over an in-process transport; either way no feature may exist only in the TUI.
 2. **One choke point.** Every tool call, built-in or MCP, goes through `smith-policy`, then `smith-sandbox`.
 3. **stdout belongs to the protocol.** In `smith acp` mode, logs go to stderr or a file — never stdout.
 4. **One binary.** `smith` has subcommands; the sandbox helper re-executes the same binary (arg0 dispatch), so
@@ -46,7 +47,7 @@ Rules that hold the shape together:
 | Crate             | Responsibility                                                                     | Phase |
 |-------------------|------------------------------------------------------------------------------------|-------|
 | `smith-config`    | TOML loading, layering, validation, JSON Schema, secret refs, workspace trust      | 0 ✅  |
-| `smith-cli`       | the `smith` binary: `config`, `trust`, `exec`, `acp`; later `doctor`, `mcp`, TUI      | 0–2 ✅ |
+| `smith-cli`       | the `smith` binary: the TUI, `config`, `trust`, `exec`, `acp`, `mcp`, `undo`; later `doctor` | 0–5 ✅ |
 | `smith-providers` | `LlmProvider` trait (streaming); Anthropic Messages, OpenAI Chat Completions (OpenAI, Gemini, Ollama, LM Studio, llama.cpp, vLLM); scripted mock | 1 ✅ |
 | `smith-core`      | agent loop, sessions, limits, stuck detection, system prompt + `AGENTS.md`          | 1 ✅ |
 | `smith-tools`     | `read_file` / `glob` / `grep` via `cap-std` (Phase 1); edit / write / shell (Phase 3) | 1 ✅, 3 |
@@ -55,7 +56,7 @@ Rules that hold the shape together:
 | `smith-acp`       | ACP v1 agent adapter (`agent-client-protocol` crate): sessions, updates, permissions, cancel | 2 ✅ |
 | `smith-sandbox`   | per-OS backends + container backend; env scrubbing; resource limits; process-tree kill | 3 |
 | `smith-mcp`       | MCP client (`rmcp`): stdio + streamable HTTP, sandboxed servers, tool pinning       | 4 |
-| `smith-tui`       | `ratatui` client speaking ACP                                                      | 5 |
+| `smith-tui`       | `ratatui` front end: transcript, prompt, approvals, `/undo`                        | 5 ✅ |
 
 ## Roadmap
 
@@ -158,6 +159,13 @@ Rules that hold the shape together:
      configured ones: stdio sandboxed without network, HTTP never auto-approved, configured names win,
      `[mcp] editor_servers` to turn off (an untrusted project may only turn it off).
 - **Phase 5 — TUI.**
+  1. *(done)* `smith` with no command: a `ratatui` + `crossterm` UI on the alternate screen. The session runs in
+     its own task and streams `AgentEvent`s to the UI; approvals arrive on a channel and show as a popup
+     (allow, deny, or always allow the request's scope); Ctrl+C cancels a prompt; `/undo`, `/clear`, `/help`,
+     `/quit`; prompt history, multi-line input and bracketed paste. The event loop is generic over the backend
+     and input stream, so tests run it on `TestBackend` with scripted keys.
+  2. Next: a diff view for edits, a scrollable full tool output, `@file` mentions, a model and approval-mode
+     switcher, session resume.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 
