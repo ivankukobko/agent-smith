@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7  # v6.1+ handles SHA-256 repositories
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
         env:
           # The sandbox suite must run, not skip, where a backend exists (Landlock on ubuntu, Seatbelt on macOS).
           SMITH_REQUIRE_SANDBOX: ${{ matrix.os != 'windows-latest' && '1' || '' }}

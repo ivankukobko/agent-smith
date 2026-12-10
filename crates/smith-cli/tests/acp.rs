@@ -116,6 +116,13 @@ async fn acp_session_over_stdio() {
             .iter()
             .filter(|f| f["method"] == "session/update")
             .map(|f| &f["params"]["update"])
+            // smith's own notices, such as "no OS sandbox" where there is none.
+            .filter(|u| {
+                !(u["sessionUpdate"] == "agent_thought_chunk"
+                    && u["content"]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("[agent-smith]")))
+            })
             .collect();
         let kinds: Vec<&str> = updates
             .iter()
