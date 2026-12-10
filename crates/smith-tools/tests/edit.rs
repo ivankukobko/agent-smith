@@ -1,0 +1,312 @@
+//! write_file, edit_file, the write rules and checkpoints.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use smith_config::PathRules;
+use smith_policy::{PathGuard, ToolKind};
+use smith_tools::{CheckpointStore, EditFile, ReadFile, Tool, ToolError, Workspace, WriteFile};
+
+struct Fx {
+    tmp: tempfile::TempDir,
+    root: PathBuf,
+    ws: Arc<Workspace>,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        put(
+            &root,
+            "src/main.rs",
+            "fn main() {\n    println!(\"hi\");\n}\n",
+        );
+        put(&root, "dup.txt", "a\nx\nb\nx\n");
+        put(&root, ".git/config", "[core]\n");
+        put(&root, ".env", "KEY=1\n");
+        put(tmp.path(), "outside/target.txt", "outside\n");
+        let root = root.canonicalize().expect("canonical");
+        let state = tmp.path().join("state");
+        let guard = PathGuard::new(&PathRules::default(), None).expect("guard");
+        let ws = Workspace::open(&root, guard)
+            .expect("workspace")
+            .with_checkpoints(CheckpointStore::new(&state, &root));
+        Self {
+            tmp,
+            root,
+            ws: Arc::new(ws),
+        }
+    }
+
+    fn text(&self, rel: &str) -> String {
+        fs::read_to_string(self.root.join(rel)).expect("read")
+    }
+
+    async fn read(&self, path: &str) {
+        ReadFile
+            .call(self.ws.clone(), json!({ "path": path }))
+            .await
+            .expect("read_file");
+    }
+
+    async fn write(&self, path: &str, content: &str) -> Result<String, ToolError> {
+        WriteFile
+            .call(self.ws.clone(), json!({ "path": path, "content": content }))
+            .await
+    }
+
+    async fn edit(&self, input: Value) -> Result<String, ToolError> {
+        EditFile.call(self.ws.clone(), input).await
+    }
+}
+
+fn put(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    fs::write(p, text).expect("write");
+}
+
+#[tokio::test]
+async fn edit_replaces_exactly_one_occurrence_after_a_read() {
+    let fx = Fx::new();
+    let input = json!({"path": "src/main.rs", "old_string": "\"hi\"", "new_string": "\"hello\""});
+    let err = fx.edit(input.clone()).await.expect_err("unread file");
+    assert!(
+        err.to_string().contains("read src/main.rs with read_file"),
+        "{err}"
+    );
+
+    fx.read("src/main.rs").await;
+    let out = fx.edit(input).await.expect("edit");
+    assert!(out.contains("replaced 1 occurrence (line 2)"), "{out}");
+    assert_eq!(
+        fx.text("src/main.rs"),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+
+    // Its own change doesn't make the file stale: a second edit works without reading again.
+    fx.edit(json!({"path": "src/main.rs", "old_string": "hello", "new_string": "hey"}))
+        .await
+        .expect("second edit");
+
+    let missing = fx
+        .edit(json!({"path": "src/main.rs", "old_string": "nope", "new_string": "x"}))
+        .await
+        .expect_err("not found");
+    assert!(missing.to_string().contains("was not found"), "{missing}");
+}
+
+#[tokio::test]
+async fn ambiguous_edits_are_refused_unless_replace_all() {
+    let fx = Fx::new();
+    fx.read("dup.txt").await;
+    let err = fx
+        .edit(json!({"path": "dup.txt", "old_string": "x\n", "new_string": "y\n"}))
+        .await
+        .expect_err("ambiguous");
+    assert!(
+        err.to_string()
+            .contains("occurs 2 times in dup.txt (lines 2, 4)"),
+        "{err}"
+    );
+    assert_eq!(fx.text("dup.txt"), "a\nx\nb\nx\n");
+    fx.edit(
+        json!({"path": "dup.txt", "old_string": "x\n", "new_string": "y\n", "replace_all": true}),
+    )
+    .await
+    .expect("replace_all");
+    assert_eq!(fx.text("dup.txt"), "a\ny\nb\ny\n");
+}
+
+#[tokio::test]
+async fn changes_on_disk_since_the_read_are_not_overwritten() {
+    let fx = Fx::new();
+    fx.read("src/main.rs").await;
+    put(
+        &fx.root,
+        "src/main.rs",
+        "fn main() {}\n// edited by the user\n",
+    );
+    let err = fx
+        .write("src/main.rs", "fn main() {}\n")
+        .await
+        .expect_err("stale");
+    assert!(
+        err.to_string().contains("changed since you last read it"),
+        "{err}"
+    );
+    assert!(fx.text("src/main.rs").contains("edited by the user"));
+}
+
+#[tokio::test]
+async fn write_creates_files_and_directories() {
+    let fx = Fx::new();
+    let out = fx
+        .write("new/dir/a.txt", "one\ntwo\n")
+        .await
+        .expect("create");
+    assert_eq!(out, "Created new/dir/a.txt (2 lines).");
+    assert_eq!(fx.text("new/dir/a.txt"), "one\ntwo\n");
+    // Created by the agent, so it may overwrite it without reading.
+    fx.write("new/dir/a.txt", "three\n")
+        .await
+        .expect("overwrite");
+    let unread = fx
+        .write("dup.txt", "gone\n")
+        .await
+        .expect_err("existing, unread");
+    assert!(
+        unread.to_string().contains("read dup.txt with read_file"),
+        "{unread}"
+    );
+}
+
+#[tokio::test]
+async fn protected_and_outside_paths_are_refused() {
+    let fx = Fx::new();
+    for path in [
+        ".git/config",
+        ".git/hooks/pre-commit",
+        ".env",
+        ".agent-smith/config.toml",
+    ] {
+        let err = fx.write(path, "x").await.expect_err(path);
+        assert!(matches!(err, ToolError::Denied(_)), "{path}: {err}");
+    }
+    for path in ["../outside/target.txt", "/etc/passwd"] {
+        let err = fx.write(path, "x").await.expect_err(path);
+        assert!(matches!(err, ToolError::Denied(_)), "{path}: {err}");
+    }
+    assert_eq!(fx.text(".git/config"), "[core]\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinks_cannot_redirect_writes() {
+    let fx = Fx::new();
+    std::os::unix::fs::symlink(".git", fx.root.join("notgit")).expect("dir link");
+    std::os::unix::fs::symlink(".git/config", fx.root.join("cfg")).expect("file link");
+    std::os::unix::fs::symlink(fx.tmp.path().join("outside"), fx.root.join("out"))
+        .expect("outside link");
+    for path in [
+        "notgit/hooks/pre-commit",
+        "notgit/config",
+        "cfg",
+        "out/target.txt",
+        "out/new.txt",
+    ] {
+        let err = fx.write(path, "pwned").await.expect_err(path);
+        assert!(matches!(err, ToolError::Denied(_)), "{path}: {err}");
+    }
+    assert_eq!(fx.text(".git/config"), "[core]\n");
+    assert!(!fx.root.join(".git/hooks").exists());
+    assert_eq!(
+        fs::read_to_string(fx.tmp.path().join("outside/target.txt")).expect("outside"),
+        "outside\n"
+    );
+    // The action the policy sees is the real target.
+    let action = WriteFile
+        .action(&fx.ws, &json!({"path": "cfg", "content": ""}))
+        .expect_err("denied before the policy");
+    assert!(
+        action.to_string().contains("resolves to .git/config"),
+        "{action}"
+    );
+    let ok = WriteFile
+        .action(&fx.ws, &json!({"path": "src/new.rs", "content": ""}))
+        .expect("action");
+    assert_eq!(ok.kind, ToolKind::Edit);
+    assert_eq!(ok.writes, vec![fx.root.join("src/new.rs")]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn writes_keep_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    put(&fx.root, "run.sh", "#!/bin/sh\necho a\n");
+    fs::set_permissions(fx.root.join("run.sh"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    fx.read("run.sh").await;
+    fx.edit(json!({"path": "run.sh", "old_string": "echo a", "new_string": "echo b"}))
+        .await
+        .expect("edit");
+    let mode = fs::metadata(fx.root.join("run.sh"))
+        .expect("meta")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+}
+
+#[tokio::test]
+async fn crlf_files_can_be_edited_as_shown() {
+    let fx = Fx::new();
+    put(&fx.root, "win.txt", "one\r\ntwo\r\nthree\r\n");
+    fx.read("win.txt").await;
+    fx.edit(json!({"path": "win.txt", "old_string": "one\ntwo", "new_string": "1\n2"}))
+        .await
+        .expect("edit");
+    assert_eq!(fx.text("win.txt"), "1\r\n2\r\nthree\r\n");
+}
+
+#[tokio::test]
+async fn undo_restores_each_prompts_changes_newest_first() {
+    let fx = Fx::new();
+    let store = fx.ws.checkpoints().expect("store").clone();
+
+    fx.ws.begin_checkpoint("first prompt");
+    fx.read("src/main.rs").await;
+    fx.edit(json!({"path": "src/main.rs", "old_string": "hi", "new_string": "one"}))
+        .await
+        .expect("edit 1");
+    fx.edit(json!({"path": "src/main.rs", "old_string": "one", "new_string": "two"}))
+        .await
+        .expect("edit 2");
+
+    fx.ws.begin_checkpoint("a prompt that changes nothing");
+
+    fx.ws.begin_checkpoint("second prompt");
+    fx.write("added.txt", "new\n").await.expect("create");
+    fx.edit(json!({"path": "src/main.rs", "old_string": "two", "new_string": "three"}))
+        .await
+        .expect("edit 3");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(store.dir())
+            .expect("store")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "checkpoints are private");
+    }
+    let list = store.list();
+    assert_eq!(list.len(), 2, "prompts without changes leave no checkpoint");
+    assert_eq!(list[0].manifest.label, "second prompt");
+    assert_eq!(
+        list[1].manifest.files.len(),
+        1,
+        "one entry per file per prompt"
+    );
+
+    let undone = store.undo_latest(&fx.ws).expect("undo").expect("something");
+    assert_eq!(undone.label, "second prompt");
+    assert_eq!(undone.removed, vec!["added.txt"]);
+    assert_eq!(undone.restored, vec!["src/main.rs"]);
+    assert!(!fx.root.join("added.txt").exists());
+    assert!(fx.text("src/main.rs").contains("\"two\""));
+
+    let undone = store.undo_latest(&fx.ws).expect("undo").expect("something");
+    assert_eq!(undone.label, "first prompt");
+    assert!(fx.text("src/main.rs").contains("\"hi\""));
+    assert_eq!(store.undo_latest(&fx.ws).expect("undo"), None);
+
+    // After undo the agent must read the file again before changing it.
+    let err = fx
+        .edit(json!({"path": "src/main.rs", "old_string": "hi", "new_string": "x"}))
+        .await
+        .expect_err("stale after undo");
+    assert!(err.to_string().contains("read src/main.rs"), "{err}");
+}

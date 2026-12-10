@@ -327,7 +327,9 @@ impl Default for PathRules {
         Self {
             read_deny: read_deny.map(str::to_owned).to_vec(),
             write_deny: vec![
-                "**/.git/hooks/**".to_owned(),
+                // All of .git: hooks run code, and so do config keys like core.fsmonitor and core.hooksPath.
+                "**/.git/**".to_owned(),
+                "**/.git".to_owned(),
                 "**/.agent-smith/**".to_owned(),
             ],
         }

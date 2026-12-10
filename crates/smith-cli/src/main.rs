@@ -59,6 +59,13 @@ enum Command {
     /// The editor starts this process and talks JSON-RPC over stdin/stdout. Each editor session loads config
     /// for its own directory.
     Acp,
+    /// Undo the agent's file changes from the latest prompt that changed files, restoring the files as they were
+    /// before it. Run again to go further back. Changes you made to those files since are overwritten.
+    Undo {
+        /// List the checkpoints instead, newest first.
+        #[arg(long)]
+        list: bool,
+    },
     /// Diagnose config, keys, sandbox support and MCP servers (not yet implemented).
     Doctor,
     /// Manage MCP servers (Phase 4).
@@ -150,6 +157,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             show_config(&mut out, &loaded)?;
         }
         Some(Command::Trust { revoke }) => trust(&mut out, &opts, revoke)?,
+        Some(Command::Undo { list }) => undo(&mut out, &opts, list)?,
         Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
         Some(Command::Doctor) => return not_yet("doctor", 3),
         Some(Command::Mcp) => return not_yet("mcp", 4),
@@ -191,6 +199,59 @@ fn show_config(out: &mut impl Write, loaded: &LoadedConfig) -> Result<()> {
         }
     }
     writeln!(out, "\n{}", toml::to_string(&loaded.config)?)?;
+    Ok(())
+}
+
+fn undo(out: &mut impl Write, opts: &LoadOptions, list: bool) -> Result<()> {
+    let config = smith_config::load(opts)?.config;
+    let root = smith_core::find_workspace_root(&opts.cwd);
+    let policy = smith_policy::Policy::new(&config, smith_policy::home_dir().as_deref())?;
+    let workspace = setup::open_workspace(&root, &policy)?;
+    let Some(store) = workspace.checkpoints() else {
+        bail!(
+            "no state directory (set HOME or AGENT_SMITH_STATE_DIR), so there are no checkpoints"
+        );
+    };
+    if list {
+        let all = store.list();
+        if all.is_empty() {
+            writeln!(out, "No checkpoints for {}.", workspace.root().display())?;
+        }
+        for c in all {
+            let state = if c.manifest.undone { " (undone)" } else { "" };
+            writeln!(
+                out,
+                "{}{state}  {} file(s)  {}",
+                c.id,
+                c.manifest.files.len(),
+                c.manifest.label.lines().next().unwrap_or("")
+            )?;
+            for f in &c.manifest.files {
+                let how = if f.blob.is_some() {
+                    "changed"
+                } else {
+                    "created"
+                };
+                writeln!(out, "    {how} {}", f.path)?;
+            }
+        }
+        return Ok(());
+    }
+    let Some(undone) = store.undo_latest(&workspace)? else {
+        writeln!(out, "Nothing to undo in {}.", workspace.root().display())?;
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "Undid the changes from: {}",
+        undone.label.lines().next().unwrap_or("")
+    )?;
+    for path in &undone.restored {
+        writeln!(out, "  restored {path}")?;
+    }
+    for path in &undone.removed {
+        writeln!(out, "  deleted {path} (the agent had created it)")?;
+    }
     Ok(())
 }
 

@@ -1,5 +1,5 @@
-//! Built-in tools. Phase 1 ships the read-only set: `read_file`, `glob`, `grep`.
-//! Edit, write and shell arrive in Phase 3, behind the sandbox.
+//! Built-in tools: `read_file`, `glob`, `grep`, and the editing tools `write_file` and `edit_file`.
+//! Shell arrives later in Phase 3, behind the sandbox.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -9,12 +9,16 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use smith_policy::ToolKind;
+use smith_policy::{Action, ToolKind};
 
+mod checkpoint;
+mod edit;
 mod read;
 mod search;
 mod workspace;
 
+pub use checkpoint::{Checkpoint, CheckpointStore, Entry, Manifest, Undone};
+pub use edit::{EditFile, WriteFile};
 pub use read::ReadFile;
 pub use search::{GlobTool, GrepTool};
 pub use workspace::{MAX_FILE_BYTES, Workspace};
@@ -82,6 +86,15 @@ pub trait Tool: Send + Sync + Debug {
     /// JSON Schema of the input object.
     fn input_schema(&self) -> Value;
     fn kind(&self) -> ToolKind;
+
+    /// What a call would do, for the policy to decide on before it runs: the kind plus the paths it reads or
+    /// writes (resolved through the workspace) and the commands it runs. The default is the kind alone, for
+    /// tools that check paths themselves (the read tools filter denied files out of their results).
+    fn action(&self, workspace: &Workspace, input: &Value) -> Result<Action, ToolError> {
+        let _ = (workspace, input);
+        Ok(Action::new(self.kind()))
+    }
+
     fn call(&self, workspace: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult>;
 
     /// A short description of one call for frontends. Must not fail: the input may be malformed.
@@ -96,9 +109,17 @@ pub(crate) fn str_arg<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str)
 }
 
-/// The Phase 1 tool set. Every tool here is [`ToolKind::Read`].
+/// Tools that only read. Every tool here is [`ToolKind::Read`].
 pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(ReadFile), Arc::new(GlobTool), Arc::new(GrepTool)]
+}
+
+/// The read tools plus the editing tools. Whether edits run, ask or are refused is up to the approval mode.
+pub fn default_tools() -> Vec<Arc<dyn Tool>> {
+    let mut tools = read_only_tools();
+    tools.push(Arc::new(WriteFile));
+    tools.push(Arc::new(EditFile));
+    tools
 }
 
 /// Schema for an args struct, without the `$schema`/`title` keys providers don't want.

@@ -31,6 +31,20 @@ pub fn system_prompt(workspace: &Workspace, approval: ApprovalMode, tool_names: 
         root = workspace.root().display(),
         tools = tool_names.join(", "),
     );
+    if tool_names.contains(&"edit_file") {
+        s.push_str(
+            "\nChanging files:\n\
+             - Read a file with read_file before changing it; changes to files you haven't read, or that changed \
+             since you read them, are refused.\n\
+             - Use edit_file for changes to existing files: old_string must match the file exactly (indentation \
+             included, without read_file's line numbers) and occur once. Use write_file to create files or to \
+             replace a whole file.\n\
+             - Make the smallest change that does what the user asked. Don't reformat or rewrite code you aren't \
+             changing.\n\
+             - Some files are protected (for example .git and .agent-smith); don't try to work around a refusal.\n\
+             - Depending on the approval mode, the user may be asked to approve each change, and may decline it.\n",
+        );
+    }
     if let Some(agents) = agents_md(workspace) {
         s.push_str("\nProject instructions from AGENTS.md (written by the project's maintainers):\n<agents_md>\n");
         s.push_str(&agents);

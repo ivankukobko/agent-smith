@@ -1,12 +1,17 @@
 //! The workspace root and capability-based access to it.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cap_std::fs::Dir;
 use smith_policy::PathGuard;
 
 use crate::ToolError;
+use crate::checkpoint::{CheckpointStore, Recorder};
 
 /// Files larger than this are refused by `read_file` and skipped by `grep`.
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -18,13 +23,44 @@ pub struct Workspace {
     root: PathBuf,
     dir: Dir,
     guard: PathGuard,
+    /// Hash of each file's content as the model last saw it (read with `read_file`, or written), by resolved
+    /// relative path. Changing a file needs a current entry, so the model can't overwrite what it hasn't seen
+    /// or what changed since.
+    seen: Mutex<HashMap<PathBuf, u64>>,
+    checkpoints: Option<CheckpointStore>,
+    recorder: Mutex<Option<Recorder>>,
 }
 
 impl Workspace {
     pub fn open(root: &Path, guard: PathGuard) -> io::Result<Self> {
         let root = root.canonicalize()?;
         let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
-        Ok(Self { root, dir, guard })
+        Ok(Self {
+            root,
+            dir,
+            guard,
+            seen: Mutex::new(HashMap::new()),
+            checkpoints: None,
+            recorder: Mutex::new(None),
+        })
+    }
+
+    /// Saves the original of every changed file in `store`, per [`Workspace::begin_checkpoint`].
+    #[must_use]
+    pub fn with_checkpoints(mut self, store: CheckpointStore) -> Self {
+        self.checkpoints = Some(store);
+        self
+    }
+
+    pub fn checkpoints(&self) -> Option<&CheckpointStore> {
+        self.checkpoints.as_ref()
+    }
+
+    /// Starts a new checkpoint (one per prompt): the next change to each file saves its original first.
+    pub fn begin_checkpoint(&self, label: &str) {
+        if let Some(store) = &self.checkpoints {
+            *lock(&self.recorder) = Some(Recorder::new(store.clone(), &self.root, label));
+        }
     }
 
     /// Canonical absolute root.
@@ -92,6 +128,196 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn check_write(&self, rel: &Path) -> Result<(), ToolError> {
+        if self.guard.is_write_denied(&self.absolute(rel)) {
+            return Err(ToolError::Denied(format!(
+                "{} is protected (policy.paths.write_deny)",
+                Self::display(rel)
+            )));
+        }
+        Ok(())
+    }
+
+    /// The path a write to `rel` really lands on: symlinks resolved for the file or, for a new file, for its
+    /// deepest existing ancestor. Checks `write_deny` on both, and refuses anything but a regular file.
+    pub fn resolve_for_write(&self, rel: &Path) -> Result<PathBuf, ToolError> {
+        let shown = Self::display(rel);
+        if rel.as_os_str().is_empty() {
+            return Err(ToolError::InvalidInput("a file path is required".into()));
+        }
+        self.check_write(rel)?;
+        let io_err = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => {
+                ToolError::NotFound(format!("{shown} (a symlink to a missing file?)"))
+            }
+            _ => io_error(&shown, e),
+        };
+        let resolved = if self.dir.symlink_metadata(rel).is_ok() {
+            self.ensure_file_or_dir(rel, &shown, io_err)?;
+            self.dir.canonicalize(rel).map_err(io_err)?
+        } else {
+            // A new file: resolve the part of the path that exists, then append the rest.
+            let mut existing = rel;
+            let mut rest = Vec::new();
+            while let Some(parent) = existing.parent() {
+                rest.push(existing.file_name().unwrap_or_default().to_owned());
+                existing = parent;
+                if existing.as_os_str().is_empty() || self.dir.symlink_metadata(existing).is_ok() {
+                    break;
+                }
+            }
+            let mut base = if existing.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                self.dir.canonicalize(existing).map_err(io_err)?
+            };
+            base.extend(rest.iter().rev());
+            base
+        };
+        if resolved != rel {
+            self.check_write(&resolved).map_err(|_| {
+                ToolError::Denied(format!(
+                    "{shown} resolves to {}, which is protected (policy.paths.write_deny)",
+                    Self::display(&resolved)
+                ))
+            })?;
+        }
+        if let Ok(meta) = self.dir.metadata(&resolved)
+            && !meta.is_file()
+        {
+            return Err(ToolError::InvalidInput(format!(
+                "{shown} is not a regular file"
+            )));
+        }
+        Ok(resolved)
+    }
+
+    /// Refuses FIFOs, sockets and devices without opening them.
+    fn ensure_file_or_dir(
+        &self,
+        rel: &Path,
+        shown: &str,
+        io_err: impl Fn(io::Error) -> ToolError,
+    ) -> Result<(), ToolError> {
+        let meta = self.dir.metadata(rel).map_err(io_err)?;
+        if meta.is_file() || meta.is_dir() {
+            Ok(())
+        } else {
+            Err(ToolError::InvalidInput(format!(
+                "{shown} is not a regular file"
+            )))
+        }
+    }
+
+    /// The current text of a resolved path, or `None` if it doesn't exist.
+    pub fn read_existing(&self, resolved: &Path) -> Result<Option<String>, ToolError> {
+        match self.read_text(resolved) {
+            Ok(text) => Ok(Some(text)),
+            Err(ToolError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Records that the model has seen `text` as the content of `rel`.
+    pub fn note_seen(&self, rel: &Path, text: &str) {
+        let resolved = self
+            .dir
+            .canonicalize(rel)
+            .unwrap_or_else(|_| rel.to_owned());
+        lock(&self.seen).insert(resolved, content_hash(text));
+    }
+
+    /// Refuses to change an existing file the model hasn't read, or that changed since it did.
+    pub fn check_fresh(&self, resolved: &Path, current: &str) -> Result<(), ToolError> {
+        let shown = Self::display(resolved);
+        match lock(&self.seen).get(resolved) {
+            None => Err(ToolError::InvalidInput(format!(
+                "read {shown} with read_file before changing it"
+            ))),
+            Some(&hash) if hash != content_hash(current) => Err(ToolError::InvalidInput(format!(
+                "{shown} changed since you last read it; read it again before changing it"
+            ))),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Writes `text` to a path from [`Workspace::resolve_for_write`]: saves the original to the current
+    /// checkpoint, creates missing directories, replaces the file atomically keeping its permissions.
+    pub fn write_text(&self, resolved: &Path, text: &str) -> Result<(), ToolError> {
+        self.check_write(resolved)?;
+        self.record_original(resolved)?;
+        self.write_atomic(resolved, text.as_bytes())?;
+        lock(&self.seen).insert(resolved.to_owned(), content_hash(text));
+        Ok(())
+    }
+
+    /// Puts back a file's original bytes (undo). Not recorded in a checkpoint.
+    pub(crate) fn restore(&self, rel: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+        let resolved = self.resolve_for_write(rel)?;
+        self.write_atomic(&resolved, bytes)?;
+        lock(&self.seen).remove(&resolved);
+        Ok(())
+    }
+
+    /// Deletes a file the agent created (undo). Returns whether it existed.
+    pub(crate) fn remove_file(&self, rel: &Path) -> Result<bool, ToolError> {
+        let resolved = self.resolve_for_write(rel)?;
+        lock(&self.seen).remove(&resolved);
+        match self.dir.remove_file(&resolved) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(ToolError::Io(format!("{}: {e}", Self::display(rel)))),
+        }
+    }
+
+    fn record_original(&self, resolved: &Path) -> Result<(), ToolError> {
+        let mut recorder = lock(&self.recorder);
+        let Some(recorder) = recorder.as_mut() else {
+            return Ok(());
+        };
+        let original = match self.dir.read(resolved) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(ToolError::Io(format!("{}: {e}", Self::display(resolved))));
+            }
+        };
+        // No checkpoint, no change: undo must always be possible.
+        recorder
+            .record(resolved, original.as_deref())
+            .map_err(|e| ToolError::Io(format!("cannot save a checkpoint: {e}")))
+    }
+
+    fn write_atomic(&self, resolved: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let shown = Self::display(resolved);
+        let io_err = |e: io::Error| ToolError::Io(format!("{shown}: {e}"));
+        let parent = resolved.parent().unwrap_or(Path::new(""));
+        if !parent.as_os_str().is_empty() {
+            self.dir.create_dir_all(parent).map_err(io_err)?;
+        }
+        let name = resolved.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = parent.join(format!(
+            ".{name}.smith-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let permissions = self.dir.metadata(resolved).ok().map(|m| m.permissions());
+        let written = self
+            .dir
+            .write(&tmp, bytes)
+            .and_then(|()| match permissions {
+                Some(p) => self.dir.set_permissions(&tmp, p),
+                None => Ok(()),
+            })
+            .and_then(|()| self.dir.rename(&tmp, &self.dir, resolved));
+        if let Err(e) = written {
+            let _ = self.dir.remove_file(&tmp);
+            return Err(io_err(e));
+        }
+        Ok(())
+    }
+
     /// Whether `rel` is a regular file (following symlinks, which cannot leave the workspace).
     pub fn is_file(&self, rel: &Path) -> bool {
         self.dir.metadata(rel).is_ok_and(|m| m.is_file())
@@ -105,8 +331,11 @@ impl Workspace {
         let shown = Self::display(rel);
         let io_err = |e: io::Error| match e.kind() {
             io::ErrorKind::NotFound => ToolError::NotFound(shown.clone()),
-            _ => ToolError::Io(format!("{shown}: {e}")),
+            _ => io_error(&shown, e),
         };
+        // Check the type before resolving: on macOS cap-std's canonicalize opens the file, and opening a FIFO
+        // blocks. `metadata` follows symlinks without opening anything.
+        self.ensure_file_or_dir(rel, &shown, io_err)?;
         let resolved = self.dir.canonicalize(rel).map_err(io_err)?;
         if resolved != rel {
             self.check_read(&resolved).map_err(|_| {
@@ -191,6 +420,25 @@ impl Workspace {
         files.sort();
         files
     }
+}
+
+/// cap-std reports a path that leads out of the workspace (through `..` or a symlink) as PermissionDenied.
+fn io_error(shown: &str, e: io::Error) -> ToolError {
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        ToolError::Denied(format!("{shown}: {e} (it may lead outside the workspace)"))
+    } else {
+        ToolError::Io(format!("{shown}: {e}"))
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn content_hash(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 fn outside(input: &str) -> ToolError {

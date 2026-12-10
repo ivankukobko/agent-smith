@@ -54,6 +54,7 @@ async fn smith(cwd: &Path, user: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_smith"))
             .args(&args)
             .current_dir(cwd)
+            .env("AGENT_SMITH_STATE_DIR", user.join("state"))
             .env("AGENT_SMITH_CONFIG_DIR", user)
             .env_remove("AGENT_SMITH_MODEL")
             .env_remove("AGENT_SMITH_APPROVAL")
@@ -236,6 +237,7 @@ async fn exec_warns_when_the_workspace_is_the_home_directory() {
             Command::new(env!("CARGO_BIN_EXE_smith"))
                 .args(["exec", "hi"])
                 .current_dir(cwd)
+                .env("AGENT_SMITH_STATE_DIR", user.join("state"))
                 .env("AGENT_SMITH_CONFIG_DIR", user)
                 .env("HOME", home)
                 .env_remove("AGENT_SMITH_MODEL")
@@ -258,5 +260,66 @@ async fn exec_warns_when_the_workspace_is_the_home_directory() {
     assert!(
         !stderr.contains("warning: the workspace"),
         "a project: {stderr}"
+    );
+}
+
+/// One streamed tool call, with the arguments encoded the way providers send them.
+fn tool_call(id: &str, name: &str, args: &Value) -> String {
+    let chunk = serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id,
+        "function": {"name": name, "arguments": args.to_string()}}]}, "finish_reason": "tool_calls"}]});
+    format!(
+        "data: {chunk}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":10}}}}\n\ndata: [DONE]\n\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_need_approval_and_can_be_undone() {
+    let read = serde_json::json!({"path": "README.md"});
+    let edit = serde_json::json!({"path": "README.md", "old_string": "42", "new_string": "43"});
+    let script = || {
+        [
+            Reply::sse(&tool_call("c1", "read_file", &read)),
+            Reply::sse(&tool_call("c2", "edit_file", &edit)),
+            Reply::sse(ANSWER),
+        ]
+    };
+    let server = FakeServer::start([script(), script()].concat())
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    let readme = || fs::read_to_string(fx.work.join("README.md")).expect("read");
+
+    // Ask mode with nobody to ask: the edit is refused and the file is unchanged.
+    let out = smith(&fx.work, &fx.user, &["exec", "change it"]).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(readme(), "The answer is 42.\n");
+
+    let out = smith(
+        &fx.work,
+        &fx.user,
+        &["--approval", "auto-edit", "exec", "change it"],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(readme(), "The answer is 43.\n");
+
+    let out = smith(&fx.work, &fx.user, &["undo", "--list"]).await;
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        listed.contains("change it") && listed.contains("changed README.md"),
+        "{listed}"
+    );
+
+    let out = smith(&fx.work, &fx.user, &["undo"]).await;
+    let undone = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(undone.contains("restored README.md"), "{undone}");
+    assert_eq!(readme(), "The answer is 42.\n");
+
+    let out = smith(&fx.work, &fx.user, &["undo"]).await;
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Nothing to undo"),
+        "{out:?}"
     );
 }

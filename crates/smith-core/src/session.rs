@@ -146,6 +146,7 @@ impl Session {
             self.messages.last().map_or(0, |m| m.content.len()),
         );
         self.push_user_text(prompt);
+        self.workspace.begin_checkpoint(prompt);
 
         let limits = self.config.limits.clone();
         let tool_defs = self.tool_defs();
@@ -562,7 +563,12 @@ impl Session {
                 true,
             );
         };
-        let verdict = self.policy.authorize_tool(tool.kind());
+        // The single choke point: the tool describes the call, the policy decides on all of it.
+        let action = match tool.action(&self.workspace, &input) {
+            Ok(action) => action,
+            Err(e) => return (e.to_string(), true),
+        };
+        let verdict = self.policy.authorize(&action);
         match verdict.decision {
             Decision::Allow => {}
             Decision::Deny => return (format!("denied by policy: {}", verdict.reason), true),

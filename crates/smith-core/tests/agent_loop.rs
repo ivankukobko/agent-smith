@@ -10,10 +10,10 @@ use smith_core::{
     AgentEvent, ApprovalRequest, Approver, CancellationToken, DenyApprovals, Price, Session,
     SessionConfig, StopReason,
 };
-use smith_policy::{Policy, ToolKind};
+use smith_policy::{Action, Policy, ToolKind};
 use smith_providers::mock::{ScriptedProvider, Step};
 use smith_providers::{ContentBlock, ProviderError, Role};
-use smith_tools::{Tool, ToolResult, Workspace};
+use smith_tools::{Tool, ToolError, ToolResult, Workspace};
 
 struct Fx {
     _tmp: tempfile::TempDir,
@@ -482,6 +482,9 @@ impl Tool for FakeExec {
     }
     fn kind(&self) -> ToolKind {
         ToolKind::Execute
+    }
+    fn action(&self, _: &Workspace, _: &Value) -> Result<Action, ToolError> {
+        Ok(Action::new(ToolKind::Execute).running(vec!["make".to_owned()]))
     }
     fn call(&self, _: Arc<Workspace>, _: Value) -> BoxFuture<'static, ToolResult> {
         Box::pin(async { Ok("ran".to_owned()) })

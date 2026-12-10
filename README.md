@@ -13,11 +13,11 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 - **Limits.** Turns, tool calls, tokens, cost, wall-clock time, per-tool timeouts, output caps, stuck detection.
 - **One static binary**, no runtime dependencies.
 
-> **Status: Phase 2 (ACP).** `smith exec` answers questions about a codebase from the command line, and
+> **Status: Phase 3 (acting safely), in progress.** `smith exec` works on a codebase from the command line, and
 > `smith acp` serves the same agent to editors (Zed, Neovim's CodeCompanion, …) over the Agent Client Protocol.
-> Tools are read-only for now (`read_file`, `glob`, `grep`); works with any OpenAI-compatible or Anthropic model,
-> under enforced limits. Editing, shell commands, MCP and the TUI come next — see the roadmap in
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> Tools: `read_file`, `glob`, `grep`, and `edit_file` / `write_file` with checkpoints and `smith undo`; works with
+> any OpenAI-compatible or Anthropic model, under enforced limits. Shell commands (inside an OS sandbox), MCP and
+> the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -31,8 +31,9 @@ This builds the `agent-smith` image, writes `~/.config/agent-smith-docker/config
 model Ollama lists, or `--model provider/name`; an existing file is kept), and links `~/.local/bin/smith` to
 [scripts/smith-docker](scripts/smith-docker). Re-run it after `git pull` to rebuild the image.
 
-The wrapper mounts the current git repository (or the current directory, outside a repository) **read-only** at
-the same path inside the container, starts in the current directory, and drops all container capabilities. Ollama on the host is reached
+The wrapper mounts the current git repository (or the current directory, outside a repository) at the same path
+inside the container, starts in the current directory, runs as your user and drops all container capabilities.
+Checkpoints for `smith undo` are kept in `~/.local/state/agent-smith-docker`. Ollama on the host is reached
 as `host.docker.internal`. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
 `AGENT_SMITH_MODEL` and `AGENT_SMITH_APPROVAL` are passed through when set.
 
@@ -69,6 +70,22 @@ The agent works in one folder, the *workspace*, and can't reach outside it. It i
 `smith` (or `-C <dir>`): the nearest folder above with `.agent-smith/`, else the nearest with `.git`, else the
 current directory. Started outside any project, that can be your whole home directory; `smith` warns when the
 workspace is your home directory, a folder above it, or a filesystem root.
+
+The agent changes files with `edit_file` (replace exact text) and `write_file` (create or replace a file). Whether
+it may depends on the approval mode: `ask` (the default) asks for each change, which `exec` can't do, so it
+refuses them; `auto-edit` and `auto` allow them; `read-only` never does. A file must have been read by the agent
+before it can be changed, and a change is refused if the file changed on disk since, so it never overwrites work
+it hasn't seen. `.git`, `.agent-smith` and every `read_deny` path are protected, including through symlinks.
+
+```bash
+smith --approval auto-edit exec "rename parse_args to parse_cli_args"
+smith undo --list   # checkpoints, newest first: one per prompt that changed files
+smith undo          # put back the files the latest one changed (run again to go further back)
+```
+
+Before the first change in each prompt, the original of every file it touches is saved to a checkpoint in
+`~/.local/state/agent-smith/checkpoints/` (`$XDG_STATE_HOME` or `$AGENT_SMITH_STATE_DIR` if set). Undo restores
+those originals and deletes files the agent created; edits you made to those files afterwards are overwritten.
 
 ## Editors (ACP)
 

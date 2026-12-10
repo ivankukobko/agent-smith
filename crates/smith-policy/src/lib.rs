@@ -22,6 +22,48 @@ pub enum ToolKind {
     Network,
 }
 
+/// What one tool call would do, described by the tool before it runs. [`Policy::authorize`] decides on it as a
+/// whole, so a tool can't skip a check by forgetting to call it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Action {
+    pub kind: ToolKind,
+    /// Absolute paths the call reads, symlinks resolved where the file exists.
+    pub reads: Vec<PathBuf>,
+    /// Absolute paths the call creates, changes or deletes, symlinks resolved where the file exists.
+    pub writes: Vec<PathBuf>,
+    /// Programs the call runs, as argv, one per simple command of a compound command line.
+    pub commands: Vec<Vec<String>>,
+}
+
+impl Action {
+    pub fn new(kind: ToolKind) -> Self {
+        Self {
+            kind,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            commands: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn reading(mut self, path: PathBuf) -> Self {
+        self.reads.push(path);
+        self
+    }
+
+    #[must_use]
+    pub fn writing(mut self, path: PathBuf) -> Self {
+        self.writes.push(path);
+        self
+    }
+
+    #[must_use]
+    pub fn running(mut self, argv: Vec<String>) -> Self {
+        self.commands.push(argv);
+        self
+    }
+}
+
 /// The outcome of authorizing one tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,8 +199,56 @@ impl Policy {
         &self.paths
     }
 
-    /// Decision for a tool by its kind and the approval mode. Command and path rules are applied on top
-    /// by [`Policy::authorize_command`] and by the tools themselves via [`PathGuard`].
+    /// The decision for one tool call: path rules, then command rules, then the approval mode for its kind.
+    /// The strictest answer wins (deny over ask over allow).
+    pub fn authorize(&self, action: &Action) -> Verdict {
+        use Decision::{Allow, Ask, Deny};
+        for path in &action.reads {
+            if self.paths.is_read_denied(path) {
+                return Verdict::new(
+                    Deny,
+                    format!("{} matches policy.paths.read_deny", path.display()),
+                );
+            }
+        }
+        for path in &action.writes {
+            if self.paths.is_write_denied(path) {
+                return Verdict::new(
+                    Deny,
+                    format!("{} is protected (policy.paths.write_deny)", path.display()),
+                );
+            }
+        }
+        // Read-only is a hard floor, checked before anything that could ask or allow.
+        if action.kind != ToolKind::Read && self.approval == ApprovalMode::ReadOnly {
+            return Verdict::new(Deny, "approval mode is read-only");
+        }
+        if action.kind == ToolKind::Execute {
+            if action.commands.is_empty() {
+                return Verdict::new(Deny, "no command");
+            }
+            // Every simple command must pass; the strictest one decides.
+            let mut verdicts = action
+                .commands
+                .iter()
+                .map(|argv| self.authorize_command(argv));
+            let mut strictest = verdicts
+                .next()
+                .unwrap_or_else(|| Verdict::new(Deny, "no command"));
+            for v in verdicts {
+                if v.decision == Deny {
+                    return v;
+                }
+                if strictest.decision == Allow && v.decision == Ask {
+                    strictest = v;
+                }
+            }
+            return strictest;
+        }
+        self.authorize_tool(action.kind)
+    }
+
+    /// Decision for a tool by its kind and the approval mode alone. Use [`Policy::authorize`] for tool calls.
     pub fn authorize_tool(&self, kind: ToolKind) -> Verdict {
         use ApprovalMode as M;
         use Decision::{Allow, Ask, Deny};
@@ -274,6 +364,51 @@ mod tests {
                 assert_eq!(p.authorize_tool(*kind).decision, want, "{mode} {kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn authorize_checks_paths_then_commands_then_mode() {
+        let p = policy(ApprovalMode::AutoEdit);
+        let edit = |path: &str| Action::new(ToolKind::Edit).writing(PathBuf::from(path));
+        assert_eq!(
+            p.authorize(&edit("/work/src/a.rs")).decision,
+            Decision::Allow
+        );
+        for protected in [
+            "/work/.git/config",
+            "/work/.git",
+            "/work/sub/.git/hooks/pre-commit",
+            "/work/.env",
+            "/work/.agent-smith/config.toml",
+        ] {
+            assert_eq!(
+                p.authorize(&edit(protected)).decision,
+                Decision::Deny,
+                "{protected}"
+            );
+        }
+        let read = Action::new(ToolKind::Read).reading(PathBuf::from("/home/u/.ssh/id_rsa"));
+        assert_eq!(p.authorize(&read).decision, Decision::Deny);
+
+        let run = |cmds: &[&str]| {
+            cmds.iter()
+                .fold(Action::new(ToolKind::Execute), |a, c| a.running(argv(c)))
+        };
+        let auto = policy(ApprovalMode::Auto);
+        assert_eq!(auto.authorize(&run(&["make"])).decision, Decision::Allow);
+        assert_eq!(
+            auto.authorize(&run(&["make", "git commit -m x"])).decision,
+            Decision::Ask
+        );
+        assert_eq!(
+            auto.authorize(&run(&["git status", "curl x", "make"]))
+                .decision,
+            Decision::Deny,
+            "one denied part denies the whole line"
+        );
+        assert_eq!(auto.authorize(&run(&[])).decision, Decision::Deny);
+        assert_eq!(p.authorize(&run(&["git status"])).decision, Decision::Allow);
+        assert_eq!(p.authorize(&run(&["make"])).decision, Decision::Ask);
     }
 
     #[test]

@@ -5,18 +5,23 @@
 #   echo "summarize src/" | smith exec --json
 #   smith acp                                 (started by an editor from the project folder)
 #
-# The project (git root, or the current folder outside git) is mounted read-only at the same path it has on
-# the host, so paths in output match yours and ACP clients can send their own working directory.
+# The project (git root, or the current folder outside git) is mounted at the same path it has on the host, so
+# paths in output match yours and ACP clients can send their own working directory. It is writable: whether the
+# agent may change files is up to the approval mode (`ask` by default), and `smith undo` reverts its changes.
+# The container runs as your user, so files it writes are yours. Checkpoints are kept on the host in
+# $AGENT_SMITH_DOCKER_STATE, so undo works across runs.
 # Installed as `smith` by scripts/install-dev.sh.
 #
 # Environment:
 #   AGENT_SMITH_IMAGE        image to run            (default: agent-smith)
 #   AGENT_SMITH_DOCKER_CONFIG config dir to mount     (default: ~/.config/agent-smith-docker)
+#   AGENT_SMITH_DOCKER_STATE  checkpoint dir to mount (default: ~/.local/state/agent-smith-docker)
 #   AGENT_SMITH_MODEL, AGENT_SMITH_APPROVAL and provider API keys are passed through when set.
 set -euo pipefail
 
 image="${AGENT_SMITH_IMAGE:-agent-smith}"
 config_dir="${AGENT_SMITH_DOCKER_CONFIG:-$HOME/.config/agent-smith-docker}"
+state_dir="${AGENT_SMITH_DOCKER_STATE:-$HOME/.local/state/agent-smith-docker}"
 
 die() { printf 'smith-docker: %s\n' "$*" >&2; exit 1; }
 
@@ -24,6 +29,7 @@ command -v docker >/dev/null 2>&1 || die "docker is not installed"
 docker image inspect "$image" >/dev/null 2>&1 \
   || die "image '$image' not found; run scripts/install-dev.sh in the agent-smith repo"
 [ -d "$config_dir" ] || die "config dir $config_dir not found; run scripts/install-dev.sh"
+mkdir -p "$state_dir"
 
 # Mount the whole project so subfolders behave like the native binary, and start in the same folder.
 root="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
@@ -31,7 +37,12 @@ here="$(pwd -P)"
 
 args=(
   run --rm
-  --volume "$root:$root:ro"
+  --volume "$root:$root"
+  --volume "$state_dir:/state"
+  --env AGENT_SMITH_STATE_DIR=/state
+  --env AGENT_SMITH_CONFIG_DIR=/config
+  --env HOME=/tmp
+  --user "$(id -u):$(id -g)"
   --workdir "$here"
   --add-host host.docker.internal:host-gateway   # Ollama on the host (needed on Linux; harmless elsewhere)
   --cap-drop ALL
@@ -52,9 +63,9 @@ done
 
 # `smith trust` writes the trust store; everything else only reads config.
 if [ "$subcommand" = "trust" ]; then
-  args+=(--volume "$config_dir:/home/smith/.config/agent-smith")
+  args+=(--volume "$config_dir:/config")
 else
-  args+=(--volume "$config_dir:/home/smith/.config/agent-smith:ro")
+  args+=(--volume "$config_dir:/config:ro")
 fi
 
 # Attach stdin only when something is piped in (`smith acp` under an editor, `echo … | smith exec`);

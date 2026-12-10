@@ -36,14 +36,15 @@ policy, and secrets are kept out of the sandbox entirely.
 
 | Control | What it stops | Where |
 |---|---|---|
-| Single policy choke point (`authorize → Allow/Ask/Deny`) | Tools bypassing rules | all OSes |
+| Single policy choke point: each tool describes its call (kind, resolved paths, commands) and `Policy::authorize` decides on all of it | Tools bypassing rules | all OSes |
 | Allow/deny/ask rules on **parsed argv**; deny beats allow; compound commands (`&&`, pipes, redirects, `-c`, `eval`, interpreters) → ask | Accidental auto-approval | all OSes |
 | **Project config can only narrow** until the workspace is trusted; trust pinned to the file hash | Malicious repo widening permissions, adding MCP servers, redirecting `base_url` to steal API keys | all OSes |
 | Secrets only as references (`${env:X}`, `keyring:x`); config with a literal `api_key` is rejected | Secrets in dotfiles, transcripts, screenshots | all OSes |
 | OS sandbox: write only to workspace + temp, deny reads of secret paths, **no network** | Damage outside workspace, exfiltration via commands | Linux (Landlock + seccomp), macOS (Seatbelt) |
 | Environment allowlist for child processes | Keys leaking via `env` | all OSes |
 | Capability-based file access (`cap-std` / `openat2 RESOLVE_BENEATH`) for built-in tools; `read_deny` checked on the path as given and after resolving symlinks; only regular files are read | `..`, symlink, junction and TOCTOU escapes; `notes.txt -> .env`; FIFOs that block | all OSes |
-| Workspace checkpoints before each edit, `/undo` | Damage inside the workspace | all OSes |
+| Workspace checkpoints: the original of every file an edit tool changes is saved per prompt, outside the workspace; `smith undo` restores them | Damage inside the workspace by the edit tools (shell commands are not checkpointed yet) | all OSes |
+| Edit tools: `write_deny` (default `.git`, `.agent-smith` and everything in `read_deny`) checked on the path and on where symlinks lead; no change to a file the agent hasn't read or that changed since; atomic replace keeping permissions | Planting git hooks or `core.fsmonitor`, editing its own config, clobbering the user's concurrent edits | all OSes |
 | Resource limits, timeouts, process-tree kill | Fork bombs, runaway processes, hangs | cgroups/rlimits, Job objects |
 | Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |
 | ACP: stdout carries protocol frames only; permission prompts go to the editor; "always allow" is per session and per tool, never persisted; MCP servers sent by the editor are ignored until Phase 4 | Log lines corrupting the protocol, silent approvals outliving the session, unvetted servers | all OSes |

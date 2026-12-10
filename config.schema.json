@@ -86,7 +86,8 @@
             "**/.env.*"
           ],
           "write_deny": [
-            "**/.git/hooks/**",
+            "**/.git/**",
+            "**/.git",
             "**/.agent-smith/**"
           ]
         }
@@ -366,7 +367,8 @@
               "**/.env.*"
             ],
             "write_deny": [
-              "**/.git/hooks/**",
+              "**/.git/**",
+              "**/.git",
               "**/.agent-smith/**"
             ]
           }
@@ -447,7 +449,8 @@
             "type": "string"
           },
           "default": [
-            "**/.git/hooks/**",
+            "**/.git/**",
+            "**/.git",
             "**/.agent-smith/**"
           ]
         }

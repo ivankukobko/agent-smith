@@ -94,15 +94,25 @@ Rules that hold the shape together:
   Ollama for the window (`/api/ps`) instead of configuring it, and showing context use in frontends.
 - **Phase 3 — acting safely:** edit/write/shell inside the Linux and macOS sandboxes, network off by default, env scrubbing,
   checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals + Job objects.
-  Settle first (from the 2026-12-09 review):
-  - one policy choke point: each tool describes its action (kind, argv, paths) and a single `Policy::authorize`
-    decides, so command rules and path rules can't be skipped by a tool that forgets to call them;
-  - "always allow" over ACP keyed narrower than the tool name (e.g. tool + command prefix), and never offered
-    when an `ask` rule matched;
-  - default `write_deny` covering `**/.git/**` (`.git/config` can set `core.fsmonitor`, `core.hooksPath`…);
-  - argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git", "push",
-    "--force"]]`: keep rules at program + subcommand level and rely on the sandbox, or add flag-aware matching;
-  - write paths resolved through symlinks before the deny check, like reads now are;
+  Slices:
+  1. *(done)* One policy choke point: each tool describes its call as an `Action` (kind, resolved read/write
+     paths, commands) and `Policy::authorize` decides on all of it: path rules, then command rules (every part
+     of a compound command; the strictest wins), then the approval mode, with read-only as a hard floor.
+     `write_file` and `edit_file` (exact-text replace, must be unique unless `replace_all`); a file must have
+     been read before it is changed and is refused if it changed on disk since; default `write_deny` covers
+     `.git` entirely (`.git/config` can set `core.fsmonitor`, `core.hooksPath`…); write paths are resolved
+     through symlinks (for new files, the deepest existing parent) before the deny check; atomic replace keeping
+     permissions. Checkpoints per prompt in the state directory, `smith undo [--list]`. Edits go to disk
+     directly, also under ACP, for now.
+  2. Shell tool: argv parsing (compound commands ask unless every part matches), env allowlist, closed stdin,
+     `CI=1`/`GIT_EDITOR=true`/`PAGER=cat`, process group, timeout and tree kill, output cap.
+  3. Sandboxes: Linux (Landlock + seccomp via a re-exec helper), macOS (Seatbelt), `smith sandbox test`,
+     adversarial suite. Shell commands are refused where no sandbox is available unless configured otherwise.
+  4. ACP: edits through the editor (`fs/write_text_file`, so unsaved buffers count), "always allow" keyed
+     narrower than the tool name (tool + command prefix) and never offered when an `ask` rule matched, audit log.
+  Still open: argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git",
+  "push", "--force"]]`: keep rules at program + subcommand level and rely on the sandbox, or add flag-aware
+  matching.
 - **Phase 4 — MCP:** stdio + HTTP, sandboxed servers, namespaced tools, description pinning, output caps, lazy tool loading.
 - **Phase 5 — TUI.**
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,

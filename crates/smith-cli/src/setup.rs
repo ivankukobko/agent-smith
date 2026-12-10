@@ -9,7 +9,7 @@ use smith_config::{ApprovalMode, Config, LoadOptions};
 use smith_core::{Approver, Price, Session, SessionConfig};
 use smith_policy::Policy;
 use smith_providers::{HttpOptions, build_provider};
-use smith_tools::Workspace;
+use smith_tools::{CheckpointStore, Workspace};
 
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
 
@@ -67,9 +67,13 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
         smith_policy::home_dir().as_deref(),
     ));
     let policy = Policy::new(&config, smith_policy::home_dir().as_deref())?;
-    let workspace = Workspace::open(&root, policy.paths().clone())
-        .with_context(|| format!("opening workspace {}", root.display()))?;
-    let tools = smith_tools::read_only_tools();
+    let workspace = open_workspace(&root, &policy)?;
+    if workspace.checkpoints().is_none() {
+        notices.push(
+            "warning: no state directory (set HOME or AGENT_SMITH_STATE_DIR), so edits can't be undone".into(),
+        );
+    }
+    let tools = smith_tools::default_tools();
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     let system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
 
@@ -95,6 +99,23 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
         root,
         notices,
     })
+}
+
+/// The workspace at `root`, saving checkpoints under the state directory when there is one.
+pub(crate) fn open_workspace(root: &Path, policy: &Policy) -> Result<Workspace> {
+    let workspace = Workspace::open(root, policy.paths().clone())
+        .with_context(|| format!("opening workspace {}", root.display()))?;
+    Ok(match checkpoint_store(workspace.root()) {
+        Some(store) => workspace.with_checkpoints(store),
+        None => workspace,
+    })
+}
+
+/// Where the checkpoints of the workspace at `root` (canonical) are kept.
+pub(crate) fn checkpoint_store(root: &Path) -> Option<CheckpointStore> {
+    let state =
+        smith_config::default_state_dir(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))?;
+    Some(CheckpointStore::new(&state, root))
 }
 
 /// Warns when the workspace is the home directory, one of its parents, or a filesystem root: that happens when

@@ -13,9 +13,9 @@ mod secret;
 mod trust;
 
 pub use load::{
-    CONFIG_FILE, CliOverrides, ENV_APPROVAL, ENV_CONFIG_DIR, ENV_MODEL, Layer, LayerKind,
-    LoadOptions, LoadedConfig, PROJECT_DIR, ProjectInfo, default_system_file, default_user_dir,
-    find_project, load,
+    CONFIG_FILE, CliOverrides, ENV_APPROVAL, ENV_CONFIG_DIR, ENV_MODEL, ENV_STATE_DIR, Layer,
+    LayerKind, LoadOptions, LoadedConfig, PROJECT_DIR, ProjectInfo, default_state_dir,
+    default_system_file, default_user_dir, find_project, load,
 };
 pub use model::{
     ApprovalMode, CONFIG_VERSION, CommandRules, Config, Limits, McpServerConfig, ModelInfo,

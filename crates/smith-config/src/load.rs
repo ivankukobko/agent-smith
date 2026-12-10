@@ -20,6 +20,7 @@ pub const ENV_MODEL: &str = "AGENT_SMITH_MODEL";
 pub const ENV_APPROVAL: &str = "AGENT_SMITH_APPROVAL";
 /// Overrides the user config directory.
 pub const ENV_CONFIG_DIR: &str = "AGENT_SMITH_CONFIG_DIR";
+pub const ENV_STATE_DIR: &str = "AGENT_SMITH_STATE_DIR";
 
 /// Values given on the command line (highest precedence).
 #[derive(Debug, Clone, Default)]
@@ -72,6 +73,22 @@ pub fn default_user_dir(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf>
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|d| d.join("agent-smith"))
+}
+
+/// Where agent-smith keeps state it creates (checkpoints): `$AGENT_SMITH_STATE_DIR`, else
+/// `%LOCALAPPDATA%\agent-smith` on Windows, else `$XDG_STATE_HOME/agent-smith`, else `~/.local/state/agent-smith`.
+pub fn default_state_dir(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(dir) = get(ENV_STATE_DIR) {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(windows) {
+        return get("LOCALAPPDATA").map(|d| PathBuf::from(d).join("agent-smith"));
+    }
+    get("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .map(|d| d.join("agent-smith"))
 }
 
