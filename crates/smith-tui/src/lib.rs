@@ -4,6 +4,7 @@
 mod app;
 mod complete;
 mod markdown;
+mod panel;
 mod picker;
 mod shell;
 mod ui;
@@ -29,6 +30,7 @@ use smith_providers::{ContentBlock, Role};
 use tokio::sync::{mpsc, oneshot};
 
 pub use app::{App, Entry, Mode, Status, ToolState};
+pub use panel::{LoadedModel, Server};
 pub use picker::{Choice, Picked, Picker};
 pub use viewer::{LineKind, Viewer};
 
@@ -65,6 +67,11 @@ pub trait Host: Send + Sync {
     /// `None` leaves the new chat without one (no model switching, modes, diffs or saving).
     fn fork(&self) -> Option<Arc<dyn Host>> {
         None
+    }
+    /// What the local server running the current model reports, for the side panel: `None` when the model
+    /// isn't on a server on this machine, an error when that server doesn't answer.
+    fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
+        Box::pin(async { None })
     }
 }
 
@@ -120,6 +127,47 @@ pub fn transcript(session: &Session) -> Vec<Entry> {
         }
     }
     entries
+}
+
+/// How often the side panel refreshes while it's shown.
+const PANEL_REFRESH: Duration = Duration::from_secs(2);
+
+enum PanelUpdate {
+    Machine(panel::Machine),
+    /// The model (`provider/model`) and what its server said.
+    Server(String, Option<Result<Server, String>>),
+}
+
+/// Reads the machine and asks `host` about `model`'s server, in the background; the answers come back as
+/// [`PanelUpdate`]s. A reading or question still under way is not started again.
+fn refresh_panel(
+    sampler: &Arc<std::sync::Mutex<panel::Sampler>>,
+    host: Option<Arc<dyn Host>>,
+    model: &str,
+    asking: &Arc<std::sync::atomic::AtomicBool>,
+    updates: &mpsc::UnboundedSender<PanelUpdate>,
+) {
+    use std::sync::atomic::Ordering;
+    let sampler = sampler.clone();
+    let tx = updates.clone();
+    tokio::task::spawn_blocking(move || {
+        let Ok(mut sampler) = sampler.try_lock() else {
+            return;
+        };
+        let _ = tx.send(PanelUpdate::Machine(sampler.sample()));
+    });
+    let Some(host) = host else {
+        return;
+    };
+    if asking.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (asking, tx, model) = (asking.clone(), updates.clone(), model.to_owned());
+    tokio::spawn(async move {
+        let server = host.server().await;
+        asking.store(false, Ordering::Release);
+        let _ = tx.send(PanelUpdate::Server(model, server));
+    });
 }
 
 /// Lines one wheel step scrolls.
@@ -627,6 +675,8 @@ struct Chat {
     waiting: usize,
     /// The approvals and name of the chat this one is opening, until its session arrives.
     forking: Option<(Approvals, Option<String>)>,
+    /// Its host, asked about the model's server for the side panel while prompts run.
+    host: Option<Arc<dyn Host>>,
 }
 
 /// Merged reports and approval requests of all chats, tagged with the chat's id.
@@ -647,7 +697,7 @@ impl Chat {
     ) -> Self {
         let (jobs, job_rx) = mpsc::unbounded_channel();
         let (report_tx, mut report_rx) = mpsc::unbounded_channel();
-        let worker = tokio::spawn(worker(session, host, job_rx, report_tx));
+        let worker = tokio::spawn(worker(session, host.clone(), job_rx, report_tx));
         let reports = inbox.reports.clone();
         tokio::spawn(async move {
             while let Some(report) = report_rx.recv().await {
@@ -679,6 +729,7 @@ impl Chat {
             cancel: None,
             waiting: 0,
             forking: None,
+            host,
         }
     }
 
@@ -727,6 +778,7 @@ enum Control {
     Select(usize),
     Next(bool),
     Close,
+    TogglePanel,
 }
 
 /// Runs one chat's action.
@@ -764,6 +816,7 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::ListFiles => chat.send(Job::ListFiles),
         app::Action::NewChat(name) => return Control::New(name),
         app::Action::SelectChat(i) => return Control::Select(i),
+        app::Action::TogglePanel => return Control::TogglePanel,
         app::Action::NextChat(forward) => return Control::Next(forward),
         app::Action::CloseChat => return Control::Close,
         app::Action::Quit => return Control::Quit,
@@ -889,13 +942,19 @@ where
     }
     let mut input_open = true;
     let mut stopped = Vec::new();
+    let mut panel = panel::Panel::default();
+    let mut sampler: Option<Arc<std::sync::Mutex<panel::Sampler>>> = None;
+    let asking_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (panel_tx, mut panel_updates) = mpsc::unbounded_channel();
+    let mut tick = tokio::time::interval(PANEL_REFRESH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let tabs: Vec<app::Tab> = chats.iter().map(Chat::tab).collect();
         let shown = &mut chats[active].app;
         shown.tabs = tabs;
         shown.active_tab = active;
         terminal
-            .draw(|frame| ui::draw(frame, shown))
+            .draw(|frame| ui::draw(frame, shown, &panel))
             .map_err(io::Error::other)?;
         if !input_open && chats.iter().all(|c| !c.app.busy && c.waiting == 0) {
             break;
@@ -944,6 +1003,22 @@ where
                 }
                 Control::Stay
             }
+            _ = tick.tick(), if panel.shown => {
+                let sampler = sampler.get_or_insert_with(Default::default).clone();
+                let chat = &chats[active];
+                refresh_panel(&sampler, chat.host.clone(), &chat.app.status.model, &asking_server, &panel_tx);
+                Control::Stay
+            }
+            Some(update) = panel_updates.recv() => {
+                match update {
+                    PanelUpdate::Machine(machine) => panel.record(machine),
+                    PanelUpdate::Server(model, server) => {
+                        panel.server_for = model;
+                        panel.server = server;
+                    }
+                }
+                Control::Stay
+            }
             Some((id, ask)) = asks.recv() => {
                 match chats.iter_mut().find(|c| c.id == id) {
                     Some(chat) if input_open => {
@@ -966,6 +1041,16 @@ where
                     let (approver, inbox) = crate::approvals();
                     chat.forking = Some((inbox, name));
                     chat.send(Job::Fork(approver));
+                }
+            }
+            Control::TogglePanel => {
+                panel.shown = !panel.shown;
+                let width = terminal.size().map_err(io::Error::other)?.width;
+                if panel.shown && width < panel::MIN_WINDOW {
+                    chats[active].app.entries.push(Entry::Notice(format!(
+                        "the panel shows in windows at least {} columns wide (this one is {width})",
+                        panel::MIN_WINDOW
+                    )));
                 }
             }
             Control::Select(i) if i < chats.len() => active = i,

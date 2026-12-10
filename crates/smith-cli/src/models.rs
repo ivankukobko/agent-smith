@@ -15,7 +15,7 @@ use serde_json::Value;
 use smith_config::{Config, ProviderConfig, ProviderKind, SecretRef};
 use smith_core::{Session, SessionConfig};
 use smith_core::{SessionInfo, SessionStore};
-use smith_tui::{Choice, Mode};
+use smith_tui::{Choice, LoadedModel, Mode, Server};
 
 const LMSTUDIO_URL: &str = "http://localhost:1234/v1";
 const ANTHROPIC_MODELS: [(&str, &str); 3] = [
@@ -221,6 +221,116 @@ async fn probe(client: &reqwest::Client, base: &str) -> Vec<(String, String, Opt
             None => (id.to_owned(), String::new(), None),
         })
         .collect()
+}
+
+/// What the local server behind model `id` (`provider/model`) reports: `None` when that provider isn't an
+/// OpenAI-compatible server on this machine (only loopback addresses are asked).
+pub(crate) async fn server_status(config: &Config, id: &str) -> Option<Result<Server, String>> {
+    let (provider, _) = id.split_once('/')?;
+    let provider = config.providers.get(provider)?;
+    if provider.kind != ProviderKind::OpenaiCompatible {
+        return None;
+    }
+    let base = provider.base_url.as_deref().filter(|u| is_loopback(u))?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .no_proxy()
+        .build()
+        .ok()?;
+    Some(query_server(&client, base).await)
+}
+
+/// Asks the server at `base` what it has loaded, trying LM Studio's, Ollama's and llama.cpp's own APIs.
+async fn query_server(client: &reqwest::Client, base: &str) -> Result<Server, String> {
+    let base = base.trim_end_matches('/');
+    let origin = base.strip_suffix("/v1").unwrap_or(base);
+    let server = |kind: &str, models| Server {
+        kind: kind.to_owned(),
+        url: origin.to_owned(),
+        models,
+    };
+    // LM Studio 0.3.x and later: sizes, and each loaded instance's context.
+    if let Some(v) = get_json(client, &format!("{origin}/api/v1/models")).await
+        && let Some(list) = v["models"].as_array()
+    {
+        let models = list
+            .iter()
+            .flat_map(|m| {
+                let instances = m["loaded_instances"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                instances.into_iter().map(move |i| LoadedModel {
+                    id: i["id"]
+                        .as_str()
+                        .or(m["key"].as_str())
+                        .unwrap_or("?")
+                        .to_owned(),
+                    size_bytes: m["size_bytes"].as_u64(),
+                    gpu_bytes: None,
+                    context: i["config"]["context_length"].as_u64(),
+                    quantization: m["quantization"]["name"].as_str().map(str::to_owned),
+                    unloads_in_secs: i["remaining_ttl_seconds"].as_u64(),
+                })
+            })
+            .collect();
+        return Ok(server("LM Studio", models));
+    }
+    // Older LM Studio.
+    if let Some(v) = get_json(client, &format!("{origin}/api/v0/models")).await
+        && let Some(list) = v["data"].as_array()
+    {
+        let models = list
+            .iter()
+            .filter(|m| m["state"].as_str() == Some("loaded"))
+            .map(|m| LoadedModel {
+                id: m["id"].as_str().unwrap_or("?").to_owned(),
+                context: m["loaded_context_length"].as_u64(),
+                quantization: m["quantization"].as_str().map(str::to_owned),
+                ..LoadedModel::default()
+            })
+            .collect();
+        return Ok(server("LM Studio", models));
+    }
+    // Ollama: what's loaded, its size in memory and how much of it is on the GPU.
+    if let Some(v) = get_json(client, &format!("{origin}/api/ps")).await
+        && let Some(list) = v["models"].as_array()
+    {
+        let models = list
+            .iter()
+            .map(|m| LoadedModel {
+                id: m["name"].as_str().unwrap_or("?").to_owned(),
+                size_bytes: m["size"].as_u64(),
+                gpu_bytes: m["size_vram"].as_u64(),
+                context: m["context_length"].as_u64(),
+                quantization: m["details"]["quantization_level"]
+                    .as_str()
+                    .map(str::to_owned),
+                unloads_in_secs: None,
+            })
+            .collect();
+        return Ok(server("Ollama", models));
+    }
+    // llama.cpp's server runs one model.
+    if let Some(v) = get_json(client, &format!("{origin}/props")).await
+        && v["default_generation_settings"].is_object()
+    {
+        let path = v["model_path"].as_str().unwrap_or("?");
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let context = v["default_generation_settings"]["n_ctx"]
+            .as_u64()
+            .or(v["n_ctx"].as_u64());
+        let models = vec![LoadedModel {
+            id: name.to_owned(),
+            context,
+            ..LoadedModel::default()
+        }];
+        return Ok(server("llama.cpp", models));
+    }
+    if get_json(client, &format!("{base}/models")).await.is_some() {
+        return Ok(server("local server", Vec::new()));
+    }
+    Err(format!("{origin} isn't answering"))
 }
 
 async fn get_json(client: &reqwest::Client, url: &str) -> Option<Value> {
@@ -502,6 +612,12 @@ impl smith_tui::Host for Switcher {
         }))
     }
 
+    fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
+        let config = lock(&self.config).clone();
+        let id = lock(&self.model).clone();
+        Box::pin(async move { server_status(&config, &id).await })
+    }
+
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {
         *lock(&self.mode) = mode;
         let model = lock(&self.model).clone();
@@ -634,5 +750,79 @@ mod tests {
         assert_eq!(found[1].detail, "not loaded");
         assert!(ids.contains(&"anthropic/claude-opus-5-5"));
         assert!(!ids.iter().any(|id| id.contains("embed")));
+    }
+
+    fn local(url: &str) -> Config {
+        let mut config = Config::default();
+        config.providers.clear();
+        config.providers.insert(
+            "lm".into(),
+            ProviderConfig {
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: Some(format!("{url}/v1")),
+                api_key: None,
+                models: BTreeMap::new(),
+            },
+        );
+        config
+    }
+
+    #[tokio::test]
+    async fn reports_what_lm_studio_and_ollama_have_loaded() {
+        use smith_testkit::{FakeServer, Reply};
+        let lm = FakeServer::start(vec![Reply::status(
+            200,
+            &serde_json::json!({"models": [
+                {"key": "gemma", "size_bytes": 6_861_915_950_u64, "quantization": {"name": "4bit"},
+                 "loaded_instances": [{"id": "gemma", "config": {"context_length": 8192},
+                                       "remaining_ttl_seconds": 3000}]},
+                {"key": "qwen", "size_bytes": 1, "loaded_instances": []},
+            ]})
+            .to_string(),
+        )])
+        .await
+        .expect("server");
+        let server = server_status(&local(&lm.url), "lm/gemma")
+            .await
+            .expect("local")
+            .expect("answered");
+        assert_eq!(server.kind, "LM Studio");
+        assert_eq!(
+            server.models,
+            [LoadedModel {
+                id: "gemma".into(),
+                size_bytes: Some(6_861_915_950),
+                gpu_bytes: None,
+                context: Some(8192),
+                quantization: Some("4bit".into()),
+                unloads_in_secs: Some(3000),
+            }]
+        );
+
+        let ollama = FakeServer::start(vec![
+            Reply::status(404, ""),
+            Reply::status(404, ""),
+            Reply::status(
+                200,
+                &serde_json::json!({"models": [{"name": "qwen3:8b", "size": 6_000, "size_vram": 5_000,
+                    "context_length": 4096, "details": {"quantization_level": "Q4_K_M"}}]})
+                .to_string(),
+            ),
+        ])
+        .await
+        .expect("server");
+        let server = server_status(&local(&ollama.url), "lm/qwen3:8b")
+            .await
+            .expect("local")
+            .expect("answered");
+        assert_eq!(server.kind, "Ollama");
+        assert_eq!(server.models[0].gpu_bytes, Some(5_000));
+        assert_eq!(server.models[0].context, Some(4096));
+
+        // Not a server on this machine: nothing is asked.
+        let mut remote = local("https://api.example.com");
+        assert!(server_status(&remote, "lm/x").await.is_none());
+        remote.providers.clear();
+        assert!(server_status(&remote, "lm/x").await.is_none());
     }
 }

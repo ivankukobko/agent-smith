@@ -1,0 +1,620 @@
+//! The side panel (F2 or `/panel`): the model and how fast it answers, what the local server running it has
+//! loaded, and how busy the machine is. It refreshes every couple of seconds, and only while it's shown.
+
+use std::collections::VecDeque;
+use std::process::Command;
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+
+use crate::app::Status;
+use crate::ui::{printable, short_count, truncate};
+
+/// Columns the panel takes.
+pub const WIDTH: u16 = 34;
+/// The panel only shows in windows at least this wide.
+pub const MIN_WINDOW: u16 = 100;
+/// Samples kept for the history graphs.
+const HISTORY: usize = 20;
+
+/// What a local model server reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Server {
+    /// "LM Studio", "Ollama", "llama.cpp" or "local server".
+    pub kind: String,
+    pub url: String,
+    /// The models it has loaded.
+    pub models: Vec<LoadedModel>,
+}
+
+/// A model a local server has loaded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedModel {
+    pub id: String,
+    /// Its size (on disk for LM Studio, in memory for Ollama).
+    pub size_bytes: Option<u64>,
+    /// How much of it is in GPU memory (Ollama).
+    pub gpu_bytes: Option<u64>,
+    /// The context it was loaded with.
+    pub context: Option<u64>,
+    pub quantization: Option<String>,
+    /// When it unloads if left idle.
+    pub unloads_in_secs: Option<u64>,
+}
+
+/// One reading of the machine.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Machine {
+    pub cpu_percent: f32,
+    pub memory_used: u64,
+    pub memory_total: u64,
+    pub gpu: Option<Gpu>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gpu {
+    pub busy_percent: u32,
+    /// Memory the GPU is using, and its own total when it has one (Apple's GPUs share the RAM).
+    pub memory_used: Option<u64>,
+    pub memory_total: Option<u64>,
+}
+
+/// What the panel shows, shared by all chats.
+#[derive(Debug, Default)]
+pub struct Panel {
+    pub shown: bool,
+    pub machine: Option<Machine>,
+    cpu: VecDeque<u32>,
+    gpu: VecDeque<u32>,
+    /// The server running `server_for` (a `provider/model`), as it last answered.
+    pub server: Option<Result<Server, String>>,
+    pub server_for: String,
+}
+
+impl Panel {
+    pub fn record(&mut self, machine: Machine) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        push(
+            &mut self.cpu,
+            machine.cpu_percent.round().clamp(0.0, 100.0) as u32,
+        );
+        if let Some(gpu) = &machine.gpu {
+            push(&mut self.gpu, gpu.busy_percent.min(100));
+        }
+        self.machine = Some(machine);
+    }
+}
+
+fn push(history: &mut VecDeque<u32>, value: u32) {
+    if history.len() == HISTORY {
+        history.pop_front();
+    }
+    history.push_back(value);
+}
+
+/// Reads the machine; keeps what's needed between readings (CPU use is measured between two).
+pub struct Sampler {
+    /// `None` when the OS wouldn't say.
+    system: Option<sysinfo::System>,
+    /// Whether a GPU reading worked last time: `Some(false)` stops asking.
+    gpu_works: Option<bool>,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sampler {
+    pub fn new() -> Self {
+        let mut system = sysinfo::System::new().ok();
+        if let Some(system) = &mut system {
+            system.refresh_cpu_usage();
+        }
+        Self {
+            system,
+            gpu_works: None,
+        }
+    }
+
+    /// A reading. Blocking: it may run `ioreg` or `nvidia-smi`.
+    pub fn sample(&mut self) -> Machine {
+        let (cpu_percent, memory_used, memory_total) = match &mut self.system {
+            Some(system) => {
+                system.refresh_cpu_usage();
+                system.refresh_memory();
+                (
+                    system.global_cpu_usage(),
+                    system.used_memory(),
+                    system.total_memory(),
+                )
+            }
+            None => (0.0, 0, 0),
+        };
+        let gpu = if self.gpu_works == Some(false) {
+            None
+        } else {
+            let gpu = read_gpu();
+            self.gpu_works = Some(gpu.is_some());
+            gpu
+        };
+        Machine {
+            cpu_percent,
+            memory_used,
+            memory_total,
+            gpu,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_gpu() -> Option<Gpu> {
+    // The GPU driver's statistics, readable without root.
+    let out = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "IOAccelerator", "-d", "1"])
+        .output()
+        .ok()?;
+    parse_ioreg(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_gpu() -> Option<Gpu> {
+    nvidia_smi().or_else(amd_sysfs)
+}
+
+/// `"Device Utilization %"=91` and `"In use system memory"=711753728` from `ioreg`'s output.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_ioreg(text: &str) -> Option<Gpu> {
+    let number = |key: &str| -> Option<u64> {
+        let at = text.find(&format!("\"{key}\"="))? + key.len() + 3;
+        let digits: String = text[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    };
+    let busy = number("Device Utilization %")?;
+    Some(Gpu {
+        busy_percent: u32::try_from(busy).unwrap_or(100),
+        memory_used: number("In use system memory"),
+        memory_total: None,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn nvidia_smi() -> Option<Gpu> {
+    let out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    parse_nvidia(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `91, 5000, 8192` (percent, MiB, MiB): the first GPU's line.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn parse_nvidia(text: &str) -> Option<Gpu> {
+    let line = text.lines().next()?;
+    let mut fields = line.split(',').map(|f| f.trim().parse::<u64>().ok());
+    let busy = fields.next()??;
+    let mib = |v: Option<Option<u64>>| v.flatten().map(|m| m * 1024 * 1024);
+    Some(Gpu {
+        busy_percent: u32::try_from(busy).unwrap_or(100),
+        memory_used: mib(fields.next()),
+        memory_total: mib(fields.next()),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn amd_sysfs() -> Option<Gpu> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let device = entry.path().join("device");
+        let read = |name: &str| -> Option<u64> {
+            std::fs::read_to_string(device.join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        if let Some(busy) = read("gpu_busy_percent") {
+            return Some(Gpu {
+                busy_percent: u32::try_from(busy).unwrap_or(100),
+                memory_used: read("mem_info_vram_used"),
+                memory_total: read("mem_info_vram_total"),
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn amd_sysfs() -> Option<Gpu> {
+    None
+}
+
+const GB: f64 = 1_000_000_000.0;
+const GIB: f64 = 1_073_741_824.0;
+
+/// Sizes of model files, as their servers count them (decimal).
+#[allow(clippy::cast_precision_loss)]
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / GB)
+}
+
+/// Memory, as the OS counts it (binary).
+#[allow(clippy::cast_precision_loss)]
+fn gib(bytes: u64) -> String {
+    let v = bytes as f64 / GIB;
+    if v >= 10.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// `values` (percents) as a little bar graph.
+fn graph(values: &VecDeque<u32>) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    values
+        .iter()
+        .map(|&v| BARS[(v.min(100) as usize * (BARS.len() - 1) + 50) / 100])
+        .collect()
+}
+
+fn level_style(percent: u64) -> Style {
+    match percent {
+        85.. => Style::new().fg(Color::Red),
+        60.. => Style::new().fg(Color::Yellow),
+        _ => Style::new(),
+    }
+}
+
+/// The loaded model that is `model` (the part after `provider/`).
+fn current<'a>(server: &'a Server, model: &str) -> Option<&'a LoadedModel> {
+    server
+        .models
+        .iter()
+        .find(|m| m.id == model || m.id == format!("{model}:latest"))
+}
+
+/// The panel's lines for `status` (the shown chat) and `panel`, `width` columns wide.
+pub fn lines(status: &Status, busy: bool, panel: &Panel, width: usize) -> Vec<Line<'static>> {
+    let heading = |text: &str| {
+        Line::from(Span::styled(
+            text.to_owned(),
+            Style::new().fg(Color::Cyan).bold(),
+        ))
+    };
+    let dim = Style::new().fg(Color::DarkGray);
+    let row = |label: &str, value: String, style: Style| {
+        Line::from(vec![
+            Span::styled(format!("{label:<8}"), dim),
+            Span::styled(value, style),
+        ])
+    };
+    let fit = |s: &str| truncate(&printable(s), width);
+    let mut out = vec![heading("Model")];
+    out.push(Line::from(fit(&status.model)));
+    let model = status.model.split_once('/').map_or("", |(_, m)| m);
+    let server = match &panel.server {
+        Some(Ok(server)) if panel.server_for == status.model => Some(server),
+        _ => None,
+    };
+    let loaded = server.and_then(|s| current(s, model));
+    match status.speed {
+        Some(speed) => {
+            let rate = speed
+                .tokens_per_second
+                .map_or_else(|| "—".to_owned(), |r| format!("{r:.1} tok/s"));
+            out.push(row("speed", rate, Style::new()));
+            #[allow(clippy::cast_precision_loss)]
+            let wait = speed.first_token_ms as f64 / 1000.0;
+            out.push(row("first", format!("{wait:.1} s"), Style::new()));
+        }
+        None => out.push(row(
+            "speed",
+            if busy { "answering…" } else { "—" }.into(),
+            dim,
+        )),
+    }
+    let configured = status.context.and_then(|(_, w)| w);
+    let window = loaded.and_then(|m| m.context).or(configured);
+    if let Some((used, _)) = status.context {
+        let value = match window {
+            Some(w) if w > 0 => {
+                let percent = used.saturating_mul(100) / w;
+                out.push(row(
+                    "context",
+                    format!("{} / {}  {percent}%", short_count(used), short_count(w)),
+                    level_style(percent),
+                ));
+                None
+            }
+            _ => Some(short_count(used)),
+        };
+        if let Some(value) = value {
+            out.push(row("context", value, Style::new()));
+        }
+    }
+    if let (Some(real), Some(set)) = (loaded.and_then(|m| m.context), configured)
+        && real != set
+    {
+        out.push(Line::from(Span::styled(
+            fit(&format!(
+                "config {}, loaded {}",
+                short_count(set),
+                short_count(real)
+            )),
+            Style::new().fg(Color::Yellow),
+        )));
+    }
+
+    match &panel.server {
+        Some(Ok(server)) if panel.server_for == status.model => {
+            out.push(Line::default());
+            let url = server
+                .url
+                .split_once("://")
+                .map_or(server.url.as_str(), |(_, r)| r);
+            out.push(Line::from(vec![
+                Span::styled(server.kind.clone(), Style::new().fg(Color::Cyan).bold()),
+                Span::styled(format!("  {}", fit(url)), dim),
+            ]));
+            if server.models.is_empty() {
+                out.push(Line::from(Span::styled("nothing loaded", dim)));
+            }
+            // The current model first.
+            let mut models: Vec<&LoadedModel> = server.models.iter().collect();
+            models.sort_by_key(|m| !(m.id == model || m.id == format!("{model}:latest")));
+            for m in models {
+                let mine = loaded.is_some_and(|l| std::ptr::eq(l, m));
+                let name = m.id.rsplit('/').next().unwrap_or(&m.id);
+                let mut first = vec![Span::styled(
+                    fit(name),
+                    if mine {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                    },
+                )];
+                if let Some(q) = &m.quantization {
+                    first.push(Span::styled(format!("  {q}"), dim));
+                }
+                out.push(Line::from(first));
+                let mut facts = Vec::new();
+                if let Some(size) = m.size_bytes {
+                    facts.push(gb(size));
+                }
+                if let Some(gpu) = m.gpu_bytes {
+                    facts.push(format!("{} on GPU", gb(gpu)));
+                }
+                if let Some(context) = m.context {
+                    facts.push(format!("{} context", short_count(context)));
+                }
+                if !facts.is_empty() {
+                    out.push(Line::from(Span::styled(fit(&facts.join(" · ")), dim)));
+                }
+                if let Some(secs) = m.unloads_in_secs {
+                    out.push(Line::from(Span::styled(
+                        format!("unloads in {} min", secs.div_ceil(60)),
+                        dim,
+                    )));
+                }
+            }
+        }
+        Some(Err(e)) if panel.server_for == status.model => {
+            out.push(Line::default());
+            out.push(heading("Local server"));
+            out.push(Line::from(Span::styled(
+                fit(e),
+                Style::new().fg(Color::Red),
+            )));
+        }
+        _ => {}
+    }
+
+    out.push(Line::default());
+    out.push(heading("Machine"));
+    match &panel.machine {
+        Some(m) => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let cpu = m.cpu_percent.round().max(0.0) as u64;
+            out.push(Line::from(vec![
+                Span::styled(format!("{:<8}", "CPU"), dim),
+                Span::styled(format!("{cpu:>3}%  "), level_style(cpu)),
+                Span::styled(graph(&panel.cpu), Style::new().fg(Color::Green)),
+            ]));
+            if let Some(gpu) = &m.gpu {
+                let busy = u64::from(gpu.busy_percent);
+                out.push(Line::from(vec![
+                    Span::styled(format!("{:<8}", "GPU"), dim),
+                    Span::styled(format!("{busy:>3}%  "), level_style(busy)),
+                    Span::styled(graph(&panel.gpu), Style::new().fg(Color::Magenta)),
+                ]));
+            }
+            if let Some(percent) = m
+                .memory_used
+                .saturating_mul(100)
+                .checked_div(m.memory_total)
+            {
+                out.push(row(
+                    "memory",
+                    format!(
+                        "{} / {} GB  {percent}%",
+                        gib(m.memory_used),
+                        gib(m.memory_total)
+                    ),
+                    level_style(percent),
+                ));
+            }
+            if let Some(gpu) = &m.gpu
+                && let Some(used) = gpu.memory_used
+            {
+                let value = match gpu.memory_total {
+                    Some(total) => format!("{} / {} GB", gib(used), gib(total)),
+                    None => format!("{} GB", gib(used)),
+                };
+                out.push(row("GPU mem", value, Style::new()));
+            }
+        }
+        None => out.push(Line::from(Span::styled("reading…", dim))),
+    }
+    out.push(Line::default());
+    out.push(Line::from(Span::styled("F2 or /panel hides this", dim)));
+    out
+}
+
+/// Draws the panel in `area`, with a rule on its left.
+pub fn draw(frame: &mut Frame, area: Rect, status: &Status, busy: bool, panel: &Panel) {
+    let block = Block::new()
+        .borders(Borders::LEFT)
+        .border_style(Style::new().fg(Color::DarkGray));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let inner = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(1),
+        ..inner
+    };
+    let width = usize::from(inner.width).max(1);
+    let lines: Vec<Line<'static>> = lines(status, busy, panel, width)
+        .into_iter()
+        .map(|l| {
+            // Lines are built to fit; cut any that don't rather than wrap them.
+            if l.width() <= width {
+                l
+            } else {
+                let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                Line::from(truncate(&text, width))
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_gpu_statistics() {
+        let ioreg = r#"| "PerformanceStatistics" = {"In use system memory"=711753728,"Device Utilization %"=91}"#;
+        assert_eq!(
+            parse_ioreg(ioreg),
+            Some(Gpu {
+                busy_percent: 91,
+                memory_used: Some(711_753_728),
+                memory_total: None
+            })
+        );
+        assert_eq!(parse_ioreg("nothing here"), None);
+        let gpu = parse_nvidia("37, 5000, 8192\n12, 1, 2\n").expect("gpu");
+        assert_eq!(gpu.busy_percent, 37);
+        assert_eq!(gpu.memory_total, Some(8192 * 1024 * 1024));
+        assert_eq!(parse_nvidia("[N/A], 1, 2"), None);
+    }
+
+    #[test]
+    fn history_graph_and_sizes() {
+        let mut panel = Panel::default();
+        for v in [0.0, 50.0, 100.0] {
+            panel.record(Machine {
+                cpu_percent: v,
+                ..Machine::default()
+            });
+        }
+        assert_eq!(graph(&panel.cpu), "▁▅█");
+        for _ in 0..30 {
+            panel.record(Machine::default());
+        }
+        assert_eq!(panel.cpu.len(), HISTORY);
+        assert_eq!(gb(6_861_915_950), "6.9 GB");
+        assert_eq!(gib(17_179_869_184), "16");
+    }
+
+    fn text(lines: &[Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn shows_the_server_and_flags_a_context_mismatch() {
+        let status = Status {
+            model: "lmstudio/google/gemma".into(),
+            context: Some((1638, Some(16384))),
+            speed: Some(smith_core::Speed {
+                first_token_ms: 800,
+                tokens_per_second: Some(23.42),
+            }),
+            ..Status::default()
+        };
+        let mut panel = Panel {
+            server_for: "lmstudio/google/gemma".into(),
+            server: Some(Ok(Server {
+                kind: "LM Studio".into(),
+                url: "http://localhost:1234".into(),
+                models: vec![
+                    LoadedModel {
+                        id: "other".into(),
+                        ..LoadedModel::default()
+                    },
+                    LoadedModel {
+                        id: "google/gemma".into(),
+                        size_bytes: Some(6_861_915_950),
+                        context: Some(8192),
+                        quantization: Some("4bit".into()),
+                        unloads_in_secs: Some(3000),
+                        ..LoadedModel::default()
+                    },
+                ],
+            })),
+            ..Panel::default()
+        };
+        panel.record(Machine {
+            cpu_percent: 12.0,
+            memory_used: 12 * 1_073_741_824,
+            memory_total: 16 * 1_073_741_824,
+            gpu: Some(Gpu {
+                busy_percent: 91,
+                memory_used: Some(711_753_728),
+                memory_total: None,
+            }),
+        });
+        let shown = text(&lines(&status, false, &panel, 33));
+        let has = |s: &str| shown.iter().any(|l| l.contains(s));
+        assert!(has("23.4 tok/s") && has("0.8 s"), "{shown:#?}");
+        // The server's context is the real window.
+        assert!(has("1.6k / 8.2k  19%"), "{shown:#?}");
+        assert!(has("config 16.4k, loaded 8.2k"), "{shown:#?}");
+        assert!(has("LM Studio  localhost:1234"));
+        let gemma = shown
+            .iter()
+            .position(|l| l.starts_with("gemma"))
+            .expect("gemma");
+        let other = shown
+            .iter()
+            .position(|l| l.starts_with("other"))
+            .expect("other");
+        assert!(gemma < other, "the current model first: {shown:#?}");
+        assert!(has("6.9 GB · 8.2k context") && has("unloads in 50 min"));
+        assert!(has(" 12%") && has(" 91%") && has("12 / 16 GB  75%") && has("0.7 GB"));
+
+        // Another model's server isn't shown as this one's.
+        panel.server_for = "lmstudio/else".into();
+        assert!(
+            !text(&lines(&status, false, &panel, 33))
+                .iter()
+                .any(|l| l.contains("LM Studio"))
+        );
+    }
+}

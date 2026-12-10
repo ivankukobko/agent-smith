@@ -196,6 +196,9 @@ Rules that hold the shape together:
      from `AgentEvent::Usage`'s last-request input tokens and the window.
      Answers render as Markdown (`smith-tui/src/markdown.rs`, on `pulldown-cmark`), wrapped by the TUI itself
      so scrolling still counts lines.
+     A side panel (`smith-tui/src/panel.rs`; F2): `AgentEvent::Usage` carries each request's `Speed`;
+     `Host::server` asks the current model's loopback server (LM Studio's `/api/v1/models`, Ollama's
+     `/api/ps`, llama.cpp's `/props`); `sysinfo` plus `ioreg`/`nvidia-smi`/sysfs read the machine.
   8. Next: rewind to an earlier prompt (checkpoints per prompt already exist), a to-do panel, custom commands
      from `.agent-smith/commands/*.md`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,

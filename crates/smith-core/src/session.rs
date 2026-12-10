@@ -332,6 +332,8 @@ impl Session {
                 tools: tool_defs.clone(),
                 max_output_tokens: self.config.max_output_tokens,
             };
+            let sent = std::time::Instant::now();
+            let mut first_output = None;
             let mut stream = self.provider.stream(request);
             let mut text = String::new();
             let mut calls: Vec<(String, String, Value)> = Vec::new();
@@ -362,19 +364,33 @@ impl Session {
                         }
                         return Err(e.into());
                     }
-                    Ok(Some(Ok(event))) => match event {
-                        StreamEvent::TextDelta(delta) => {
-                            text.push_str(&delta);
-                            on_event(AgentEvent::TextDelta { text: delta });
+                    Ok(Some(Ok(event))) => {
+                        if first_output.is_none()
+                            && matches!(
+                                event,
+                                StreamEvent::TextDelta(_)
+                                    | StreamEvent::ReasoningDelta(_)
+                                    | StreamEvent::ToolCall { .. }
+                            )
+                        {
+                            first_output = Some(std::time::Instant::now());
                         }
-                        StreamEvent::ReasoningDelta(delta) => {
-                            reasoning_chars += delta.chars().count();
-                            on_event(AgentEvent::ReasoningDelta { text: delta });
+                        match event {
+                            StreamEvent::TextDelta(delta) => {
+                                text.push_str(&delta);
+                                on_event(AgentEvent::TextDelta { text: delta });
+                            }
+                            StreamEvent::ReasoningDelta(delta) => {
+                                reasoning_chars += delta.chars().count();
+                                on_event(AgentEvent::ReasoningDelta { text: delta });
+                            }
+                            StreamEvent::ToolCall { id, name, input } => {
+                                calls.push((id, name, input))
+                            }
+                            StreamEvent::Usage(u) => step_usage.add(u),
+                            StreamEvent::Finish(reason) => finish = Some(reason),
                         }
-                        StreamEvent::ToolCall { id, name, input } => calls.push((id, name, input)),
-                        StreamEvent::Usage(u) => step_usage.add(u),
-                        StreamEvent::Finish(reason) => finish = Some(reason),
-                    },
+                    }
                 }
             }
             drop(stream);
@@ -387,6 +403,12 @@ impl Session {
                 cost_usd: self.cost_usd(),
                 context_tokens: step_usage.input_tokens,
                 context_window: self.config.context_window,
+                speed: crate::Speed::measure(
+                    sent,
+                    first_output,
+                    std::time::Instant::now(),
+                    step_usage.output_tokens,
+                ),
             });
 
             if timed_out || cancelled {

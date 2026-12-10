@@ -1,7 +1,7 @@
 //! The UI's state and how keys and agent events change it. No terminal here, so it can be tested directly.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use smith_core::{AgentEvent, ApprovalRequest, StopReason, TurnReport};
+use smith_core::{AgentEvent, ApprovalRequest, Speed, StopReason, TurnReport};
 
 use smith_config::ApprovalMode;
 
@@ -161,6 +161,8 @@ pub enum Action {
     NextChat(bool),
     /// Close this chat.
     CloseChat,
+    /// Show or hide the side panel.
+    TogglePanel,
 }
 
 /// An approval waiting for the user.
@@ -179,6 +181,8 @@ pub struct Status {
     pub cost_usd: Option<f64>,
     /// The last request's input tokens and the context window, when known.
     pub context: Option<(u64, Option<u64>)>,
+    /// How fast the model answered the last request.
+    pub speed: Option<Speed>,
 }
 
 /// A chat, as the tab bar shows it.
@@ -232,7 +236,7 @@ pub struct App {
 /// Sent when the user accepts a plan.
 const PLAN_GO: &str = "Go ahead: carry out the plan.";
 
-pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
+pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · F2 or /panel shows the side panel · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
 quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Option- or Shift-drag) · Up/Down recall \
 earlier prompts\n\
 Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
@@ -408,6 +412,7 @@ impl App {
             }
             KeyCode::Char('d') if ctrl && self.input.is_empty() && !self.busy => Action::Quit,
             KeyCode::BackTab => self.change_mode(self.status.mode.next()),
+            KeyCode::F(2) => Action::TogglePanel,
             KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.scroll_lines(1);
                 Action::None
@@ -607,6 +612,7 @@ impl App {
                     }
                 },
                 "diff" => Action::Diff,
+                "panel" => Action::TogglePanel,
                 "chat" => self.chat_command(arg),
                 "model" if arg.is_empty() => Action::Models,
                 "model" => Action::SwitchModel {
@@ -928,7 +934,11 @@ impl App {
                 cost_usd,
                 context_tokens,
                 context_window,
+                speed,
             } => {
+                if speed.is_some() {
+                    self.status.speed = speed;
+                }
                 self.status.tokens = usage.total();
                 self.status.cost_usd = cost_usd;
                 // Providers that don't report usage send zeros; keep the last real reading.

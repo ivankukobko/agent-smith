@@ -154,6 +154,7 @@ Edits show their diff in the transcript too.
 | Up / Down | earlier prompts |
 | PageUp / PageDown, Shift+↑ / ↓, mouse wheel | scroll the transcript (on a Mac without PageUp: Fn+↑ in iTerm2, Shift+Fn+↑ in Terminal.app) |
 | Ctrl+O | the latest tool call in full: its diff and whole output (Esc closes) |
+| F2 or `/panel` | show or hide the side panel (on a Mac laptop: Fn+F2) |
 | Ctrl+N | open another chat on the same workspace |
 | Alt+1…9, Alt+← / →, a click on its tab | switch chats (or `/chat <n>`, for terminals where Option isn't Meta) |
 
@@ -169,6 +170,14 @@ Commands: `/model` picks another model (Enter: for this session; `s`: also make 
 untracked files); `/undo` reverts the files the last prompt changed; `/new` (or `/clear`) starts a new
 conversation; `/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
+
+**The side panel** (F2 or `/panel`, in windows at least 100 columns wide) shows the model and how fast it
+answered the last request (tokens a second, and the wait for the first one), how full its context is, and,
+for a model on LM Studio, Ollama or llama.cpp on this machine, what that server has loaded: size,
+quantization, the context it was loaded with (flagged when your config says otherwise) and when it unloads.
+Below that: CPU, memory and GPU use with a short history (the GPU from `ioreg` on macOS, `nvidia-smi` or
+the AMD driver on Linux). It refreshes every 2 seconds, and only while shown. Servers are only asked when
+they're on a loopback address.
 
 **Files and commands.** `@path` in a prompt attaches that file's contents (up to 100 KB each), and the agent
 counts it as read, so it can edit it straight away; files `read_deny` covers aren't listed or attached.

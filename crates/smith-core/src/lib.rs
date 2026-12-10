@@ -89,10 +89,44 @@ pub enum AgentEvent {
         /// How full the context is: the last request's input tokens, and the model's window when known.
         context_tokens: u64,
         context_window: Option<u64>,
+        /// How fast the last request was answered; `None` when nothing came back.
+        speed: Option<Speed>,
     },
     Notice {
         message: String,
     },
+}
+
+/// How fast one model request was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Speed {
+    /// From sending the request to the first text, thinking or tool call coming back: mostly reading the
+    /// prompt, for a local model.
+    pub first_token_ms: u64,
+    /// Output tokens a second after the first one, when the provider reported them.
+    pub tokens_per_second: Option<f64>,
+}
+
+impl Speed {
+    /// The speed of a request sent at `sent`, whose first output came at `first` and last at `done`, with
+    /// `output_tokens` (0 when not reported).
+    pub fn measure(
+        sent: std::time::Instant,
+        first: Option<std::time::Instant>,
+        done: std::time::Instant,
+        output_tokens: u64,
+    ) -> Option<Self> {
+        let first = first?;
+        let generating = done.saturating_duration_since(first).as_secs_f64();
+        #[allow(clippy::cast_precision_loss)]
+        let tokens_per_second = (output_tokens > 1 && generating >= 0.05)
+            .then(|| (output_tokens - 1) as f64 / generating);
+        Some(Self {
+            first_token_ms: u64::try_from(first.saturating_duration_since(sent).as_millis())
+                .unwrap_or(u64::MAX),
+            tokens_per_second,
+        })
+    }
 }
 
 /// Summary of one prompt.
@@ -158,4 +192,27 @@ pub fn find_workspace_root(cwd: &Path) -> PathBuf {
     cwd.ancestors()
         .find(|d| d.join(".git").exists())
         .map_or_else(|| cwd.clone(), Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use std::time::{Duration, Instant};
+
+    use super::Speed;
+
+    #[test]
+    fn speed_counts_from_the_first_output() {
+        let sent = Instant::now();
+        let first = sent + Duration::from_millis(800);
+        let done = first + Duration::from_secs(2);
+        let speed = Speed::measure(sent, Some(first), done, 41).expect("speed");
+        assert_eq!(speed.first_token_ms, 800);
+        assert!((speed.tokens_per_second.expect("rate") - 20.0).abs() < 1e-9);
+        // No usage reported: the wait is still known.
+        assert_eq!(
+            Speed::measure(sent, Some(first), done, 0).and_then(|s| s.tokens_per_second),
+            None
+        );
+        assert_eq!(Speed::measure(sent, None, done, 41), None);
+    }
 }

@@ -9,19 +9,27 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Entry, Tab, ToolState};
 use crate::complete::Completion;
+use crate::panel::Panel;
 use crate::picker::Picker;
 use crate::viewer::{LineKind, Viewer, diff_kind};
 
 /// Most rows the prompt box grows to, borders included.
 const MAX_INPUT_ROWS: u16 = 10;
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
+pub fn draw(frame: &mut Frame, app: &mut App, panel: &Panel) {
     let mut area = frame.area();
     if app.tabs.len() > 1 {
         let [tabs, rest] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
         draw_tabs(frame, app, tabs);
         area = rest;
+    }
+    if panel.shown && area.width >= crate::panel::MIN_WINDOW {
+        let [main, side] =
+            Layout::horizontal([Constraint::Min(1), Constraint::Length(crate::panel::WIDTH)])
+                .areas(area);
+        crate::panel::draw(frame, side, &app.status, app.busy, panel);
+        area = main;
     }
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
     let input_rows = wrap_hard(&app.input, inner_width)
@@ -551,7 +559,7 @@ pub(crate) fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker) {
 }
 
 /// 1234 → "1.2k".
-fn short_count(n: u64) -> String {
+pub(crate) fn short_count(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
         1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
