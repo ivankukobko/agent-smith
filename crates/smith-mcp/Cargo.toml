@@ -7,7 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -16,9 +19,11 @@ smith-sandbox.workspace = true
 smith-tools.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
+url.workspace = true
 
 [dev-dependencies]
 smith-config.workspace = true
+smith-testkit.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

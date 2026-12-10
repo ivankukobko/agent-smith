@@ -76,6 +76,9 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "./docs"]
 network = true   # only so npx can download the package; install it globally and drop this
 
-[mcp_servers.remote-example]   # remote (HTTP) servers: not supported yet
+# A remote server: sign in with `smith mcp login remote-example`, or pass a key in a header. Its tools ask before
+# each call unless `auto_approve = true` (auto mode only).
+[mcp_servers.remote-example]
 url = "https://mcp.example.com/mcp"
+# headers = { Authorization = "Bearer ${env:EXAMPLE_MCP_TOKEN}" }
 enabled = false

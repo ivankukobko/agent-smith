@@ -85,7 +85,8 @@ pub struct FakeServer {
 }
 
 impl FakeServer {
-    /// Serves `replies` in order, one per connection; after they run out every request gets a 500.
+    /// Serves `replies` in order, one per connection; after they run out every request gets a 500. `{{url}}` in
+    /// a reply's body or header values becomes the server's own URL.
     pub async fn start(replies: Vec<Reply>) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -93,6 +94,13 @@ impl FakeServer {
         let replies = Arc::new(Mutex::new(
             replies
                 .into_iter()
+                .map(|mut r| {
+                    r.body = r.body.replace("{{url}}", &url);
+                    for (_, value) in &mut r.headers {
+                        *value = value.replace("{{url}}", &url);
+                    }
+                    r
+                })
                 .collect::<std::collections::VecDeque<_>>(),
         ));
         let recorded = requests.clone();

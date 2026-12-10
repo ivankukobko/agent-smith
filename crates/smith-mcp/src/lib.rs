@@ -1,14 +1,15 @@
-//! MCP client: tools from local (stdio) MCP servers, offered to the model next to the built-in ones.
+//! MCP client: tools from MCP servers, offered to the model next to the built-in ones.
 //!
-//! - Servers start inside the command sandbox (network only if the server's config allows it), with the same
-//!   environment allowlist as commands plus the variables configured for the server.
+//! - Local (stdio) servers start inside the command sandbox (network only if the server's config allows it),
+//!   with the same environment allowlist as commands plus the variables configured for the server.
+//! - Remote servers speak streamable HTTP, with configured headers or an OAuth sign-in (`smith mcp login`).
+//!   Their tools are [`ToolKind::Network`] (asked every time), or [`ToolKind::RemoteAutoApproved`] if the user
+//!   set `auto_approve`.
 //! - Tools are named `server__tool`, so a server can't shadow a built-in tool or another server's.
 //! - Each tool's name, description and input schema are pinned by hash the first time a server is used. If they
 //!   change later (a "rug pull": a description rewritten to instruct the model), the changed and new tools are
 //!   withheld until the user accepts them with `smith mcp pin <server>`.
-//! - Calls go through the policy as [`ToolKind::External`]: approved like commands.
-//!
-//! Remote (HTTP) servers come in a later slice.
+//! - Local tools go through the policy as [`ToolKind::External`]: approved like commands.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,8 +27,12 @@ use smith_sandbox::Sandbox;
 use smith_tools::{Activity, CallSummary, Tool, ToolError, ToolResult, Workspace};
 
 mod client;
+mod http;
+mod oauth;
 
 pub use client::{CallOutput, Client, Launch, McpError, PROTOCOL_VERSION, ToolDef};
+pub use http::TokenSource;
+pub use oauth::{AuthStore, Credentials, OAuthTarget, OAuthTokens, login};
 
 /// How long a server may take to start and list its tools.
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,26 +43,113 @@ const MAX_DESCRIPTION_CHARS: usize = 2000;
 /// Provider limit on tool names.
 const MAX_NAME_CHARS: usize = 64;
 
-/// A configured stdio server, with its environment already resolved.
+/// A configured server, with secret references already resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-    /// Added to the command environment allowlist.
-    pub env: Vec<(String, String)>,
-    /// Let the server use the network (inside the sandbox).
-    pub network: bool,
+    pub transport: ServerTransport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerTransport {
+    /// A local command on stdin/stdout.
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        /// Added to the command environment allowlist.
+        env: Vec<(String, String)>,
+        /// Let the server use the network (inside the sandbox).
+        network: bool,
+    },
+    /// A remote server over streamable HTTP.
+    Http {
+        url: String,
+        headers: Vec<(String, String)>,
+        client_id: Option<String>,
+        scopes: Vec<String>,
+        /// Its tools run without asking in auto mode.
+        auto_approve: bool,
+    },
 }
 
 impl ServerConfig {
-    /// What the pins of this server are filed under: its name and what it runs.
+    /// A local server.
+    pub fn stdio(name: &str, command: &str, args: Vec<String>) -> Self {
+        Self {
+            name: name.to_owned(),
+            transport: ServerTransport::Stdio {
+                command: command.to_owned(),
+                args,
+                env: Vec::new(),
+                network: false,
+            },
+        }
+    }
+
+    /// A remote server.
+    pub fn http(name: &str, url: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            transport: ServerTransport::Http {
+                url: url.to_owned(),
+                headers: Vec::new(),
+                client_id: None,
+                scopes: Vec::new(),
+                auto_approve: false,
+            },
+        }
+    }
+
+    /// What the pins of this server are filed under: its name and what it runs or where it is.
     fn pin_key(&self) -> String {
-        format!(
-            "{} {}",
-            self.name,
-            serde_json::to_string(&(&self.command, &self.args)).unwrap_or_default()
-        )
+        match &self.transport {
+            ServerTransport::Stdio { command, args, .. } => format!(
+                "{} {}",
+                self.name,
+                serde_json::to_string(&(command, args)).unwrap_or_default()
+            ),
+            ServerTransport::Http { url, .. } => format!("{} {url}", self.name),
+        }
+    }
+
+    /// What OAuth needs to know, for a remote server.
+    pub fn oauth_target(&self) -> Option<OAuthTarget> {
+        match &self.transport {
+            ServerTransport::Http {
+                url,
+                headers,
+                client_id,
+                scopes,
+                ..
+            } => Some(OAuthTarget {
+                name: self.name.clone(),
+                url: url.clone(),
+                headers: headers.clone(),
+                client_id: client_id.clone(),
+                scopes: scopes.clone(),
+            }),
+            ServerTransport::Stdio { .. } => None,
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self.transport, ServerTransport::Http { .. })
+    }
+
+    /// How it runs, for messages: "sandboxed, no network", "remote", ….
+    pub fn how(&self, sandboxed: bool) -> &'static str {
+        match (&self.transport, sandboxed) {
+            (
+                ServerTransport::Http {
+                    auto_approve: true, ..
+                },
+                _,
+            ) => "remote, runs without asking in auto mode",
+            (ServerTransport::Http { .. }, _) => "remote, asks before each call",
+            (ServerTransport::Stdio { .. }, false) => "without a sandbox",
+            (ServerTransport::Stdio { network: false, .. }, true) => "sandboxed, no network",
+            (ServerTransport::Stdio { network: true, .. }, true) => "sandboxed, with network",
+        }
     }
 }
 
@@ -72,6 +164,8 @@ pub struct StartOptions<'a> {
     pub base_env: Vec<(String, String)>,
     /// `None`: nothing is pinned (no state directory).
     pub pins: Option<&'a PinStore>,
+    /// Sign-ins to remote servers. `None`: no state directory, so only configured headers.
+    pub auth: Option<&'a AuthStore>,
     pub timeout: Duration,
 }
 
@@ -124,17 +218,25 @@ pub fn start_servers(servers: &[ServerConfig], options: &StartOptions<'_>) -> St
 type StartResult = Result<(Vec<Arc<dyn Tool>>, Vec<String>), String>;
 
 fn start_one(server: &ServerConfig, options: &StartOptions<'_>) -> StartResult {
-    let fail = |e: &dyn std::fmt::Display| format!("mcp server {} did not start: {e}", server.name);
-    let launch = launch_for(server, options);
-    let client = Client::start(&launch, options.timeout).map_err(|e| fail(&e))?;
+    let fail = |e: &McpError| match e {
+        McpError::Unauthorized(why) => format!(
+            "mcp server {} needs you to sign in ({why}): run `smith mcp login {}`",
+            server.name, server.name
+        ),
+        _ => format!("mcp server {} did not start: {e}", server.name),
+    };
+    let client = connect(server, options).map_err(|e| fail(&e))?;
     let defs = client.list_tools(options.timeout).map_err(|e| fail(&e))?;
     let client = Arc::new(client);
     let mut notices = Vec::new();
     let defs = match options.pins {
         Some(pins) => {
-            let checked = pins
-                .check(&server.pin_key(), &defs)
-                .map_err(|e| fail(&format!("cannot read or save its pins: {e}")))?;
+            let checked = pins.check(&server.pin_key(), &defs).map_err(|e| {
+                format!(
+                    "mcp server {} did not start: cannot read or save its pins: {e}",
+                    server.name
+                )
+            })?;
             if checked.first_use {
                 notices.push(format!(
                     "mcp server {}: pinned its {} tool(s); if their descriptions change, they are withheld until \
@@ -157,20 +259,23 @@ fn start_one(server: &ServerConfig, options: &StartOptions<'_>) -> StartResult {
         }
         None => defs,
     };
-    let how = match (options.sandbox, server.network) {
-        (None, _) => "without a sandbox",
-        (Some(_), false) => "sandboxed, no network",
-        (Some(_), true) => "sandboxed, with network",
-    };
     notices.push(format!(
-        "mcp server {} ({}): {} tool(s), {how}",
+        "mcp server {} ({}): {} tool(s), {}",
         server.name,
         client.server_info,
-        defs.len()
+        defs.len(),
+        server.how(options.sandbox.is_some())
     ));
+    let kind = match &server.transport {
+        ServerTransport::Stdio { .. } => ToolKind::External,
+        ServerTransport::Http {
+            auto_approve: true, ..
+        } => ToolKind::RemoteAutoApproved,
+        ServerTransport::Http { .. } => ToolKind::Network,
+    };
     let tools = defs
         .into_iter()
-        .map(|def| Arc::new(McpTool::new(&server.name, def, client.clone())) as Arc<dyn Tool>)
+        .map(|def| Arc::new(McpTool::new(&server.name, def, kind, client.clone())) as Arc<dyn Tool>)
         .collect();
     Ok((tools, notices))
 }
@@ -181,28 +286,56 @@ pub fn list_server(
     server: &ServerConfig,
     options: &StartOptions<'_>,
 ) -> Result<(String, Vec<ToolDef>), McpError> {
-    let client = Client::start(&launch_for(server, options), options.timeout)?;
+    let client = connect(server, options)?;
     let defs = client.list_tools(options.timeout)?;
     Ok((client.server_info.clone(), defs))
 }
 
-fn launch_for(server: &ServerConfig, options: &StartOptions<'_>) -> Launch {
-    let mut env = options.base_env.clone();
-    for (k, v) in &server.env {
-        env.retain(|(existing, _)| existing != k);
-        env.push((k.clone(), v.clone()));
-    }
-    let args: Vec<std::ffi::OsString> = server.args.iter().map(Into::into).collect();
-    let program = PathBuf::from(&server.command);
-    let (program, args) = match options.sandbox {
-        Some(sb) => sb.with_network(server.network).wrap(&program, &args),
-        None => (program, args),
-    };
-    Launch {
-        program,
-        args,
-        env,
-        cwd: options.cwd.to_owned(),
+/// Starts a local server or connects to a remote one, and runs the handshake.
+fn connect(server: &ServerConfig, options: &StartOptions<'_>) -> Result<Client, McpError> {
+    match &server.transport {
+        ServerTransport::Stdio {
+            command,
+            args,
+            env: extra,
+            network,
+        } => {
+            let mut env = options.base_env.clone();
+            for (k, v) in extra {
+                env.retain(|(existing, _)| existing != k);
+                env.push((k.clone(), v.clone()));
+            }
+            let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            let program = PathBuf::from(command);
+            let (program, args) = match options.sandbox {
+                Some(sb) => sb.with_network(*network).wrap(&program, &args),
+                None => (program, args),
+            };
+            let launch = Launch {
+                program,
+                args,
+                env,
+                cwd: options.cwd.to_owned(),
+            };
+            Client::start(&launch, options.timeout)
+        }
+        ServerTransport::Http { url, headers, .. } => {
+            let auth: Option<Arc<dyn TokenSource>> = match (options.auth, server.oauth_target()) {
+                (Some(store), Some(target)) => match store.get(&target) {
+                    Ok(Some(_)) => Some(Arc::new(OAuthTokens::new(store.clone(), target)?)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        return Err(McpError::Http(format!(
+                            "cannot read {}: {e}",
+                            store.path().display()
+                        )));
+                    }
+                },
+                _ => None,
+            };
+            let transport = http::HttpServer::new(url, headers, auth)?;
+            Client::connect(Box::new(transport), options.timeout)
+        }
     }
 }
 
@@ -229,11 +362,12 @@ pub struct McpTool {
     tool: String,
     description: String,
     schema: Value,
+    kind: ToolKind,
     client: Arc<Client>,
 }
 
 impl McpTool {
-    fn new(server: &str, def: ToolDef, client: Arc<Client>) -> Self {
+    fn new(server: &str, def: ToolDef, kind: ToolKind, client: Arc<Client>) -> Self {
         let mut description: String = def
             .description
             .chars()
@@ -254,6 +388,7 @@ impl McpTool {
             tool: def.name,
             description,
             schema,
+            kind,
             client,
         }
     }
@@ -273,7 +408,7 @@ impl Tool for McpTool {
     }
 
     fn kind(&self) -> ToolKind {
-        ToolKind::External
+        self.kind
     }
 
     fn call(&self, _: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult> {
@@ -300,6 +435,9 @@ impl Tool for McpTool {
         CallSummary::new(format!("{}: {}", self.server, self.tool), Activity::Other)
     }
 }
+
+/// Servers start in parallel: one read-modify-write of the pin file at a time.
+static PIN_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Hashes of each server's tools, as the user accepted them: `<state dir>/mcp-pins.json`.
 #[derive(Debug, Clone)]
@@ -336,6 +474,9 @@ impl PinStore {
 
     /// Splits `defs` into pinned and changed tools; pins all of them if the server has no pins yet.
     pub fn check(&self, key: &str, defs: &[ToolDef]) -> io::Result<Checked> {
+        let _one = PIN_FILE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.load()?;
         let Some(pins) = file.servers.get(key) else {
             file.servers.insert(key.to_owned(), hashes(defs));
@@ -359,6 +500,9 @@ impl PinStore {
 
     /// Accepts `defs` as the server's tools from now on.
     pub fn pin(&self, server: &ServerConfig, defs: &[ToolDef]) -> io::Result<()> {
+        let _one = PIN_FILE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.load()?;
         file.servers.insert(server.pin_key(), hashes(defs));
         self.save(&file)

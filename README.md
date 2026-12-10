@@ -17,7 +17,7 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 > `smith acp` serves the same agent to editors (Zed, Neovim's CodeCompanion, …) over the Agent Client Protocol.
 > Tools: `read_file`, `glob`, `grep`, `edit_file` / `write_file` with checkpoints and `smith undo`, and `shell`;
 > works with any OpenAI-compatible or Anthropic model, under enforced limits. Commands and local MCP servers
-> run in an OS sandbox on Linux and macOS. Remote MCP servers and the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> run in an OS sandbox on Linux and macOS; remote MCP servers work over HTTP with OAuth. The TUI comes next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -212,8 +212,34 @@ smith mcp list            # each server's tools; changed ones are marked
 smith mcp pin github      # accept github's current tools
 ```
 
-MCP servers in a project's `.agent-smith/config.toml` are ignored until you `smith trust` the workspace. Remote
-(HTTP) servers and servers passed by editors over ACP are not supported yet.
+### Remote servers
+
+Remote servers speak streamable HTTP. Give them a `url` instead of a `command`, and either headers with an API key
+or nothing, and sign in:
+
+```toml
+[mcp_servers.tracker]
+url = "https://mcp.tracker.example/mcp"
+headers = { Authorization = "Bearer ${env:TRACKER_TOKEN}" }   # a reference, never the key itself
+
+[mcp_servers.docs]
+url = "https://mcp.docs.example/mcp"   # signs in with OAuth
+```
+
+```bash
+smith mcp login docs      # opens the browser; tokens go to <state dir>/mcp-auth.json (yours only)
+smith mcp logout docs
+```
+
+The sign-in discovers the server's authorization server, registers smith as a client (or uses
+`oauth = { client_id = "…" }`), and uses PKCE. Tokens are kept for that server name and URL only, and refreshed
+when they expire. Remote servers run outside the sandbox and every call sends its arguments to them, so their tools
+**ask before each call in every mode**. To let one server's tools run without asking in `auto` mode, set
+`auto_approve = true` on it. Their tool descriptions are pinned like local ones. URLs must be `https://`
+(`http://` only on this machine), and redirects aren't followed.
+
+MCP servers in a project's `.agent-smith/config.toml` are ignored until you `smith trust` the workspace. Servers
+passed by editors over ACP are not supported yet.
 
 ## Configuration
 

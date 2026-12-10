@@ -76,6 +76,29 @@ impl SecretRef {
     }
 }
 
+/// Resolves a value that is a whole `keyring:NAME` reference, or text with `${env:NAME}` references in it
+/// (`"Bearer ${env:TOKEN}"`). Text without references is returned as it is.
+pub fn expand_secrets(
+    value: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Secret, SecretError> {
+    if value.starts_with("keyring:") {
+        return value.parse::<SecretRef>()?.resolve_with(env);
+    }
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${env:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after.find('}').ok_or(SecretError::NotAReference)?;
+        let reference: SecretRef = after[..=end].parse()?;
+        out.push_str(reference.resolve_with(&env)?.expose());
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(Secret(out))
+}
+
 impl FromStr for SecretRef {
     type Err = SecretError;
 
@@ -140,6 +163,26 @@ impl JsonSchema for SecretRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn templates_expand_env_references() {
+        let env = |k: &str| (k == "TOKEN").then(|| "t0k".to_owned());
+        assert_eq!(
+            expand_secrets("Bearer ${env:TOKEN}", env)
+                .expect("expand")
+                .expose(),
+            "Bearer t0k"
+        );
+        assert_eq!(
+            expand_secrets("plain", env).expect("plain").expose(),
+            "plain"
+        );
+        assert_eq!(
+            expand_secrets("x ${env:MISSING}", env),
+            Err(SecretError::EnvMissing("MISSING".into()))
+        );
+        assert!(expand_secrets("x ${env:TOKEN", env).is_err());
+    }
 
     #[test]
     fn parses_references_and_rejects_literals() {

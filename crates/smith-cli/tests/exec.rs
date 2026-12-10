@@ -470,3 +470,103 @@ async fn mcp_server_tools_run_sandboxed_and_audited() {
     assert_eq!(first["decision"], "allow");
     assert_eq!(first["reason"], "auto mode, sandboxed");
 }
+
+/// Remote MCP servers: a tool of a server set to `auto_approve` runs without asking in auto mode; another
+/// server's tool still asks (and `exec`, with no one to ask, refuses it). Both are audited.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_mcp_tools_ask_unless_the_server_is_auto_approved() {
+    let init = |name: &str| {
+        Reply::status(
+            200,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": name, "version": "1"},
+            }})
+            .to_string(),
+        )
+    };
+    let tools = Reply::status(
+        200,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+            {"name": "echo", "description": "Echoes", "inputSchema": {"type": "object"}},
+        ]}})
+        .to_string(),
+    );
+    let trusted = FakeServer::start(vec![
+        init("trusted"),
+        Reply::status(202, ""),
+        tools.clone(),
+        Reply::status(
+            200,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 3, "result": {
+                "content": [{"type": "text", "text": "echoed remotely"}],
+            }})
+            .to_string(),
+        ),
+    ])
+    .await
+    .expect("server");
+    let asks = FakeServer::start(vec![init("asks"), Reply::status(202, ""), tools])
+        .await
+        .expect("server");
+    let model = FakeServer::start(vec![
+        Reply::sse(&tool_call("m1", "trusted__echo", &serde_json::json!({}))),
+        Reply::sse(&tool_call("m2", "asks__echo", &serde_json::json!({}))),
+        Reply::sse(ANSWER),
+    ])
+    .await
+    .expect("server");
+    let fx = fixture(
+        &model.url,
+        &format!(
+            "approval = \"auto\"\n\
+             [mcp_servers.trusted]\nurl = \"{}/mcp\"\nauto_approve = true\nheaders = {{ X-Api-Key = \"k3y\" }}\n\
+             [mcp_servers.asks]\nurl = \"{}/mcp\"\n",
+            trusted.url, asks.url
+        ),
+    );
+    let out = smith(&fx.work, &fx.user, &["exec", "--json", "go"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "mcp server trusted (trusted 1): 1 tool(s), remote, runs without asking in auto mode"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("mcp server asks (asks 1): 1 tool(s), remote, asks before each call"),
+        "{stderr}"
+    );
+    let results: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "tool_result")
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[0]["output"], "echoed remotely");
+    assert_eq!(trusted.requests()[3].header("x-api-key"), Some("k3y"));
+    assert_eq!(
+        asks.requests().len(),
+        3,
+        "the refused call never reached the server"
+    );
+
+    let audit = smith(&fx.work, &fx.user, &["audit", "--json"]).await;
+    let decisions: Vec<Value> = String::from_utf8_lossy(&audit.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v.get("decision").is_some())
+        .collect();
+    assert_eq!(decisions.len(), 2, "{decisions:?}");
+    assert_eq!(decisions[0]["tool"], "trusted__echo");
+    assert_eq!(decisions[0]["decision"], "allow");
+    assert_eq!(
+        decisions[0]["reason"],
+        "auto mode, and the server is set to auto_approve"
+    );
+    assert_eq!(decisions[1]["tool"], "asks__echo");
+    assert_eq!(decisions[1]["decision"], "ask");
+    assert_eq!(decisions[1]["approved"], false);
+}

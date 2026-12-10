@@ -142,7 +142,15 @@ Rules that hold the shape together:
      `server__tool`, kind `External` (approved like commands), descriptions capped. Name + description + schema
      are pinned by SHA-256 in `<state>/mcp-pins.json` on first use; new or changed tools are withheld until
      `smith mcp pin`. `smith mcp list`. Output size is capped by the session like any tool.
-  2. Remote servers: streamable HTTP, OAuth.
+  2. *(done)* Remote servers: the client is split into the protocol and a `Transport` (stdio, streamable HTTP).
+     HTTP runs on a static tokio runtime inside `smith-mcp` that the synchronous client blocks on: JSON or SSE
+     answers, server requests answered "method not found", `Mcp-Session-Id` kept and renewed on 404,
+     `MCP-Protocol-Version` sent, no redirects, DELETE on drop. Credentials: configured `headers`
+     (`${env:…}` templates) or OAuth (`smith mcp login`): RFC 9728 resource metadata → RFC 8414/OpenID metadata →
+     RFC 7591 registration → authorization code + PKCE S256 with an RFC 8707 `resource`, redirect to a loopback
+     listener; tokens in `<state>/mcp-auth.json` (0600) per server name + URL, refreshed on expiry or a 401.
+     Remote tools are `ToolKind::Network` (always ask), or `RemoteAutoApproved` with `auto_approve` (auto mode
+     runs them).
   3. Lazy tool loading / tool search when many servers are configured; servers passed by editors over ACP.
 - **Phase 5 — TUI.**
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,

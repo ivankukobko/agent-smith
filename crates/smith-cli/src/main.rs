@@ -82,7 +82,7 @@ enum Command {
     },
     /// Diagnose config, keys, sandbox support and MCP servers (not yet implemented).
     Doctor,
-    /// List the configured MCP servers and their tools, or accept changed tool descriptions.
+    /// List the configured MCP servers and their tools, accept changed tool descriptions, sign in to remote ones.
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
@@ -95,6 +95,16 @@ enum McpCommand {
     List,
     /// Accept a server's current tools and descriptions; changed ones are withheld until you do.
     Pin {
+        /// The server's name in `mcp_servers`.
+        server: String,
+    },
+    /// Sign in to a remote server with OAuth, in the browser.
+    Login {
+        /// The server's name in `mcp_servers`.
+        server: String,
+    },
+    /// Forget the sign-in to a remote server.
+    Logout {
         /// The server's name in `mcp_servers`.
         server: String,
     },
@@ -302,14 +312,23 @@ fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<
     }
     let servers: Vec<_> = match &command {
         McpCommand::List => servers,
-        McpCommand::Pin { server } => {
+        McpCommand::Pin { server }
+        | McpCommand::Login { server }
+        | McpCommand::Logout { server } => {
             let found: Vec<_> = servers.into_iter().filter(|s| &s.name == server).collect();
             if found.is_empty() {
-                bail!("no enabled local MCP server named {server:?} in mcp_servers");
+                bail!("no enabled MCP server named {server:?} in mcp_servers");
             }
             found
         }
     };
+    if let McpCommand::Login { .. } | McpCommand::Logout { .. } = &command {
+        return mcp_login(
+            out,
+            &servers[0],
+            matches!(command, McpCommand::Login { .. }),
+        );
+    }
     if servers.is_empty() {
         writeln!(
             out,
@@ -318,17 +337,27 @@ fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<
         return Ok(());
     }
     let pins = setup::state_dir().map(|s| smith_mcp::PinStore::new(&s));
+    let auth = setup::state_dir().map(|s| smith_mcp::AuthStore::new(&s));
     for server in &servers {
         let options = smith_mcp::StartOptions {
             cwd: workspace.root(),
             sandbox: sandbox.as_deref(),
             base_env: smith_tools::command_env(std::env::vars()),
             pins: None,
+            auth: auth.as_ref(),
             timeout: smith_mcp::START_TIMEOUT,
         };
         let listed = smith_mcp::list_server(server, &options);
         let (info, defs) = match listed {
             Ok(x) => x,
+            Err(smith_mcp::McpError::Unauthorized(why)) => {
+                writeln!(
+                    out,
+                    "{}: needs you to sign in ({why}): run `smith mcp login {}`",
+                    server.name, server.name
+                )?;
+                continue;
+            }
             Err(e) => {
                 writeln!(out, "{}: did not start: {e}", server.name)?;
                 continue;
@@ -345,16 +374,13 @@ fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<
                 )?;
             }
             (McpCommand::Pin { .. }, None) => bail!("no state directory to keep pins in"),
+            (McpCommand::Login { .. } | McpCommand::Logout { .. }, _) => {}
             (McpCommand::List, _) => {
                 let status = match &pins {
                     Some(p) => p.status(server, &defs)?,
                     None => None,
                 };
-                let how = match (&sandbox, server.network) {
-                    (None, _) => "no sandbox",
-                    (Some(_), false) => "sandboxed, no network",
-                    (Some(_), true) => "sandboxed, with network",
-                };
+                let how = server.how(sandbox.is_some());
                 writeln!(
                     out,
                     "{} ({info}; {how}){}",
@@ -382,6 +408,70 @@ fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<
         }
     }
     Ok(())
+}
+
+/// `smith mcp login` / `logout`.
+fn mcp_login(out: &mut impl Write, server: &smith_mcp::ServerConfig, login: bool) -> Result<()> {
+    let Some(target) = server.oauth_target() else {
+        bail!(
+            "{} is a local server; sign-in is for remote (url) servers",
+            server.name
+        );
+    };
+    let Some(state) = setup::state_dir() else {
+        bail!("no state directory to keep the sign-in in (set HOME or AGENT_SMITH_STATE_DIR)");
+    };
+    let store = smith_mcp::AuthStore::new(&state);
+    if !login {
+        let had = store.remove(&target)?;
+        writeln!(
+            out,
+            "{}: {}",
+            server.name,
+            if had {
+                "signed out"
+            } else {
+                "was not signed in"
+            }
+        )?;
+        return Ok(());
+    }
+    let open = |url: &str| {
+        eprintln!(
+            "Opening your browser to sign in to {}. If it doesn't open, visit:\n\n  {url}\n",
+            server.name
+        );
+        open_browser(url);
+    };
+    smith_mcp::login(&target, &store, &open, std::time::Duration::from_secs(300))
+        .map_err(|e| anyhow::anyhow!("{}: {e}", server.name))?;
+    writeln!(
+        out,
+        "{}: signed in; the tokens are in {}",
+        server.name,
+        store.path().display()
+    )?;
+    Ok(())
+}
+
+/// Opens `url` in the default browser, if there is one.
+fn open_browser(url: &str) {
+    let mut command = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        // Not `cmd /c start`: cmd would treat the `&` in the URL as a command separator.
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let _ = command
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 fn audit(out: &mut impl Write, opts: &LoadOptions, lines: usize, json: bool) -> Result<()> {

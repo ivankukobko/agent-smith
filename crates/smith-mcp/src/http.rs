@@ -1,0 +1,436 @@
+//! The streamable HTTP transport (MCP 2025-06-18): every message is a POST to one endpoint; the answer to a
+//! request comes back as a JSON body or as an SSE stream that carries it (possibly after requests and
+//! notifications from the server, which are answered "method not found" and ignored).
+//!
+//! - The session id the server assigns in its `initialize` answer is sent back on every later message; when the
+//!   server forgets it (404), the client starts a new session.
+//! - Redirects are not followed, so credentials can't be forwarded to another host.
+//! - Credentials are configured headers and, if the user signed in, an OAuth bearer token from a
+//!   [`TokenSource`]: on a 401 the token is refreshed once before giving up.
+//! - The server-to-client GET stream and resumption (`Last-Event-ID`) are not used: tools don't need them.
+
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
+use reqwest::{Response, StatusCode, Url};
+use serde_json::{Value, json};
+
+use crate::client::{MAX_MESSAGE_BYTES, McpError, Transport, lock, response_result};
+
+/// How long a notification may take.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The runtime HTTP calls run on. The client is synchronous, so it blocks on this from its own threads (never a
+/// runtime's worker thread); being static, it is never dropped inside an async context.
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("smith-mcp-http")
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("cannot start the MCP HTTP runtime: {e}"))
+    })
+}
+
+/// An HTTP client for MCP servers and their authorization servers: no redirects, smith's user agent.
+pub(crate) fn http_client(redirects: bool) -> Result<reqwest::Client, McpError> {
+    let _runtime = runtime().enter();
+    reqwest::Client::builder()
+        .redirect(if redirects {
+            reqwest::redirect::Policy::limited(5)
+        } else {
+            reqwest::redirect::Policy::none()
+        })
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(concat!("agent-smith/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| McpError::Http(format!("cannot create an HTTP client: {e}")))
+}
+
+/// Whether credentials may be sent to `url`: HTTPS, or plain HTTP to this machine only.
+pub(crate) fn url_allowed(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
+}
+
+/// Supplies a bearer token for a server.
+pub trait TokenSource: Send + Sync + fmt::Debug {
+    /// The current token; `refresh` after the server refused it. The error says what the user should do.
+    fn token(&self, refresh: bool) -> BoxFuture<'_, Result<String, String>>;
+}
+
+/// A remote server.
+#[derive(Debug)]
+pub(crate) struct HttpServer {
+    url: Url,
+    client: reqwest::Client,
+    /// Configured headers, values marked sensitive.
+    headers: HeaderMap,
+    auth: Option<Arc<dyn TokenSource>>,
+    /// The bearer token last used.
+    token: Mutex<Option<String>>,
+    session: Mutex<Option<String>>,
+    /// The protocol version agreed in `initialize`, sent on every later request.
+    protocol: Mutex<Option<String>>,
+    next_id: AtomicU64,
+}
+
+impl HttpServer {
+    pub(crate) fn new(
+        url: &str,
+        headers: &[(String, String)],
+        auth: Option<Arc<dyn TokenSource>>,
+    ) -> Result<Self, McpError> {
+        let url = Url::parse(url).map_err(|e| McpError::Http(format!("bad url {url:?}: {e}")))?;
+        if !url_allowed(&url) {
+            return Err(McpError::Http(format!(
+                "{url} is neither https:// nor http:// on this machine"
+            )));
+        }
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| McpError::Http(format!("bad header name {name:?}: {e}")))?;
+            let mut value = HeaderValue::from_str(value)
+                .map_err(|_| McpError::Http(format!("bad value for header {name}")))?;
+            value.set_sensitive(true);
+            map.insert(name, value);
+        }
+        Ok(Self {
+            url,
+            client: http_client(false)?,
+            headers: map,
+            auth,
+            token: Mutex::new(None),
+            session: Mutex::new(None),
+            protocol: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    async fn post(&self, message: &Value) -> Result<Response, McpError> {
+        let mut request = self
+            .client
+            .post(self.url.clone())
+            .headers(self.headers.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .body(message.to_string());
+        if let Some(version) = lock(&self.protocol).clone() {
+            request = request.header("mcp-protocol-version", version);
+        }
+        if let Some(session) = lock(&self.session).clone() {
+            request = request.header("mcp-session-id", session);
+        }
+        if let Some(token) = lock(&self.token).clone() {
+            request = request.bearer_auth(token);
+        }
+        request
+            .send()
+            .await
+            .map_err(|e| McpError::Http(format!("cannot reach {}: {}", self.url, error_chain(&e))))
+    }
+
+    /// Sends `message`; for a request (`id`), returns its result.
+    async fn exchange(&self, message: &Value, id: Option<u64>) -> Result<Option<Value>, McpError> {
+        let mut refreshed = false;
+        loop {
+            if let Some(auth) = &self.auth {
+                let token = auth
+                    .token(refreshed)
+                    .await
+                    .map_err(McpError::Unauthorized)?;
+                *lock(&self.token) = Some(token);
+            }
+            let response = self.post(message).await?;
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED {
+                if self.auth.is_some() && !refreshed {
+                    refreshed = true;
+                    continue;
+                }
+                return Err(McpError::Unauthorized(unauthorized_message(&response)));
+            }
+            if status == StatusCode::NOT_FOUND && lock(&self.session).is_some() {
+                return Err(McpError::SessionExpired);
+            }
+            if !status.is_success() {
+                let body = read_capped(response).await.unwrap_or_default();
+                let head: String = String::from_utf8_lossy(&body).chars().take(300).collect();
+                return Err(McpError::Http(format!(
+                    "HTTP {status} from {}: {head}",
+                    self.url
+                )));
+            }
+            if let Some(session) = response
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+            {
+                let mut current = lock(&self.session);
+                if current.is_none() {
+                    *current = Some(session.to_owned());
+                }
+            }
+            let Some(id) = id else {
+                return Ok(None);
+            };
+            if status == StatusCode::ACCEPTED {
+                return Err(McpError::Protocol(
+                    "the server accepted a request without answering".into(),
+                ));
+            }
+            let is_stream = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream"));
+            return if is_stream {
+                self.read_stream(response, id).await.map(Some)
+            } else {
+                let body = read_capped(response).await?;
+                let message: Value = serde_json::from_slice(&body)
+                    .map_err(|e| McpError::Protocol(format!("not JSON: {e}")))?;
+                match self.answer(&message, id).await {
+                    Some(result) => result.map(Some),
+                    None => Err(McpError::Protocol(
+                        "the answer is for another request".into(),
+                    )),
+                }
+            };
+        }
+    }
+
+    /// Reads SSE events until the answer to request `id` arrives.
+    async fn read_stream(&self, response: Response, id: u64) -> Result<Value, McpError> {
+        let mut stream = response.bytes_stream();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut data = String::new();
+        let mut total = 0usize;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|e| McpError::Http(format!("the stream broke: {}", error_chain(&e))))?;
+            total += chunk.len();
+            if total > MAX_MESSAGE_BYTES {
+                return Err(McpError::Protocol("the answer is too large".into()));
+            }
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line);
+                let line = line.trim_end_matches(['\n', '\r']);
+                if line.is_empty() {
+                    if let Some(result) = self.event(&mut data, id).await {
+                        return result;
+                    }
+                } else if let Some(value) = line.strip_prefix("data:") {
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                }
+                // `event:`, `id:`, `retry:` and comments don't matter here.
+            }
+        }
+        if let Some(result) = self.event(&mut data, id).await {
+            return result;
+        }
+        Err(McpError::Protocol(
+            "the stream ended without an answer".into(),
+        ))
+    }
+
+    async fn event(&self, data: &mut String, id: u64) -> Option<Result<Value, McpError>> {
+        if data.is_empty() {
+            return None;
+        }
+        let message = serde_json::from_str::<Value>(&std::mem::take(data)).ok()?;
+        self.answer(&message, id).await
+    }
+
+    /// The result if `message` answers request `id`; server requests get "method not found".
+    async fn answer(&self, message: &Value, id: u64) -> Option<Result<Value, McpError>> {
+        if message.get("method").is_some() {
+            if let Some(request_id) = message.get("id") {
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32601, "message": "not supported by agent-smith"},
+                });
+                let _ = self.post(&reply).await;
+            }
+            return None;
+        }
+        (message.get("id").and_then(Value::as_u64) == Some(id)).then(|| response_result(message))
+    }
+}
+
+impl Transport for HttpServer {
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        // The timer is made inside the runtime: it needs its time driver.
+        let answer = runtime().block_on(async {
+            tokio::time::timeout(timeout, self.exchange(&message, Some(id))).await
+        });
+        match answer {
+            Err(_) => {
+                let _ = self.notify(
+                    "notifications/cancelled",
+                    json!({"requestId": id, "reason": "timed out"}),
+                );
+                Err(McpError::Timeout(timeout))
+            }
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(result)) => {
+                let result = result.unwrap_or(Value::Null);
+                if method == "initialize"
+                    && let Some(version) = result["protocolVersion"].as_str()
+                {
+                    *lock(&self.protocol) = Some(version.to_owned());
+                }
+                Ok(result)
+            }
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
+        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        match runtime().block_on(async {
+            tokio::time::timeout(NOTIFY_TIMEOUT, self.exchange(&message, None)).await
+        }) {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => Err(McpError::Timeout(NOTIFY_TIMEOUT)),
+        }
+    }
+
+    fn reset(&self) {
+        *lock(&self.session) = None;
+        *lock(&self.protocol) = None;
+    }
+}
+
+impl Drop for HttpServer {
+    /// Ends the session, without waiting (this may run inside an async context).
+    fn drop(&mut self) {
+        let Some(session) = lock(&self.session).take() else {
+            return;
+        };
+        let mut request = self
+            .client
+            .delete(self.url.clone())
+            .headers(self.headers.clone())
+            .header("mcp-session-id", session);
+        if let Some(token) = lock(&self.token).clone() {
+            request = request.bearer_auth(token);
+        }
+        runtime().spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), request.send()).await;
+        });
+    }
+}
+
+/// Reads a body, refusing one larger than a message may be.
+pub(crate) async fn read_capped(response: Response) -> Result<Vec<u8>, McpError> {
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| McpError::Http(format!("cannot read the answer: {e}")))?;
+        if body.len() + chunk.len() > MAX_MESSAGE_BYTES {
+            return Err(McpError::Protocol("the answer is too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn unauthorized_message(response: &Response) -> String {
+    let detail = response
+        .headers()
+        .get(WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| auth_param(v, "error_description"));
+    match detail {
+        Some(d) => format!("the server refused the credentials ({d})"),
+        None => "the server needs credentials".to_owned(),
+    }
+}
+
+/// A parameter of a `WWW-Authenticate` header: `name="value"` or `name=token`.
+pub(crate) fn auth_param(header: &str, name: &str) -> Option<String> {
+    let mut rest = header;
+    while let Some(at) = rest.find(name) {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + name.len()..];
+        rest = after;
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let Some(value) = after.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        return Some(match value.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or_default().to_owned(),
+            None => value
+                .split([',', ' '])
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        });
+    }
+    None
+}
+
+/// An error with its causes, which reqwest keeps out of `Display`.
+pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_params_are_parsed() {
+        let header = r#"Bearer realm="mcp", resource_metadata="https://a.example/.well-known/oauth-protected-resource", scope="read write""#;
+        assert_eq!(
+            auth_param(header, "resource_metadata").as_deref(),
+            Some("https://a.example/.well-known/oauth-protected-resource")
+        );
+        assert_eq!(auth_param(header, "scope").as_deref(), Some("read write"));
+        assert_eq!(auth_param(header, "realm").as_deref(), Some("mcp"));
+        assert_eq!(
+            auth_param(r#"Bearer error=invalid_token, x=1"#, "error").as_deref(),
+            Some("invalid_token")
+        );
+        assert_eq!(auth_param(header, "metadata"), None);
+    }
+
+    #[test]
+    fn credentials_go_only_to_https_or_this_machine() {
+        let ok = |u: &str| url_allowed(&Url::parse(u).expect("url"));
+        assert!(ok("https://mcp.example.com/mcp"));
+        assert!(ok("http://127.0.0.1:8080/mcp"));
+        assert!(ok("http://localhost/mcp"));
+        assert!(!ok("http://mcp.example.com/mcp"));
+        assert!(!ok("ftp://mcp.example.com"));
+    }
+}

@@ -223,6 +223,60 @@ fn cross_field_validation() {
 }
 
 #[test]
+fn remote_mcp_servers_are_checked() {
+    let f = Fixture::new();
+    f.user(
+        r#"[mcp_servers.plain]
+url = "http://mcp.example.com/mcp"
+[mcp_servers.leaky]
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer abc123" }
+[mcp_servers.mixed]
+url = "https://mcp.example.com/mcp"
+network = true
+[mcp_servers.local]
+command = "srv"
+auto_approve = true
+"#,
+    );
+    let msg = load(&f.opts()).expect_err("must fail").to_string();
+    assert!(
+        msg.contains("mcp_servers.plain: url must be https://"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("mcp_servers.leaky.headers.Authorization: write a reference"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("mcp_servers.mixed: `args`, `env` and `network` are for local"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("mcp_servers.local: `headers`, `oauth` and `auto_approve` are for remote"),
+        "{msg}"
+    );
+
+    let f = Fixture::new();
+    f.user(
+        r#"[mcp_servers.ok]
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer ${env:MCP_TOKEN}", "X-Version" = "2" }
+auto_approve = true
+oauth = { client_id = "smith", scopes = ["tools"] }
+[mcp_servers.dev]
+url = "http://127.0.0.1:8080/mcp"
+"#,
+    );
+    let loaded = load(&f.opts()).expect("valid");
+    assert!(loaded.config.mcp_servers["ok"].auto_approve);
+    assert!(smith_config::mcp_url_allowed("http://[::1]:9/mcp"));
+    assert!(!smith_config::mcp_url_allowed(
+        "http://localhost.evil.com/mcp"
+    ));
+}
+
+#[test]
 fn bad_env_approval_is_reported() {
     let f = Fixture::new();
     let mut opts = f.opts();

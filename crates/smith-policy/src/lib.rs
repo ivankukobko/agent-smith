@@ -22,10 +22,12 @@ pub enum ToolKind {
     Edit,
     /// Runs a program.
     Execute,
-    /// Talks to the network from the agent process (e.g. web fetch).
+    /// Talks to the network from the agent process (e.g. web fetch, a remote MCP server's tool). Always asks.
     Network,
     /// Calls a tool of an MCP server, which runs in the sandbox like a command. Approved like commands.
     External,
+    /// Calls a tool of a remote MCP server the user set to `auto_approve`: runs without asking in auto mode.
+    RemoteAutoApproved,
 }
 
 /// What one tool call would do, described by the tool before it runs. [`Policy::authorize`] decides on it as a
@@ -356,6 +358,13 @@ impl Policy {
                 "no sandbox is active, so this would run with your full permissions",
             ),
             (ToolKind::Network, _) => Verdict::new(Ask, "network access always needs approval"),
+            (ToolKind::RemoteAutoApproved, M::Ask | M::AutoEdit) => Verdict::new(
+                Ask,
+                format!("remote MCP tools need approval in {mode} mode"),
+            ),
+            (ToolKind::RemoteAutoApproved, M::Auto) => {
+                Verdict::new(Allow, "auto mode, and the server is set to auto_approve")
+            }
         }
     }
 
@@ -503,16 +512,17 @@ mod tests {
         use ApprovalMode as M;
         use Decision::{Allow, Ask, Deny};
         let table = [
-            (M::ReadOnly, [Allow, Deny, Deny, Deny]),
-            (M::Ask, [Allow, Ask, Ask, Ask]),
-            (M::AutoEdit, [Allow, Allow, Ask, Ask]),
-            (M::Auto, [Allow, Allow, Allow, Ask]),
+            (M::ReadOnly, [Allow, Deny, Deny, Deny, Deny]),
+            (M::Ask, [Allow, Ask, Ask, Ask, Ask]),
+            (M::AutoEdit, [Allow, Allow, Ask, Ask, Ask]),
+            (M::Auto, [Allow, Allow, Allow, Ask, Allow]),
         ];
         let kinds = [
             ToolKind::Read,
             ToolKind::Edit,
             ToolKind::Execute,
             ToolKind::Network,
+            ToolKind::RemoteAutoApproved,
         ];
         for (mode, expected) in table {
             let p = policy(mode);

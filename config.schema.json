@@ -458,7 +458,7 @@
       "additionalProperties": false
     },
     "McpServerConfig": {
-      "description": "An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP, not supported yet).\nLocal servers run in the command sandbox.",
+      "description": "An MCP server: either a local `command` (stdio), which runs in the command sandbox, or a remote `url`\n(streamable HTTP), which smith calls over the network.",
       "type": "object",
       "properties": {
         "command": {
@@ -481,6 +481,7 @@
           }
         },
         "url": {
+          "description": "A remote server's endpoint: `https://…`, or `http://` on this machine (localhost, 127.0.0.1, [::1]).",
           "type": [
             "string",
             "null"
@@ -491,8 +492,51 @@
           "default": true
         },
         "network": {
-          "description": "Let the server use the network from inside the sandbox (needed by servers that call web APIs, and by\n`npx` when the package isn't cached). Off by default.",
+          "description": "Let the server use the network from inside the sandbox (needed by servers that call web APIs, and by\n`npx` when the package isn't cached). Off by default. Local servers only.",
           "type": "boolean"
+        },
+        "headers": {
+          "description": "HTTP headers for a remote server, such as `Authorization = \"Bearer ${env:TOKEN}\"`. Values may contain\n`${env:NAME}` references, or be a `keyring:NAME` reference; `Authorization` must not be written out.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "oauth": {
+          "description": "OAuth settings for a remote server, if its authorization server doesn't support dynamic client\nregistration or you want other scopes. Sign in with `smith mcp login <name>`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpOAuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "auto_approve": {
+          "description": "Call this remote server's tools without asking in `auto` mode. Off by default: a remote call sends its\narguments off the machine, so it asks in every mode.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpOAuthConfig": {
+      "description": "OAuth client settings for a remote MCP server. Everything else is discovered from the server.",
+      "type": "object",
+      "properties": {
+        "client_id": {
+          "description": "A client registered with the authorization server (a public client: PKCE, no secret). Without it, smith\nregisters itself dynamically.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "description": "Scopes to request. Default: those the server asks for.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false

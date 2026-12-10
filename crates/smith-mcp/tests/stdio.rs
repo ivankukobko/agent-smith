@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use smith_mcp::{PinStore, ServerConfig, StartOptions, start_servers};
+use smith_mcp::{PinStore, ServerConfig, ServerTransport, StartOptions, start_servers};
 use smith_tools::{Tool, ToolError, Workspace};
 
 fn script() -> String {
@@ -19,13 +19,15 @@ fn script() -> String {
 fn server(env: &[(&str, &str)]) -> ServerConfig {
     ServerConfig {
         name: "fake".into(),
-        command: "bash".into(),
-        args: vec![script()],
-        env: env
-            .iter()
-            .map(|(k, v)| ((*k).into(), (*v).into()))
-            .collect(),
-        network: false,
+        transport: ServerTransport::Stdio {
+            command: "bash".into(),
+            args: vec![script()],
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+            network: false,
+        },
     }
 }
 
@@ -36,6 +38,7 @@ fn options<'a>(cwd: &'a Path, pins: Option<&'a PinStore>) -> StartOptions<'a> {
         // Only PATH: anything else the server sees comes from its own config.
         base_env: vec![("PATH".into(), std::env::var("PATH").unwrap_or_default())],
         pins,
+        auth: None,
         timeout: Duration::from_secs(10),
     }
 }
@@ -153,12 +156,13 @@ fn changed_descriptions_are_withheld_until_pinned() {
 #[test]
 fn a_server_that_cannot_start_is_reported() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let broken = ServerConfig {
-        command: PathBuf::from("/nonexistent/mcp-server")
+    let broken = ServerConfig::stdio(
+        "fake",
+        &PathBuf::from("/nonexistent/mcp-server")
             .display()
             .to_string(),
-        ..server(&[])
-    };
+        Vec::new(),
+    );
     let started = start_servers(&[broken], &options(dir.path(), None));
     assert!(started.tools.is_empty());
     assert!(

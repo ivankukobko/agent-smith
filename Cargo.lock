@@ -2209,17 +2209,22 @@ dependencies = [
 name = "smith-mcp"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "futures-util",
+ "getrandom 0.4.4",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "smith-config",
  "smith-policy",
  "smith-sandbox",
+ "smith-testkit",
  "smith-tools",
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -337,8 +337,8 @@ impl Default for PathRules {
     }
 }
 
-/// An MCP server: either a local command (stdio) or a remote `url` (streamable HTTP, not supported yet).
-/// Local servers run in the command sandbox.
+/// An MCP server: either a local `command` (stdio), which runs in the command sandbox, or a remote `url`
+/// (streamable HTTP), which smith calls over the network.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
@@ -349,14 +349,57 @@ pub struct McpServerConfig {
     /// Environment for the server. Values may be `"${env:NAME}"` references.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// A remote server's endpoint: `https://…`, or `http://` on this machine (localhost, 127.0.0.1, [::1]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Let the server use the network from inside the sandbox (needed by servers that call web APIs, and by
-    /// `npx` when the package isn't cached). Off by default.
+    /// `npx` when the package isn't cached). Off by default. Local servers only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network: bool,
+    /// HTTP headers for a remote server, such as `Authorization = "Bearer ${env:TOKEN}"`. Values may contain
+    /// `${env:NAME}` references, or be a `keyring:NAME` reference; `Authorization` must not be written out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// OAuth settings for a remote server, if its authorization server doesn't support dynamic client
+    /// registration or you want other scopes. Sign in with `smith mcp login <name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthConfig>,
+    /// Call this remote server's tools without asking in `auto` mode. Off by default: a remote call sends its
+    /// arguments off the machine, so it asks in every mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_approve: bool,
+}
+
+/// OAuth client settings for a remote MCP server. Everything else is discovered from the server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuthConfig {
+    /// A client registered with the authorization server (a public client: PKCE, no secret). Without it, smith
+    /// registers itself dynamically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Scopes to request. Default: those the server asks for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+/// Whether `url` may carry an MCP connection: HTTPS, or plain HTTP to this machine only.
+pub fn mcp_url_allowed(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return lower.len() > "https://".len();
+    }
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if !h.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 fn default_true() -> bool {
@@ -396,7 +439,35 @@ impl Config {
         }
         for (name, s) in &self.mcp_servers {
             match (&s.command, &s.url) {
-                (Some(_), None) | (None, Some(_)) => {}
+                (Some(_), None) => {
+                    if !s.headers.is_empty() || s.oauth.is_some() || s.auto_approve {
+                        problems.push(format!(
+                            "mcp_servers.{name}: `headers`, `oauth` and `auto_approve` are for remote (url) servers"
+                        ));
+                    }
+                }
+                (None, Some(url)) => {
+                    if !s.args.is_empty() || !s.env.is_empty() || s.network {
+                        problems.push(format!(
+                            "mcp_servers.{name}: `args`, `env` and `network` are for local (command) servers"
+                        ));
+                    }
+                    if !mcp_url_allowed(url) {
+                        problems.push(format!(
+                            "mcp_servers.{name}: url must be https:// (http:// only for localhost), got {url:?}"
+                        ));
+                    }
+                    for (header, value) in &s.headers {
+                        if header.eq_ignore_ascii_case("authorization")
+                            && !value.contains("${env:")
+                            && !value.starts_with("keyring:")
+                        {
+                            problems.push(format!(
+                                "mcp_servers.{name}.headers.{header}: write a reference such as \"Bearer ${{env:TOKEN}}\", not the secret"
+                            ));
+                        }
+                    }
+                }
                 _ => problems.push(format!(
                     "mcp_servers.{name}: set exactly one of `command` (stdio) or `url` (HTTP)"
                 )),

@@ -49,8 +49,9 @@ policy, and secrets are kept out of the sandbox entirely.
 | Resource limits, timeouts, process-tree kill | Fork bombs, runaway processes, hangs | cgroups/rlimits, Job objects |
 | Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |
 | ACP editor I/O: paths are resolved and checked by smith before the editor reads or writes them; editor terminals run the same sandbox-wrapped command through `env -i` with the allowlisted environment, and are released (killed) when the call ends | Unsaved work clobbered; the editor's environment (its tokens) leaking to commands | all OSes (terminals: Unix) |
-| ACP: stdout carries protocol frames only; permission prompts go to the editor; "always allow" is per session and per tool, never persisted; MCP servers sent by the editor are ignored until Phase 4 | Log lines corrupting the protocol, silent approvals outliving the session, unvetted servers | all OSes |
+| ACP: stdout carries protocol frames only; permission prompts go to the editor; "always allow" is per session and per tool, never persisted; MCP servers sent by the editor are ignored (Phase 4, slice 3) | Log lines corrupting the protocol, silent approvals outliving the session, unvetted servers | all OSes |
 | Local MCP servers run in the command sandbox (network only per server opt-in) with the command environment plus their own configured variables; tools namespaced `server__tool` and approved like commands; name, description and schema pinned by hash on first use, new or changed tools withheld until `smith mcp pin`; project-config servers ignored until trusted | Malicious or compromised MCP servers, tool poisoning and rug pulls, shadowing built-in tools | Linux, macOS (elsewhere servers run unsandboxed, with a warning) |
+| Remote MCP servers: tools ask before every call in every mode unless the user sets `auto_approve` on that server; `https://` only (plain HTTP to loopback only), redirects not followed; header secrets only as references; OAuth with PKCE and a `resource` indicator, tokens stored 0600 per server name + URL and never sent elsewhere; tool descriptions pinned like local servers | Exfiltration through tool arguments, token theft or replay to another server, credentials in config files | all OSes |
 | Best-effort secret redaction on tool output and logs | Accidental secret exposure to the model/provider | all OSes |
 | Audit log of every tool call: input (long strings as length + hash), decision, reason, approval, outcome; `0600`, appended per line; no decision record, no call | Undetected misuse; not knowing what an agent did | all OSes |
 | cargo-deny / cargo-audit / pinned toolchain / signed, attested releases | Supply chain | build |
@@ -120,3 +121,6 @@ the sandbox; on Windows v1 it does not.
 - Pinning is trust on first use: a server that is malicious from the start gets pinned as it is. Tool *results*
   are not pinned or filtered and can carry prompt injection like any file content; a server with `network = true`
   is a way out for data, so give network only to servers that need it.
+- Remote MCP tokens are stored in a file readable only by the user, not in the OS keychain (keychain lookups are
+  not implemented yet). A remote server sees every argument the model sends it; `auto_approve` removes the human
+  check on that, so give it only to servers you would trust with the workspace's contents.

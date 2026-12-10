@@ -180,50 +180,61 @@ pub(crate) fn command_sandbox(
     (Some(Arc::new(Sandbox::new(backend, spec, helper))), None)
 }
 
-/// The configured local MCP servers, ready to start: enabled ones with a `command`, environment references
+/// The configured MCP servers, ready to start: enabled ones, with secret references in `env` and `headers`
 /// resolved. Notices say what was skipped and why.
 pub(crate) fn mcp_servers(config: &Config) -> (Vec<smith_mcp::ServerConfig>, Vec<String>) {
     let mut servers = Vec::new();
     let mut notices = Vec::new();
+    let resolve = |values: &std::collections::BTreeMap<String, String>| {
+        values
+            .iter()
+            .map(|(k, v)| {
+                smith_config::expand_secrets(v, |name| std::env::var(name).ok())
+                    .map(|secret| (k.clone(), secret.expose().to_owned()))
+                    .map_err(|e| format!("{k}: {e}"))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
     for (name, s) in &config.mcp_servers {
         if !s.enabled {
             continue;
         }
-        let Some(command) = &s.command else {
-            notices.push(format!(
-                "mcp server {name}: remote (url) servers are not supported yet; skipped"
-            ));
-            continue;
-        };
-        let mut env = Vec::new();
-        let mut bad = None;
-        for (k, v) in &s.env {
-            let value = if v.starts_with("${env:") || v.starts_with("keyring:") {
-                match v
-                    .parse::<smith_config::SecretRef>()
-                    .and_then(|r| r.resolve())
-                {
-                    Ok(secret) => secret.expose().to_owned(),
-                    Err(e) => {
-                        bad = Some(format!("{k}: {e}"));
-                        break;
-                    }
+        let transport = match (&s.command, &s.url) {
+            (Some(command), _) => match resolve(&s.env) {
+                Ok(env) => smith_mcp::ServerTransport::Stdio {
+                    command: command.clone(),
+                    args: s.args.clone(),
+                    env,
+                    network: s.network,
+                },
+                Err(why) => {
+                    notices.push(format!("mcp server {name}: skipped, its env {why}"));
+                    continue;
                 }
-            } else {
-                v.clone()
-            };
-            env.push((k.clone(), value));
-        }
-        if let Some(why) = bad {
-            notices.push(format!("mcp server {name}: skipped, its env {why}"));
-            continue;
-        }
+            },
+            (None, Some(url)) => match resolve(&s.headers) {
+                Ok(headers) => smith_mcp::ServerTransport::Http {
+                    url: url.clone(),
+                    headers,
+                    client_id: s.oauth.as_ref().and_then(|o| o.client_id.clone()),
+                    scopes: s
+                        .oauth
+                        .as_ref()
+                        .map(|o| o.scopes.clone())
+                        .unwrap_or_default(),
+                    auto_approve: s.auto_approve,
+                },
+                Err(why) => {
+                    notices.push(format!("mcp server {name}: skipped, its header {why}"));
+                    continue;
+                }
+            },
+            // Rejected by config validation.
+            (None, None) => continue,
+        };
         servers.push(smith_mcp::ServerConfig {
             name: name.clone(),
-            command: command.clone(),
-            args: s.args.clone(),
-            env,
-            network: s.network,
+            transport,
         });
     }
     (servers, notices)
@@ -243,13 +254,14 @@ pub(crate) fn start_mcp(
         };
     }
     let pins = state_dir().map(|s| smith_mcp::PinStore::new(&s));
+    let auth = state_dir().map(|s| smith_mcp::AuthStore::new(&s));
     if pins.is_none() {
         notices.push(
             "warning: no state directory, so MCP tool descriptions are not pinned and changes go unnoticed"
                 .into(),
         );
     }
-    if sandbox.is_none() {
+    if sandbox.is_none() && servers.iter().any(|s| !s.is_remote()) {
         notices
             .push("warning: MCP servers run without a sandbox, with your full permissions".into());
     }
@@ -258,6 +270,7 @@ pub(crate) fn start_mcp(
         sandbox,
         base_env: smith_tools::command_env(std::env::vars()),
         pins: pins.as_ref(),
+        auth: auth.as_ref(),
         timeout: smith_mcp::START_TIMEOUT,
     };
     let mut started = smith_mcp::start_servers(&servers, &options);
