@@ -56,7 +56,8 @@ fn entry_lines(entry: &Entry, width: usize, out: &mut Vec<Line<'static>>) {
     let mut push = |prefix: Span<'static>, text: &str, style: Style| {
         let indent = " ".repeat(prefix.width());
         let mut first = true;
-        for line in wrap_words(text, width.saturating_sub(prefix.width()).max(1)) {
+        let text = printable(text);
+        for line in wrap_words(&text, width.saturating_sub(prefix.width()).max(1)) {
             let lead = if first {
                 prefix.clone()
             } else {
@@ -161,11 +162,11 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
     let width = area.width.saturating_sub(4).clamp(20, 90);
     let inner_width = width.saturating_sub(4) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for l in wrap_words(&request.title, inner_width) {
+    for l in wrap_words(&printable(&request.title), inner_width) {
         lines.push(Line::from(l).bold());
     }
     lines.push(Line::default());
-    for l in wrap_words(&request.reason, inner_width) {
+    for l in wrap_words(&printable(&request.reason), inner_width) {
         lines.push(Line::from(l).dark_gray());
     }
     let input = serde_json::to_string_pretty(&request.input).unwrap_or_default();
@@ -183,7 +184,10 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
     let mut keys = vec!["[y] ".green().bold(), Span::raw("allow  ")];
     if let Some(scope) = &request.scope {
         keys.push("[a] ".green().bold());
-        keys.push(Span::raw(format!("always allow {}  ", truncate(scope, 30))));
+        keys.push(Span::raw(format!(
+            "always allow {}  ",
+            truncate(&printable(scope), 30)
+        )));
     }
     keys.push("[n] ".red().bold());
     keys.push(Span::raw("deny"));
@@ -222,6 +226,35 @@ fn truncate(s: &str, width: usize) -> String {
         out.push(c);
     }
     out.push('…');
+    out
+}
+
+/// Columns between tab stops.
+const TAB_WIDTH: usize = 4;
+
+/// `text` safe to put on screen: tabs become spaces (to the next tab stop), and other control characters (escape
+/// sequences from a tool's output, carriage returns) are dropped.
+pub(crate) fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut col = 0;
+    for c in text.chars() {
+        match c {
+            '\n' => {
+                out.push('\n');
+                col = 0;
+            }
+            '\t' => {
+                let n = TAB_WIDTH - col % TAB_WIDTH;
+                out.extend(std::iter::repeat_n(' ', n));
+                col += n;
+            }
+            c if c.is_control() => {}
+            c => {
+                out.push(c);
+                col += c.width().unwrap_or(0);
+            }
+        }
+    }
     out
 }
 
@@ -319,6 +352,13 @@ mod tests {
         assert_eq!(cursor_at("abcde", 5, 2), (2, 1));
         assert_eq!(cursor_at("ab", 2, 2), (1, 0));
         assert_eq!(cursor_at("a\nb", 3, 5), (1, 1));
+    }
+
+    #[test]
+    fn tabs_expand_and_control_characters_go() {
+        assert_eq!(printable("     1\t# title"), "     1  # title");
+        assert_eq!(printable("a\tb\n\tc"), "a   b\n    c");
+        assert_eq!(printable("\u{1b}[31mred\u{1b}[0m\r"), "[31mred[0m");
     }
 
     #[test]

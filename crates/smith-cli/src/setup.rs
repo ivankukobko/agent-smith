@@ -111,7 +111,12 @@ pub(crate) fn build_session(
         Vec::new()
     };
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-    let mut system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
+    let mut system_prompt = smith_core::system_prompt(
+        &workspace,
+        config.approval,
+        &tool_names,
+        &format!("{provider_name}/{model}"),
+    );
     system_prompt.extend(sandbox_note);
 
     let audit = state_dir().map(|state| Arc::new(AuditLog::new(&state, workspace.root())));

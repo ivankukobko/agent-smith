@@ -556,7 +556,15 @@ fn system_prompt_includes_agents_md() {
         "Run `make check` before finishing.",
     )
     .expect("write");
-    let prompt = smith_core::system_prompt(&fx.ws, ApprovalMode::Ask, &["read_file", "grep"]);
+    let prompt = smith_core::system_prompt(
+        &fx.ws,
+        ApprovalMode::Ask,
+        &["read_file", "grep"],
+        "lmstudio/google/gemma-4-e4b",
+    );
+    assert!(prompt.contains("You run on the model lmstudio/google/gemma-4-e4b."));
+    assert!(prompt.contains("Git repository: no\n"));
+    assert!(prompt.contains("Today's date (UTC): 20"));
     assert!(prompt.contains("Available tools: read_file, grep"));
     assert!(prompt.contains("<agents_md>\nRun `make check` before finishing.\n</agents_md>"));
 }
