@@ -66,10 +66,25 @@ enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Show the sandbox commands run in here, or run a command line in it to see what it allows.
+    Sandbox {
+        #[command(subcommand)]
+        command: Option<SandboxCommand>,
+    },
     /// Diagnose config, keys, sandbox support and MCP servers (not yet implemented).
     Doctor,
     /// Manage MCP servers (Phase 4).
     Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+enum SandboxCommand {
+    /// Run a command line in the sandbox exactly as the shell tool would, without asking (you are running it).
+    Run {
+        /// The command line, e.g. `smith sandbox run -- cat ~/.ssh/id_ed25519`.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -87,6 +102,8 @@ fn parse_approval(s: &str) -> Result<ApprovalMode, String> {
 }
 
 fn main() -> ExitCode {
+    // `smith __sandbox-exec …` (Linux): confine this process and become the command. Never returns then.
+    smith_sandbox::run_helper_if_requested();
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => code,
@@ -158,6 +175,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Some(Command::Trust { revoke }) => trust(&mut out, &opts, revoke)?,
         Some(Command::Undo { list }) => undo(&mut out, &opts, list)?,
+        Some(Command::Sandbox { command }) => return sandbox(&mut out, &opts, command),
         Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
         Some(Command::Doctor) => return not_yet("doctor", 3),
         Some(Command::Mcp) => return not_yet("mcp", 4),
@@ -200,6 +218,52 @@ fn show_config(out: &mut impl Write, loaded: &LoadedConfig) -> Result<()> {
     }
     writeln!(out, "\n{}", toml::to_string(&loaded.config)?)?;
     Ok(())
+}
+
+fn sandbox(
+    out: &mut impl Write,
+    opts: &LoadOptions,
+    command: Option<SandboxCommand>,
+) -> Result<ExitCode> {
+    let config = smith_config::load(opts)?.config;
+    let root = smith_core::find_workspace_root(&opts.cwd);
+    let policy = smith_policy::Policy::new(&config, smith_policy::home_dir().as_deref())?;
+    let workspace = std::sync::Arc::new(setup::open_workspace(&root, &policy)?);
+    let (sandbox, notice) = setup::command_sandbox(&config, &workspace, &policy);
+    let Some(sandbox) = sandbox else {
+        bail!("{}", notice.unwrap_or_else(|| "no sandbox".into()));
+    };
+    let Some(SandboxCommand::Run { command }) = command else {
+        let spec = sandbox.spec();
+        writeln!(out, "backend:   {}", sandbox.backend().describe())?;
+        writeln!(out, "workspace: {}", workspace.root().display())?;
+        writeln!(
+            out,
+            "network:   {}",
+            if spec.network { "allowed" } else { "blocked" }
+        )?;
+        writeln!(out, "writable:")?;
+        for p in &spec.writable {
+            writeln!(out, "  {}", p.display())?;
+        }
+        writeln!(out, "no read or write:")?;
+        for p in &spec.deny {
+            writeln!(out, "  {p}")?;
+        }
+        writeln!(out, "no write (macOS only):")?;
+        for p in &spec.protected {
+            writeln!(out, "  {}", p.display())?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let shell = smith_tools::Shell::detect(Some(sandbox));
+    let input = serde_json::json!({"command": command.join(" ")});
+    let runtime = tokio::runtime::Runtime::new()?;
+    let output = runtime
+        .block_on(smith_tools::Tool::call(&shell, workspace, input))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    writeln!(out, "{output}")?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn undo(out: &mut impl Write, opts: &LoadOptions, list: bool) -> Result<()> {

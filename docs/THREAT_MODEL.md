@@ -54,17 +54,28 @@ policy, and secrets are kept out of the sandbox entirely.
 | Append-only audit log of every tool call and decision | Undetected misuse | all OSes |
 | cargo-deny / cargo-audit / pinned toolchain / signed, attested releases | Supply chain | build |
 
-## Guarantees by platform (target state)
+## Guarantees by platform
 
-| | Linux | macOS | Windows v1 |
+As implemented (Phase 3, slice 3). Verified by the adversarial suite in `crates/smith-cli/tests/sandbox.rs`, which
+runs on Linux (Landlock ABI 8 in Docker) and macOS and must not skip in CI.
+
+| | Linux (Landlock + seccomp) | macOS (Seatbelt) | Windows v1 |
 |---|---|---|---|
-| Commands write only inside workspace | ✅ Landlock | ✅ Seatbelt | ❌ — relies on approvals |
-| Commands cannot read secret paths | ✅ | ✅ | ❌ |
-| Commands have no network by default | ✅ seccomp / netns | ✅ Seatbelt | ❌ |
-| Auto-approved commands are still sandboxed | ✅ | ✅ | ❌ **auto-approved = unsandboxed** |
-| Resource limits + process-tree kill | ✅ | ✅ (rlimits, process groups) | ✅ Job objects |
-| Built-in file tools confined to workspace | ✅ | ✅ | ✅ |
-| Strong mode via container / WSL backend | ✅ | ✅ | ✅ |
+| Commands write only to the workspace, temp dirs, build caches (`~/.cargo/registry`, `~/.cache`, `~/.npm`, …) and `sandbox.writable_roots` | ✅ | ✅ | ❌ relies on approvals |
+| Commands can't read `read_deny` paths outside those writable dirs (`~/.ssh`, `~/.aws`, …), also through symlinks | ✅ | ✅ | ❌ |
+| … nor inside them (`**/.env` in the workspace) | ❌ Landlock can only grant, so a writable dir is wholly readable | ✅ | ❌ |
+| Commands can't write `.git/hooks`, `.git/config`, `.agent-smith` (the edit tools can't on any OS) | ❌ same reason | ✅ | ❌ |
+| No network by default: no TCP/UDP sockets, no `connect` (also not to Unix sockets such as Docker's), no io_uring | ✅ seccomp | ✅ `deny network*` | ❌ |
+| Commands can't read the agent's environment (API keys): not passed to them, and other processes' `/proc/*/environ` / `ps -E` blocked | ✅ (Landlock blocks ptrace-class access to processes outside the sandbox) | ✅ (`process-info*`, `kern.procargs*`) | env allowlist only |
+| Auto mode runs commands without asking only inside a sandbox | ✅ | ✅ | asks |
+| Process-tree kill on exit, timeout, cancel | ✅ process groups | ✅ process groups | `taskkill /T` |
+| CPU / memory / process-count limits | ❌ not yet | ❌ not yet | ❌ |
+| Built-in file tools confined to the workspace | ✅ | ✅ | ✅ |
+
+Side effects of the Linux approach: directories on the way to a denied path (`/`, `/home`, your home) can't be
+listed by commands, though everything in them that isn't denied can be opened. If no backend is available
+(old kernel, `sandbox.mode = "none"`, the not-yet-implemented `"container"` mode), commands always ask unless an
+allow rule matches, and `smith` says so at startup.
 
 On Windows v1 an allow rule means "run this **without asking and without a sandbox**". `smith doctor` and the
 approval UI must say that plainly. Keep Windows allowlists to read-only commands, or use the container/WSL backend.
@@ -84,10 +95,14 @@ the sandbox; on Windows v1 it does not.
 - Redaction is pattern-based and will miss secrets.
 - Seatbelt (`sandbox-exec`) is deprecated by Apple, though still functional and widely used.
 - A trusted workspace's config is fully trusted.
-- Until the OS sandbox lands (Phase 3, slice 3), a command that runs (allowed by a rule, or approved) runs with
-  the user's full permissions: `cargo test` executes the project's build scripts and tests, which can read
-  anything the user can and use the network. Path checks on command lines only see what is written on the line,
-  not what the programs do; `grep -r KEY .` still reads `.env`.
+- Inside the sandbox, commands still run the project's own code (`cargo test` runs build scripts and tests)
+  with full access to the workspace: they can change any file there (not checkpointed), and on Linux read
+  `.env` and write `.git/hooks`. A planted hook runs later, outside the sandbox, when *you* run git. Review
+  `git status` after letting an agent run commands in an untrusted repository.
+- Where no sandbox is available, an approved or allow-listed command runs with the user's full permissions.
+  Path checks on command lines only see what is written on the line, not what the programs do.
+- Build caches are writable so offline builds work; a command could poison them (e.g. a crate in
+  `~/.cargo/registry`) to affect later builds outside the sandbox.
 - Deny rules match the parsed argv by prefix; `git -C . push` or a variable (`git $X`) gets past
   `deny = [["git", "push"]]` and falls through to the approval mode. Rules decide when to ask; they are not a
   security boundary.

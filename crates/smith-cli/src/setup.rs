@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use smith_config::SandboxMode;
 use smith_config::{ApprovalMode, Config, LoadOptions};
 use smith_core::{Approver, Price, Session, SessionConfig};
 use smith_policy::Policy;
 use smith_providers::{HttpOptions, build_provider};
+use smith_sandbox::{Backend, Sandbox, Spec};
 use smith_tools::{CheckpointStore, Workspace};
 
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
@@ -73,14 +75,19 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
             "warning: no state directory (set HOME or AGENT_SMITH_STATE_DIR), so edits can't be undone".into(),
         );
     }
+    let (sandbox, sandbox_notice) = command_sandbox(&config, &workspace, &policy);
+    notices.extend(sandbox_notice);
+    let policy = policy.with_sandbox(sandbox.is_some());
     if config.approval == ApprovalMode::Auto && !policy.sandboxed() {
         notices.push(
-            "auto mode: no sandbox is active yet, so commands still ask before they run (edits don't)".into(),
+            "auto mode without a sandbox: commands still ask before they run (edits don't)".into(),
         );
     }
-    let tools = smith_tools::default_tools();
+    let sandbox_note = sandbox.as_ref().map(|sb| sandbox_prompt(sb.spec().network));
+    let tools = smith_tools::default_tools(sandbox);
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-    let system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
+    let mut system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);
+    system_prompt.extend(sandbox_note);
 
     let session = Session::new(
         provider,
@@ -104,6 +111,73 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
         root,
         notices,
     })
+}
+
+/// The OS sandbox for commands in `workspace`, per `[sandbox]`, or a notice saying why there is none.
+pub(crate) fn command_sandbox(
+    config: &Config,
+    workspace: &Workspace,
+    policy: &Policy,
+) -> (Option<Arc<Sandbox>>, Option<String>) {
+    let unavailable = match config.sandbox.mode {
+        SandboxMode::None => {
+            return (
+                None,
+                Some("sandbox.mode is \"none\": commands run with your full permissions, so they always ask unless an allow rule matches".into()),
+            );
+        }
+        SandboxMode::Container => "the container sandbox is not implemented yet",
+        SandboxMode::Os => {
+            "no OS sandbox is available here (Linux needs Landlock, kernel 5.13+; macOS needs sandbox-exec)"
+        }
+    };
+    let detected = match config.sandbox.mode {
+        SandboxMode::Os => Backend::detect(),
+        _ => None,
+    };
+    let (Some(backend), Ok(helper)) = (detected, std::env::current_exe()) else {
+        return (
+            None,
+            Some(format!(
+                "warning: {unavailable}, so commands always ask unless an allow rule matches, and run with your full permissions"
+            )),
+        );
+    };
+    let home = smith_policy::home_dir();
+    // `~/x` in writable_roots is relative to the home directory.
+    let writable: Vec<PathBuf> = config
+        .sandbox
+        .writable_roots
+        .iter()
+        .filter_map(|p| match (p.strip_prefix("~").ok(), home.as_deref()) {
+            (Some(rest), Some(h)) => Some(h.join(rest)),
+            (Some(_), None) => None,
+            (None, _) => Some(p.clone()),
+        })
+        .collect();
+    let spec = Spec::for_workspace(
+        workspace.root(),
+        home.as_deref(),
+        policy.paths().read_deny_patterns().to_vec(),
+        &writable,
+        config.sandbox.network,
+    );
+    (Some(Arc::new(Sandbox::new(backend, spec, helper))), None)
+}
+
+/// What the model should know about the sandbox, so it doesn't fight it.
+fn sandbox_prompt(network: bool) -> String {
+    let network = if network {
+        "they have network access"
+    } else {
+        "they have no network access (no downloads, package installs or git fetch/push)"
+    };
+    format!(
+        "- Commands run in a sandbox: they can write only inside the workspace, temp directories and build caches, \
+         can't read credentials, and {network}. A \"Permission denied\" or \"Operation not permitted\" outside \
+         the workspace, or a network error, comes from the sandbox: tell the user what you needed instead of \
+         trying to get around it.\n"
+    )
 }
 
 /// The workspace at `root`, saving checkpoints under the state directory when there is one.

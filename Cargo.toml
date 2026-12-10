@@ -14,6 +14,7 @@ smith-config = { path = "crates/smith-config" }
 smith-core = { path = "crates/smith-core" }
 smith-policy = { path = "crates/smith-policy" }
 smith-providers = { path = "crates/smith-providers" }
+smith-sandbox = { path = "crates/smith-sandbox" }
 smith-testkit = { path = "crates/smith-testkit" }
 smith-tools = { path = "crates/smith-tools" }
 
@@ -26,6 +27,9 @@ globset = "0.4"
 ignore = "0.4"
 regex = "1"
 rustix = { version = "1", features = ["process"] }
+landlock = "0.4"
+seccompiler = "0.5"
+libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream", "system-proxy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 tokio-util = "0.7"

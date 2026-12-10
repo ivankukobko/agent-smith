@@ -18,6 +18,7 @@ smith-acp.workspace = true
 smith-config.workspace = true
 smith-core.workspace = true
 smith-policy.workspace = true
+smith-sandbox.workspace = true
 smith-providers.workspace = true
 smith-tools.workspace = true
 tokio.workspace = true

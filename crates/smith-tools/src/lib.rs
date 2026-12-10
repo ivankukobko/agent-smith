@@ -115,13 +115,13 @@ pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(ReadFile), Arc::new(GlobTool), Arc::new(GrepTool)]
 }
 
-/// The read tools, the editing tools and `shell`. Whether edits and commands run, ask or are refused is up to
-/// the policy.
-pub fn default_tools() -> Vec<Arc<dyn Tool>> {
+/// The read tools, the editing tools and `shell` (inside `sandbox`, if any). Whether edits and commands run,
+/// ask or are refused is up to the policy.
+pub fn default_tools(sandbox: Option<Arc<smith_sandbox::Sandbox>>) -> Vec<Arc<dyn Tool>> {
     let mut tools = read_only_tools();
     tools.push(Arc::new(WriteFile));
     tools.push(Arc::new(EditFile));
-    tools.push(Arc::new(Shell::detect()));
+    tools.push(Arc::new(Shell::detect(sandbox)));
     tools
 }
 

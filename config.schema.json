@@ -123,7 +123,7 @@
           "const": "auto-edit"
         },
         {
-          "description": "Run without asking, inside the sandbox. Refused where no sandbox backend is active.",
+          "description": "Run without asking, inside the sandbox. Where no sandbox is active, commands still ask.",
           "type": "string",
           "const": "auto"
         }
@@ -307,7 +307,7 @@
           "default": false
         },
         "writable_roots": {
-          "description": "Extra writable directories besides the workspace and a private temp dir.",
+          "description": "Extra writable directories for commands, besides the workspace, temp dirs and build caches. `~/` is the\nhome directory; directories that don't exist are skipped.",
           "type": "array",
           "items": {
             "type": "string"
@@ -329,7 +329,7 @@
           "const": "container"
         },
         {
-          "description": "No sandbox. Every command must be approved.",
+          "description": "No sandbox. Every command asks, unless an allow rule matches.",
           "type": "string",
           "const": "none"
         }

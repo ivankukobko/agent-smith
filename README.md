@@ -16,8 +16,8 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 > **Status: Phase 3 (acting safely), in progress.** `smith exec` works on a codebase from the command line, and
 > `smith acp` serves the same agent to editors (Zed, Neovim's CodeCompanion, …) over the Agent Client Protocol.
 > Tools: `read_file`, `glob`, `grep`, `edit_file` / `write_file` with checkpoints and `smith undo`, and `shell`;
-> works with any OpenAI-compatible or Anthropic model, under enforced limits. The OS sandbox for commands, MCP and
-> the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> works with any OpenAI-compatible or Anthropic model, under enforced limits. Commands run in an OS sandbox on
+> Linux and macOS. MCP and the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -94,8 +94,24 @@ started is stopped. Whether a command runs is decided by the policy:
   `git -c`) always asks, even in `auto` mode;
 - files named in redirects or as arguments are checked against `read_deny` and `write_deny`, so `cat .env` or
   `echo x > .git/hooks/pre-commit` are refused outright;
-- otherwise the approval mode decides. **Until the sandbox lands, `auto` mode still asks before commands**
-  (only allow rules let a command run unattended), because commands would run with your full permissions.
+- otherwise the approval mode decides: `auto` runs commands without asking, but only where a sandbox is active.
+
+On Linux (Landlock + seccomp; kernel 5.13+, also inside Docker) and macOS (Seatbelt), every command runs in a
+sandbox: it can write only in the workspace, temp directories and build caches, can't read `~/.ssh`, `~/.aws`
+and the other `read_deny` paths, has no network, and can't see the agent's environment. macOS also keeps it out of
+`.env` files and `.git/hooks` inside the workspace; Linux can't (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
+Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
+
+```bash
+smith sandbox                                   # what commands may do here
+smith sandbox run -- cat ~/.ssh/id_ed25519      # try something in it: Operation not permitted
+```
+
+```toml
+[sandbox]
+network = true                     # let commands use the network (package installs, git fetch)
+writable_roots = ["~/go/pkg/mod"]  # more writable directories
+```
 
 ```toml
 [policy.commands]

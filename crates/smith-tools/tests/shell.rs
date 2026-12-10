@@ -35,7 +35,7 @@ fn fixture() -> Fx {
 }
 
 async fn sh(fx: &Fx, input: Value) -> String {
-    Shell::detect()
+    Shell::detect(None)
         .call(fx.ws.clone(), input)
         .await
         .expect("shell")
@@ -72,7 +72,7 @@ async fn reports_output_and_exit_code() {
         sh(&fx, json!({"command": "true"})).await,
         "(no output)\n[exit code 0]"
     );
-    let err = Shell::detect()
+    let err = Shell::detect(None)
         .call(fx.ws.clone(), json!({"command": "ls", "cwd": "../"}))
         .await
         .expect_err("outside");
@@ -173,7 +173,7 @@ async fn timeouts_stop_everything_and_keep_the_output() {
 #[tokio::test]
 async fn dropping_the_call_kills_the_command() {
     let fx = fixture();
-    let call = Shell::detect().call(
+    let call = Shell::detect(None).call(
         fx.ws.clone(),
         json!({"command": "sleep 300 & echo $! > bg.pid; sleep 300"}),
     );

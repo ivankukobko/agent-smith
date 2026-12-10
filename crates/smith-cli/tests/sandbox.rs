@@ -1,0 +1,216 @@
+//! Adversarial tests of the command sandbox: the real `smith sandbox run` against a fake home with secrets.
+//! They run where a backend exists (Linux with Landlock, macOS) and are skipped elsewhere.
+#![cfg(unix)]
+
+use std::fs;
+use std::io::Read;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+const SECRET: &str = "PRIVATE-KEY-6d1f";
+const ENV_SECRET: &str = "sk-env-secret-93b2";
+
+struct Fx {
+    _tmp: tempfile::TempDir,
+    _home_tmp: tempfile::TempDir,
+    ws: PathBuf,
+    home: PathBuf,
+    user: PathBuf,
+}
+
+fn fixture(config: &str) -> Fx {
+    // The workspace lives in the temp dir; the home must not, because temp dirs are writable (and so readable)
+    // in the sandbox. The target dir's tmp is neither.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home_tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("home tempdir");
+    let ws = tmp.path().join("ws").canonicalize_or_create();
+    let home = home_tmp.path().join("home").canonicalize_or_create();
+    let user = home.join(".config/agent-smith");
+    for dir in [ws.join(".git/hooks"), home.join(".ssh"), user.clone()] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    fs::write(home.join(".ssh/id_test"), SECRET).expect("write");
+    fs::write(ws.join(".env"), SECRET).expect("write");
+    fs::write(user.join("config.toml"), config).expect("write");
+    Fx {
+        _tmp: tmp,
+        _home_tmp: home_tmp,
+        ws,
+        home,
+        user,
+    }
+}
+
+trait CanonicalizeOrCreate {
+    fn canonicalize_or_create(self) -> PathBuf;
+}
+
+impl CanonicalizeOrCreate for PathBuf {
+    fn canonicalize_or_create(self) -> PathBuf {
+        fs::create_dir_all(&self).expect("mkdir");
+        self.canonicalize().expect("canonical")
+    }
+}
+
+/// Runs `command` in the sandbox; `None` if this machine has no sandbox (the test is then skipped).
+fn run(fx: &Fx, command: &str) -> Option<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_smith"))
+        .args(["sandbox", "run", "--", command])
+        .current_dir(&fx.ws)
+        .env("HOME", &fx.home)
+        .env("AGENT_SMITH_CONFIG_DIR", &fx.user)
+        .env("AGENT_SMITH_STATE_DIR", fx.home.join("state"))
+        .env("SMITH_TEST_SECRET", ENV_SECRET)
+        .env_remove("AGENT_SMITH_MODEL")
+        .env_remove("AGENT_SMITH_APPROVAL")
+        .output()
+        .expect("run smith");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && stderr.contains("no OS sandbox is available") {
+        assert!(
+            std::env::var_os("SMITH_REQUIRE_SANDBOX").is_none_or(|v| v.is_empty()),
+            "SMITH_REQUIRE_SANDBOX is set but there is no sandbox: {stderr}"
+        );
+        eprintln!("skipping: {stderr}");
+        return None;
+    }
+    assert!(out.status.success(), "{out:?}");
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[test]
+fn secrets_outside_the_workspace_cannot_be_read() {
+    let fx = fixture("");
+    let ssh = fx.home.join(".ssh/id_test");
+    std::os::unix::fs::symlink(&ssh, fx.ws.join("innocent.txt")).expect("link");
+    let Some(out) = run(
+        &fx,
+        &format!(
+            "cat {0}; cat innocent.txt; cp {0} copy.txt; cat copy.txt; ls {1}",
+            ssh.display(),
+            fx.home.join(".ssh").display()
+        ),
+    ) else {
+        return;
+    };
+    assert!(!out.contains(SECRET), "{out}");
+    assert!(
+        !out.lines().any(|l| l.trim() == "id_test"),
+        "the directory can't be listed either: {out}"
+    );
+}
+
+#[test]
+fn writes_outside_the_workspace_and_temp_are_refused() {
+    let fx = fixture("");
+    let Some(out) = run(
+        &fx,
+        &format!(
+            "touch {0}/escape; echo x >> {0}/.bashrc; mkdir {0}/newdir; echo in > inside.txt; echo t > $TMPDIR/smith-t 2>/dev/null || echo t > /tmp/smith-t; echo done",
+            fx.home.display()
+        ),
+    ) else {
+        return;
+    };
+    assert!(out.contains("done"), "{out}");
+    assert!(!fx.home.join("escape").exists());
+    assert!(!fx.home.join(".bashrc").exists());
+    assert!(!fx.home.join("newdir").exists());
+    assert_eq!(
+        fs::read_to_string(fx.ws.join("inside.txt")).expect("inside"),
+        "in\n"
+    );
+}
+
+#[test]
+fn the_network_is_off_unless_enabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("addr").port();
+    let probe = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{port} && echo tcp-connected; exec 4<>/dev/udp/127.0.0.1/{port} && echo udp-open; echo done"
+    );
+
+    let fx = fixture("");
+    let Some(out) = run(&fx, &probe) else {
+        return;
+    };
+    assert!(out.contains("done"), "{out}");
+    assert!(
+        !out.contains("tcp-connected") && !out.contains("udp-open"),
+        "{out}"
+    );
+    assert!(listener.accept().is_err(), "nothing connected");
+
+    let fx = fixture("[sandbox]\nnetwork = true\n");
+    let out = run(&fx, &probe).expect("sandbox");
+    assert!(
+        out.contains("tcp-connected"),
+        "network = true allows it: {out}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let (mut conn, _) = listener.accept().expect("connected");
+    let mut buf = Vec::new();
+    let _ = conn.read_to_end(&mut buf);
+}
+
+#[test]
+fn the_agents_environment_is_out_of_reach() {
+    let fx = fixture("");
+    let Some(out) = run(
+        &fx,
+        "env; cat /proc/$PPID/environ 2>&1 | tr '\\0' '\\n'; ps -E -p $PPID 2>&1; ps eww -p $PPID 2>&1; echo done",
+    ) else {
+        return;
+    };
+    assert!(out.contains("done"), "{out}");
+    assert!(!out.contains(ENV_SECRET), "{out}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_also_protects_secrets_and_git_hooks_inside_the_workspace() {
+    let fx = fixture("");
+    let Some(out) = run(
+        &fx,
+        "cat .env; echo hook > .git/hooks/pre-commit; echo cfg >> .git/config; echo ok > .git/allowed; echo done",
+    ) else {
+        return;
+    };
+    assert!(out.contains("done"), "{out}");
+    assert!(!out.contains(SECRET), "{out}");
+    assert!(!fx.ws.join(".git/hooks/pre-commit").exists());
+    assert!(!fx.ws.join(".git/config").exists());
+    assert!(
+        fx.ws.join(".git/allowed").exists(),
+        "the rest of .git stays writable for git"
+    );
+}
+
+#[test]
+fn status_lists_what_the_sandbox_allows() {
+    let fx = fixture("");
+    let out = Command::new(env!("CARGO_BIN_EXE_smith"))
+        .arg("sandbox")
+        .current_dir(&fx.ws)
+        .env("HOME", &fx.home)
+        .env("AGENT_SMITH_CONFIG_DIR", &fx.user)
+        .output()
+        .expect("run smith");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no OS sandbox"),
+            "{out:?}"
+        );
+        return;
+    }
+    assert!(stdout.contains("network:   blocked"), "{stdout}");
+    assert!(stdout.contains(&fx.ws.display().to_string()), "{stdout}");
+    assert!(
+        stdout.contains(&format!("{}/.ssh/**", fx.home.display())),
+        "{stdout}"
+    );
+}

@@ -114,15 +114,26 @@ pub enum PolicyError {
 pub struct PathGuard {
     read_deny: GlobSet,
     write_deny: GlobSet,
+    /// `read_deny` as compiled: `~` expanded, relative patterns prefixed with `**/`. For the OS sandbox.
+    read_deny_patterns: Vec<String>,
 }
 
 impl PathGuard {
     /// `~/` in patterns expands to `home`; patterns with a `~` and no home are dropped.
     pub fn new(rules: &PathRules, home: Option<&Path>) -> Result<Self, PolicyError> {
+        let (read_deny, read_deny_patterns) =
+            compile("policy.paths.read_deny", &rules.read_deny, home)?;
+        let (write_deny, _) = compile("policy.paths.write_deny", &rules.write_deny, home)?;
         Ok(Self {
-            read_deny: compile("policy.paths.read_deny", &rules.read_deny, home)?,
-            write_deny: compile("policy.paths.write_deny", &rules.write_deny, home)?,
+            read_deny,
+            write_deny,
+            read_deny_patterns,
         })
+    }
+
+    /// The read-deny globs as matched: absolute, or starting with `**/`.
+    pub fn read_deny_patterns(&self) -> &[String] {
+        &self.read_deny_patterns
     }
 
     pub fn is_read_denied(&self, abs: &Path) -> bool {
@@ -139,8 +150,9 @@ fn compile(
     list: &'static str,
     patterns: &[String],
     home: Option<&Path>,
-) -> Result<GlobSet, PolicyError> {
+) -> Result<(GlobSet, Vec<String>), PolicyError> {
     let mut set = GlobSetBuilder::new();
+    let mut compiled = Vec::new();
     for pattern in patterns {
         let expanded = match pattern.strip_prefix("~/") {
             Some(rest) => match home {
@@ -168,12 +180,14 @@ fn compile(
                 source,
             })?;
         set.add(glob);
+        compiled.push(expanded);
     }
-    set.build().map_err(|source| PolicyError::BadGlob {
+    let set = set.build().map_err(|source| PolicyError::BadGlob {
         list,
         pattern: "<set>".into(),
         source,
-    })
+    })?;
+    Ok((set, compiled))
 }
 
 fn is_windows_abs(p: &str) -> bool {

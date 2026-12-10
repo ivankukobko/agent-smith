@@ -19,6 +19,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use smith_policy::{Action, ToolKind, parse_command_line};
+use smith_sandbox::Sandbox;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{
@@ -135,20 +136,22 @@ struct ShellArgs {
     timeout_secs: Option<u64>,
 }
 
-/// Runs command lines.
+/// Runs command lines, inside `sandbox` when there is one.
 #[derive(Debug)]
 pub struct Shell {
     program: PathBuf,
     flag: &'static str,
+    sandbox: Option<Arc<Sandbox>>,
 }
 
 impl Shell {
     /// bash if it's installed in a usual place, else `/bin/sh`; `cmd.exe` on Windows.
-    pub fn detect() -> Self {
+    pub fn detect(sandbox: Option<Arc<Sandbox>>) -> Self {
         if cfg!(windows) {
             return Self {
                 program: PathBuf::from("cmd.exe"),
                 flag: "/C",
+                sandbox,
             };
         }
         let program = [
@@ -164,6 +167,7 @@ impl Shell {
         Self {
             program,
             flag: "-c",
+            sandbox,
         }
     }
 }
@@ -200,7 +204,7 @@ impl Tool for Shell {
     }
 
     fn call(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult> {
-        let (program, flag) = (self.program.clone(), self.flag);
+        let (program, flag, sandbox) = (self.program.clone(), self.flag, self.sandbox.clone());
         Box::pin(async move {
             let args: ShellArgs = parse_args(input)?;
             if args.command.trim().is_empty() {
@@ -212,7 +216,12 @@ impl Tool for Shell {
                     .unwrap_or(DEFAULT_TIMEOUT_SECS)
                     .clamp(1, MAX_TIMEOUT_SECS),
             );
-            run(&program, flag, &args.command, &dir, timeout).await
+            let argv = [flag.into(), args.command.clone().into()];
+            let (program, argv) = match &sandbox {
+                Some(sb) => sb.wrap(&program, &argv),
+                None => (program, argv.to_vec()),
+            };
+            run(&program, &argv, &dir, timeout).await
         })
     }
 
@@ -300,14 +309,12 @@ fn normalize(path: &Path) -> PathBuf {
 
 async fn run(
     program: &Path,
-    flag: &str,
-    command: &str,
+    args: &[std::ffi::OsString],
     dir: &Path,
     timeout: Duration,
 ) -> ToolResult {
     let mut cmd = tokio::process::Command::new(program);
-    cmd.arg(flag)
-        .arg(command)
+    cmd.args(args)
         .current_dir(dir)
         .env_clear()
         .envs(command_env(std::env::vars()))

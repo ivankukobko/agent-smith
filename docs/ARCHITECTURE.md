@@ -114,8 +114,16 @@ Rules that hold the shape together:
      cancellation, so background processes can't outlive the call), and output bounded to the first and last
      512 KiB. ACP "always allow" is keyed by program + subcommand and not offered for opaque lines or `ask`
      matches.
-  3. Sandboxes: Linux (Landlock + seccomp via a re-exec helper), macOS (Seatbelt), `smith sandbox test`,
-     adversarial suite. Shell commands are refused where no sandbox is available unless configured otherwise.
+  3. *(done)* `smith-sandbox`. Linux: `smith` re-executes itself as `smith __sandbox-exec <spec> program…`,
+     which applies Landlock (ABI 3 file rights: read everywhere except denied paths, found by splitting
+     directories that contain them; read/write/execute in the writable roots) and seccomp (no non-Unix
+     sockets, no `connect`, no io_uring) to itself, then `exec`s. macOS: `sandbox-exec` with a generated profile
+     (`allow default`, then deny writes outside the writable roots, writes to `.git/hooks`/`.git/config`/
+     `.agent-smith`, reads of denied globs as regexes, network, and access to other processes). With a backend,
+     `auto` mode runs commands without asking. `smith sandbox` shows the spec; `smith sandbox run -- …` runs a
+     line in it. Adversarial suite in `crates/smith-cli/tests/sandbox.rs` (`SMITH_REQUIRE_SANDBOX=1` in CI).
+     Later: resource limits (rlimits/cgroups), a Landlock way to protect `.git/hooks` (e.g. a mount namespace
+     where available), the container backend.
   4. ACP: edits through the editor (`fs/write_text_file`, so unsaved buffers count), commands in the editor's
      terminal where it offers one, audit log.
   Still open: argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git",

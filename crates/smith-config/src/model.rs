@@ -74,7 +74,7 @@ pub enum ApprovalMode {
     Ask,
     /// Edit workspace files without asking; ask before commands.
     AutoEdit,
-    /// Run without asking, inside the sandbox. Refused where no sandbox backend is active.
+    /// Run without asking, inside the sandbox. Where no sandbox is active, commands still ask.
     Auto,
 }
 
@@ -262,7 +262,7 @@ pub enum SandboxMode {
     Os,
     /// Run commands and MCP servers in a container.
     Container,
-    /// No sandbox. Every command must be approved.
+    /// No sandbox. Every command asks, unless an allow rule matches.
     None,
 }
 
@@ -272,7 +272,8 @@ pub struct SandboxConfig {
     pub mode: SandboxMode,
     /// Allow network access from sandboxed commands. Off by default (see THREAT_MODEL.md, "lethal trifecta").
     pub network: bool,
-    /// Extra writable directories besides the workspace and a private temp dir.
+    /// Extra writable directories for commands, besides the workspace, temp dirs and build caches. `~/` is the
+    /// home directory; directories that don't exist are skipped.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub writable_roots: Vec<PathBuf>,
 }

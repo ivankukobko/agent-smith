@@ -35,6 +35,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+        env:
+          # The sandbox suite must run, not skip, where a backend exists (Landlock on ubuntu, Seatbelt on macOS).
+          SMITH_REQUIRE_SANDBOX: ${{ matrix.os != 'windows-latest' && '1' || '' }}
 
   deny:
     runs-on: ubuntu-latest
