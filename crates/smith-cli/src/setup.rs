@@ -73,6 +73,11 @@ pub(crate) fn build_session(opts: &LoadOptions, approver: Arc<dyn Approver>) -> 
             "warning: no state directory (set HOME or AGENT_SMITH_STATE_DIR), so edits can't be undone".into(),
         );
     }
+    if config.approval == ApprovalMode::Auto && !policy.sandboxed() {
+        notices.push(
+            "auto mode: no sandbox is active yet, so commands still ask before they run (edits don't)".into(),
+        );
+    }
     let tools = smith_tools::default_tools();
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     let system_prompt = smith_core::system_prompt(&workspace, config.approval, &tool_names);

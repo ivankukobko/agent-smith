@@ -104,12 +104,20 @@ Rules that hold the shape together:
      through symlinks (for new files, the deepest existing parent) before the deny check; atomic replace keeping
      permissions. Checkpoints per prompt in the state directory, `smith undo [--list]`. Edits go to disk
      directly, also under ACP, for now.
-  2. Shell tool: argv parsing (compound commands ask unless every part matches), env allowlist, closed stdin,
-     `CI=1`/`GIT_EDITOR=true`/`PAGER=cat`, process group, timeout and tree kill, output cap.
+  2. *(done)* `shell` tool. A small parser (`smith_policy::parse_command_line`) splits a line into simple
+     commands, redirect targets and `cd` moves; command substitution, subshells, here-documents, control flow
+     and programs that run other commands make it *opaque*, which always asks (deny rules still apply to the
+     parts it could read). Redirect targets, existing files named as arguments and arguments of mutating programs
+     (`rm`, `mv`, `cp`, `touch`, …) are checked against the path rules, symlinks resolved. Without a sandbox,
+     `auto` mode asks before commands; allow rules still allow. Children get an env allowlist plus `CI=1`,
+     `PAGER=cat`, `GIT_EDITOR=true`…, no stdin, their own process group (killed on exit, timeout and
+     cancellation, so background processes can't outlive the call), and output bounded to the first and last
+     512 KiB. ACP "always allow" is keyed by program + subcommand and not offered for opaque lines or `ask`
+     matches.
   3. Sandboxes: Linux (Landlock + seccomp via a re-exec helper), macOS (Seatbelt), `smith sandbox test`,
      adversarial suite. Shell commands are refused where no sandbox is available unless configured otherwise.
-  4. ACP: edits through the editor (`fs/write_text_file`, so unsaved buffers count), "always allow" keyed
-     narrower than the tool name (tool + command prefix) and never offered when an `ask` rule matched, audit log.
+  4. ACP: edits through the editor (`fs/write_text_file`, so unsaved buffers count), commands in the editor's
+     terminal where it offers one, audit log.
   Still open: argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git",
   "push", "--force"]]`: keep rules at program + subcommand level and rely on the sandbox, or add flag-aware
   matching.

@@ -112,6 +112,27 @@ impl Workspace {
         self.root.join(rel)
     }
 
+    /// The absolute directory a command runs in: the root, or `rel` inside it, symlinks resolved.
+    pub fn command_dir(&self, rel: Option<&str>) -> Result<PathBuf, ToolError> {
+        let Some(input) = rel.map(str::trim).filter(|r| !r.is_empty() && *r != ".") else {
+            return Ok(self.root.clone());
+        };
+        let rel = self.relative(input)?;
+        let shown = Self::display(&rel);
+        let io_err = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => ToolError::NotFound(shown.clone()),
+            _ => io_error(&shown, e),
+        };
+        if !self.dir.metadata(&rel).map_err(io_err)?.is_dir() {
+            return Err(ToolError::InvalidInput(format!(
+                "{shown} is not a directory"
+            )));
+        }
+        let resolved = self.dir.canonicalize(&rel).map_err(io_err)?;
+        self.check_read(&resolved)?;
+        Ok(self.root.join(resolved))
+    }
+
     /// Forward-slash display form of a relative path.
     pub fn display(rel: &Path) -> String {
         let s = rel.to_string_lossy().replace('\\', "/");

@@ -41,7 +41,8 @@ policy, and secrets are kept out of the sandbox entirely.
 | **Project config can only narrow** until the workspace is trusted; trust pinned to the file hash | Malicious repo widening permissions, adding MCP servers, redirecting `base_url` to steal API keys | all OSes |
 | Secrets only as references (`${env:X}`, `keyring:x`); config with a literal `api_key` is rejected | Secrets in dotfiles, transcripts, screenshots | all OSes |
 | OS sandbox: write only to workspace + temp, deny reads of secret paths, **no network** | Damage outside workspace, exfiltration via commands | Linux (Landlock + seccomp), macOS (Seatbelt) |
-| Environment allowlist for child processes | Keys leaking via `env` | all OSes |
+| Environment allowlist for commands (`PATH`, `HOME`, locale, toolchain and proxy variables; never provider keys or tokens); closed stdin; process group killed on exit, timeout and cancellation | Keys leaking via `env`; commands waiting for input; background processes outliving the call | all OSes (process groups: Unix; Windows: `taskkill /T`) |
+| Command lines parsed into simple commands; opaque lines (`$(…)`, subshells, here-documents, `sh -c`, `xargs`, `env`, `find -exec`, `git -c`) always ask; redirect targets and file arguments checked against path rules | Auto-approving a line whose real effect can't be seen; `cat .env`, `> .git/hooks/x` | all OSes |
 | Capability-based file access (`cap-std` / `openat2 RESOLVE_BENEATH`) for built-in tools; `read_deny` checked on the path as given and after resolving symlinks; only regular files are read | `..`, symlink, junction and TOCTOU escapes; `notes.txt -> .env`; FIFOs that block | all OSes |
 | Workspace checkpoints: the original of every file an edit tool changes is saved per prompt, outside the workspace; `smith undo` restores them | Damage inside the workspace by the edit tools (shell commands are not checkpointed yet) | all OSes |
 | Edit tools: `write_deny` (default `.git`, `.agent-smith` and everything in `read_deny`) checked on the path and on where symlinks lead; no change to a file the agent hasn't read or that changed since; atomic replace keeping permissions | Planting git hooks or `core.fsmonitor`, editing its own config, clobbering the user's concurrent edits | all OSes |
@@ -83,6 +84,13 @@ the sandbox; on Windows v1 it does not.
 - Redaction is pattern-based and will miss secrets.
 - Seatbelt (`sandbox-exec`) is deprecated by Apple, though still functional and widely used.
 - A trusted workspace's config is fully trusted.
+- Until the OS sandbox lands (Phase 3, slice 3), a command that runs (allowed by a rule, or approved) runs with
+  the user's full permissions: `cargo test` executes the project's build scripts and tests, which can read
+  anything the user can and use the network. Path checks on command lines only see what is written on the line,
+  not what the programs do; `grep -r KEY .` still reads `.env`.
+- Deny rules match the parsed argv by prefix; `git -C . push` or a variable (`git $X`) gets past
+  `deny = [["git", "push"]]` and falls through to the approval mode. Rules decide when to ask; they are not a
+  security boundary.
 - File contents an editor embeds in an ACP prompt (an @-mention) reach the model as typed, without the
   `read_deny` check the built-in tools apply: the user attached them. Path mentions without contents still go
   through `read_file` and its checks.

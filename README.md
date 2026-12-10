@@ -15,8 +15,8 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 
 > **Status: Phase 3 (acting safely), in progress.** `smith exec` works on a codebase from the command line, and
 > `smith acp` serves the same agent to editors (Zed, Neovim's CodeCompanion, …) over the Agent Client Protocol.
-> Tools: `read_file`, `glob`, `grep`, and `edit_file` / `write_file` with checkpoints and `smith undo`; works with
-> any OpenAI-compatible or Anthropic model, under enforced limits. Shell commands (inside an OS sandbox), MCP and
+> Tools: `read_file`, `glob`, `grep`, `edit_file` / `write_file` with checkpoints and `smith undo`, and `shell`;
+> works with any OpenAI-compatible or Anthropic model, under enforced limits. The OS sandbox for commands, MCP and
 > the TUI come next — see the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
@@ -82,6 +82,29 @@ smith --approval auto-edit exec "rename parse_args to parse_cli_args"
 smith undo --list   # checkpoints, newest first: one per prompt that changed files
 smith undo          # put back the files the latest one changed (run again to go further back)
 ```
+
+The agent runs commands with `shell` (bash, or `sh`; `cmd` on Windows). Commands get a minimal environment
+(`PATH`, `HOME`, locale and toolchain variables, never API keys), no stdin, `CI=1`, `PAGER=cat` and
+`GIT_EDITOR=true`, a timeout (120 s by default), and when they finish, time out or are cancelled, everything they
+started is stopped. Whether a command runs is decided by the policy:
+
+- the command line is split into its commands (`cargo test 2>&1 | tail && git status` is `cargo test`, `tail`,
+  `git status`); each is checked against your `[policy.commands]` rules, and the strictest answer wins;
+- a line the parser can't see through (`$(…)`, subshells, here-documents, `sh -c`, `xargs`, `env`, `find -exec`,
+  `git -c`) always asks, even in `auto` mode;
+- files named in redirects or as arguments are checked against `read_deny` and `write_deny`, so `cat .env` or
+  `echo x > .git/hooks/pre-commit` are refused outright;
+- otherwise the approval mode decides. **Until the sandbox lands, `auto` mode still asks before commands**
+  (only allow rules let a command run unattended), because commands would run with your full permissions.
+
+```toml
+[policy.commands]
+allow = [["cargo", "test"], ["cargo", "check"], ["git", "status"], ["git", "diff"]]
+```
+
+In an editor, "Always allow" covers the program and its subcommand for the session (`cargo test`, not all of
+`cargo`), and is not offered for lines that can't be checked or that matched an `ask` rule. Changes made by
+commands are not in checkpoints; only edits made with the edit tools can be undone.
 
 Before the first change in each prompt, the original of every file it touches is saved to a checkpoint in
 `~/.local/state/agent-smith/checkpoints/` (`$XDG_STATE_HOME` or `$AGENT_SMITH_STATE_DIR` if set). Undo restores

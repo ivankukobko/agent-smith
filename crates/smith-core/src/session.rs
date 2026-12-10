@@ -579,6 +579,7 @@ impl Session {
                     title: title.to_owned(),
                     input: input.clone(),
                     reason: verdict.reason.clone(),
+                    scope: self.policy.approval_scope(name, &action),
                 };
                 if !self.approver.approve(request).await {
                     return (format!("not approved ({})", verdict.reason), true);

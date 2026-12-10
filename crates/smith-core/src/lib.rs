@@ -115,6 +115,9 @@ pub struct ApprovalRequest {
     pub title: String,
     pub input: Value,
     pub reason: String,
+    /// What an "always allow" answer may cover for the rest of the session (`cargo test`, `edit_file`), or
+    /// `None` when it must not be offered. Approvers that remember answers key them by this.
+    pub scope: Option<String>,
 }
 
 /// Decides "ask" verdicts. ACP clients and the TUI will prompt the user; `smith exec` refuses.

@@ -323,3 +323,39 @@ async fn edits_need_approval_and_can_be_undone() {
         "{out:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_run_when_a_rule_allows_them_and_are_refused_otherwise() {
+    let allowed = serde_json::json!({"command": "echo hello from $0 && ls"});
+    let other = serde_json::json!({"command": "touch made-it"});
+    let server = FakeServer::start(vec![
+        Reply::sse(&tool_call("c1", "shell", &allowed)),
+        Reply::sse(&tool_call("c2", "shell", &other)),
+        Reply::sse(ANSWER),
+    ])
+    .await
+    .expect("server");
+    let fx = fixture(
+        &server.url,
+        "[policy.commands]\nallow = [[\"echo\"], [\"ls\"]]\n",
+    );
+    let out = smith(&fx.work, &fx.user, &["exec", "--json", "go"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let results: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "tool_result")
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    let first = results[0]["output"].as_str().unwrap_or_default();
+    assert!(
+        first.contains("hello from")
+            && first.contains("README.md")
+            && first.ends_with("[exit code 0]"),
+        "{first}"
+    );
+    let second = results[1]["output"].as_str().unwrap_or_default();
+    assert!(second.contains("not approved"), "{second}");
+    assert!(!fx.work.join("made-it").exists());
+}

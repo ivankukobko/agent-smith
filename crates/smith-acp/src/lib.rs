@@ -452,8 +452,9 @@ const ALLOW_ONCE: &str = "allow_once";
 const ALLOW_ALWAYS: &str = "allow_always";
 const REJECT_ONCE: &str = "reject_once";
 
-/// Asks the client's user with `session/request_permission`. "Always allow" lasts for the session and the
-/// tool, not across sessions: persistent rules belong in policy config.
+/// Asks the client's user with `session/request_permission`. "Always allow" lasts for the session and covers
+/// the request's scope (a tool, or for commands the programs and subcommands such as `cargo test`); it is not
+/// offered when the request has no scope. Persistent rules belong in policy config.
 struct ClientApprover {
     cx: ConnectionTo<Client>,
     session_id: acp::SessionId,
@@ -470,7 +471,11 @@ impl std::fmt::Debug for ClientApprover {
 
 impl Approver for ClientApprover {
     fn approve(&self, request: ApprovalRequest) -> BoxFuture<'static, bool> {
-        if lock(&self.always).contains(&request.tool) {
+        if request
+            .scope
+            .as_ref()
+            .is_some_and(|scope| lock(&self.always).contains(scope))
+        {
             return Box::pin(async { true });
         }
         let (cx, session_id, always) = (
@@ -485,23 +490,23 @@ impl Approver for ClientApprover {
                     .title(request.title)
                     .raw_input(request.input),
             );
-            let options = vec![
-                acp::PermissionOption::new(
-                    ALLOW_ONCE,
-                    "Allow",
-                    acp::PermissionOptionKind::AllowOnce,
-                ),
-                acp::PermissionOption::new(
+            let mut options = vec![acp::PermissionOption::new(
+                ALLOW_ONCE,
+                "Allow",
+                acp::PermissionOptionKind::AllowOnce,
+            )];
+            if let Some(scope) = &request.scope {
+                options.push(acp::PermissionOption::new(
                     ALLOW_ALWAYS,
-                    format!("Always allow {} in this session", request.tool),
+                    format!("Always allow {scope} in this session"),
                     acp::PermissionOptionKind::AllowAlways,
-                ),
-                acp::PermissionOption::new(
-                    REJECT_ONCE,
-                    "Reject",
-                    acp::PermissionOptionKind::RejectOnce,
-                ),
-            ];
+                ));
+            }
+            options.push(acp::PermissionOption::new(
+                REJECT_ONCE,
+                "Reject",
+                acp::PermissionOptionKind::RejectOnce,
+            ));
             let ask = acp::RequestPermissionRequest::new(session_id, tool_call, options);
             // Runs in the prompt's spawned task, never in the dispatch loop, so waiting here is safe.
             let response = match cx.send_request(ask).block_task().await {
@@ -515,7 +520,9 @@ impl Approver for ClientApprover {
                 acp::RequestPermissionOutcome::Selected(selected) => match &*selected.option_id.0 {
                     ALLOW_ONCE => true,
                     ALLOW_ALWAYS => {
-                        lock(&always).insert(request.tool);
+                        if let Some(scope) = request.scope {
+                            lock(&always).insert(scope);
+                        }
                         true
                     }
                     _ => false,

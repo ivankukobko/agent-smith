@@ -32,7 +32,8 @@ fn fixture(approval: ApprovalMode) -> Fx {
         approval,
         ..Config::default()
     };
-    let policy = Policy::new(&cfg, None).expect("policy");
+    // Tests stand in for a machine with a sandbox; `unsandboxed` below covers the other case.
+    let policy = Policy::new(&cfg, None).expect("policy").with_sandbox(true);
     let ws = Workspace::open(&root, policy.paths().clone()).expect("workspace");
     Fx {
         _tmp: tmp,
@@ -502,7 +503,7 @@ impl Approver for ApproveAll {
 
 #[tokio::test]
 async fn execute_tools_go_through_policy_and_approval() {
-    let cases: [(ApprovalMode, Arc<dyn Approver>, &str); 4] = [
+    let cases: [(ApprovalMode, Arc<dyn Approver>, &str); 5] = [
         (
             ApprovalMode::ReadOnly,
             Arc::new(ApproveAll),
@@ -515,9 +516,17 @@ async fn execute_tools_go_through_policy_and_approval() {
         ),
         (ApprovalMode::Ask, Arc::new(ApproveAll), "ran"),
         (ApprovalMode::Auto, Arc::new(DenyApprovals), "ran"),
+        (
+            ApprovalMode::Auto,
+            Arc::new(DenyApprovals),
+            "not approved (no sandbox is active, so commands would run with your full permissions)",
+        ),
     ];
-    for (mode, approver, expected) in cases {
-        let fx = fixture(mode);
+    for (i, (mode, approver, expected)) in cases.into_iter().enumerate() {
+        let mut fx = fixture(mode);
+        if i == 4 {
+            fx.policy = Arc::new((*fx.policy).clone().with_sandbox(false));
+        }
         let p = Arc::new(ScriptedProvider::new([
             Step::tool("c", "exec", json!({})),
             Step::text("ok"),

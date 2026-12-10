@@ -45,6 +45,18 @@ pub fn system_prompt(workspace: &Workspace, approval: ApprovalMode, tool_names: 
              - Depending on the approval mode, the user may be asked to approve each change, and may decline it.\n",
         );
     }
+    if tool_names.contains(&"shell") {
+        s.push_str(
+            "\nRunning commands:\n\
+             - Use shell for builds, tests, linters and git. Use the file tools, not cat/sed/echo, to read and \
+             change files.\n\
+             - Commands run without a terminal or input and with a minimal environment (no API keys). Don't start \
+             interactive programs, editors, pagers, or servers that never exit.\n\
+             - Prefer simple commands: lines with $(...), subshells, here-documents or sh -c always need the \
+             user's approval, and may be refused.\n\
+             - If a command is refused, don't retry it in another form; say what you wanted to run and why.\n",
+        );
+    }
     if let Some(agents) = agents_md(workspace) {
         s.push_str("\nProject instructions from AGENTS.md (written by the project's maintainers):\n<agents_md>\n");
         s.push_str(&agents);

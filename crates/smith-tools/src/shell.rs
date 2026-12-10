@@ -1,0 +1,449 @@
+//! `shell`: runs a command line in the workspace.
+//!
+//! The child gets a short allowlist of environment variables (never the provider keys), a closed stdin, and
+//! variables that keep tools from waiting for input (`CI=1`, `GIT_EDITOR=true`, `PAGER=cat`, …). On Unix it runs in
+//! its own process group, which is killed on timeout, on cancellation and once the command exits (so background
+//! processes don't outlive it). Output is merged in arrival order and bounded in memory.
+//!
+//! What the command may *do* is up to the policy (which asks, using the parsed command line) and, from slice 3,
+//! the OS sandbox.
+
+use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+use smith_policy::{Action, ToolKind, parse_command_line};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::{
+    Activity, CallSummary, Tool, ToolError, ToolResult, Workspace, clip_line, parse_args,
+    schema_of, str_arg,
+};
+
+/// Default and largest per-command timeout. The session's `tool_timeout_secs` applies on top.
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 600;
+/// Output kept in memory: this much from the start and this much from the end.
+const KEEP_BYTES: usize = 512 * 1024;
+/// How long to wait for output pipes after the command is gone.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// Environment variables passed through to commands, plus any `LC_*`.
+const PASSED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "GOPATH",
+    "GOROOT",
+    "GOCACHE",
+    "GOMODCACHE",
+    "JAVA_HOME",
+    "NVM_DIR",
+    "PYENV_ROOT",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    // Windows
+    "SystemRoot",
+    "SYSTEMROOT",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+];
+
+/// Set for every command, so tools never wait for a person.
+const FIXED_ENV: &[(&str, &str)] = &[
+    ("CI", "1"),
+    ("TERM", "dumb"),
+    ("NO_COLOR", "1"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("GIT_EDITOR", "true"),
+    ("EDITOR", "true"),
+    ("VISUAL", "true"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", "true"),
+    ("SSH_ASKPASS", "true"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("PIP_NO_INPUT", "1"),
+    ("AGENT_SMITH", "1"),
+];
+
+/// Programs whose path arguments are treated as written, so `write_deny` applies to them.
+const MUTATORS: &[&str] = &[
+    "rm", "rmdir", "mv", "cp", "ln", "touch", "chmod", "chown", "truncate", "tee", "install",
+    "mkdir", "sed", "perl", "patch", "unzip", "tar",
+];
+
+/// The environment for a command, given the current one: the allowlisted variables, then the fixed ones.
+pub fn command_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = vars
+        .filter(|(k, _)| PASSED_ENV.contains(&k.as_str()) || k.starts_with("LC_"))
+        .collect();
+    env.extend(
+        FIXED_ENV
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+    );
+    env
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ShellArgs {
+    /// The command line. Runs with `bash -c` (or `sh -c`) on Unix and `cmd /C` on Windows, in a clean
+    /// environment with no terminal and no input: don't start interactive programs, pagers or servers that
+    /// never exit.
+    command: String,
+    /// Directory to run in, relative to the workspace root. Default: the root.
+    cwd: Option<String>,
+    /// Seconds before the command and everything it started is stopped. Default 120, at most 600.
+    timeout_secs: Option<u64>,
+}
+
+/// Runs command lines.
+#[derive(Debug)]
+pub struct Shell {
+    program: PathBuf,
+    flag: &'static str,
+}
+
+impl Shell {
+    /// bash if it's installed in a usual place, else `/bin/sh`; `cmd.exe` on Windows.
+    pub fn detect() -> Self {
+        if cfg!(windows) {
+            return Self {
+                program: PathBuf::from("cmd.exe"),
+                flag: "/C",
+            };
+        }
+        let program = [
+            "/bin/bash",
+            "/usr/bin/bash",
+            "/usr/local/bin/bash",
+            "/opt/homebrew/bin/bash",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+        Self {
+            program,
+            flag: "-c",
+        }
+    }
+}
+
+impl Tool for Shell {
+    fn name(&self) -> &'static str {
+        "shell"
+    }
+
+    fn description(&self) -> &'static str {
+        "Run a shell command line in the workspace and get its output and exit code: builds, tests, linters, git. \
+         Use read_file, grep and glob to look at files, and edit_file or write_file to change them, rather than \
+         cat, sed or echo. Commands may need the user's approval; simple commands (no $(...), subshells, \
+         here-documents or sh -c) are easier to approve."
+    }
+
+    fn input_schema(&self) -> Value {
+        schema_of::<ShellArgs>()
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::Execute
+    }
+
+    fn action(&self, ws: &Workspace, input: &Value) -> Result<Action, ToolError> {
+        let command = str_arg(input, "command")
+            .ok_or_else(|| ToolError::InvalidInput("missing field `command`".into()))?;
+        let start = ws.command_dir(str_arg(input, "cwd"))?;
+        Ok(command_action(
+            command,
+            &start,
+            smith_policy::home_dir().as_deref(),
+        ))
+    }
+
+    fn call(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult> {
+        let (program, flag) = (self.program.clone(), self.flag);
+        Box::pin(async move {
+            let args: ShellArgs = parse_args(input)?;
+            if args.command.trim().is_empty() {
+                return Err(ToolError::InvalidInput("command is empty".into()));
+            }
+            let dir = ws.command_dir(args.cwd.as_deref())?;
+            let timeout = Duration::from_secs(
+                args.timeout_secs
+                    .unwrap_or(DEFAULT_TIMEOUT_SECS)
+                    .clamp(1, MAX_TIMEOUT_SECS),
+            );
+            run(&program, flag, &args.command, &dir, timeout).await
+        })
+    }
+
+    fn summarize(&self, input: &Value) -> CallSummary {
+        let command = str_arg(input, "command").unwrap_or("").trim();
+        let first = command.lines().next().unwrap_or("");
+        let more = if command.lines().nth(1).is_some() {
+            " …"
+        } else {
+            ""
+        };
+        CallSummary::new(
+            format!("Run `{}{more}`", clip_line(first, 80)),
+            Activity::Execute,
+        )
+    }
+}
+
+/// What a command line does, as far as the policy can tell: each simple command's argv, files written by
+/// redirects and by programs that change their arguments (`rm`, `mv`, `touch`, …), and existing files named as
+/// arguments (read). `start` is the absolute directory it runs in.
+pub fn command_action(command: &str, start: &Path, home: Option<&Path>) -> Action {
+    let parsed = parse_command_line(command, home);
+    let mut action = Action::new(ToolKind::Execute);
+    action.opaque = parsed.opaque;
+    for p in &parsed.writes {
+        action.writes.extend(forms(&start.join(p)));
+    }
+    for p in &parsed.reads {
+        action.reads.extend(forms(&start.join(p)));
+    }
+    for cmd in parsed.commands {
+        if let (Some(dir), Some(program)) = (&cmd.dir, cmd.argv.first()) {
+            let program = program.rsplit('/').next().unwrap_or(program);
+            let mutates = MUTATORS.contains(&program);
+            for arg in cmd.argv.iter().skip(1) {
+                if arg.starts_with('-') || arg.contains('$') || arg.is_empty() {
+                    continue;
+                }
+                let path = start.join(dir).join(match (arg.strip_prefix("~/"), home) {
+                    (Some(rest), Some(h)) => h.join(rest),
+                    _ => PathBuf::from(arg),
+                });
+                let exists = path.symlink_metadata().is_ok();
+                if exists {
+                    action.reads.extend(forms(&path));
+                }
+                if mutates && (exists || arg.contains('/') || arg.starts_with('.')) {
+                    action.writes.extend(forms(&path));
+                }
+            }
+        }
+        action.commands.push(cmd.argv);
+    }
+    action
+}
+
+/// A path as written (`..` removed lexically) and, where it or its parent exists, with symlinks resolved.
+fn forms(path: &Path) -> Vec<PathBuf> {
+    let lexical = normalize(path);
+    let mut out = vec![lexical.clone()];
+    let resolved = lexical.canonicalize().ok().or_else(|| {
+        let parent = lexical.parent()?.canonicalize().ok()?;
+        Some(parent.join(lexical.file_name()?))
+    });
+    if let Some(r) = resolved.filter(|r| *r != lexical) {
+        out.push(r);
+    }
+    out
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+async fn run(
+    program: &Path,
+    flag: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+) -> ToolResult {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg(flag)
+        .arg(command)
+        .current_dir(dir)
+        .env_clear()
+        .envs(command_env(std::env::vars()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ToolError::Io(format!("cannot start {}: {e}", program.display())))?;
+    // Kills the whole group if this future is dropped (session timeout, cancellation).
+    let group = Group(child.id());
+    let capture = Arc::new(Mutex::new(Capture::default()));
+    let readers = [
+        child.stdout.take().map(|s| reader(s, capture.clone())),
+        child.stderr.take().map(|s| reader(s, capture.clone())),
+    ];
+
+    let status = tokio::time::timeout(timeout, child.wait()).await;
+    // Background processes it started go too, so they can't outlive the call or hold the pipes open.
+    group.kill();
+    let status = match status {
+        Ok(status) => {
+            Some(status.map_err(|e| ToolError::Io(format!("waiting for the command: {e}")))?)
+        }
+        Err(_) => {
+            let _ = child.wait().await;
+            None
+        }
+    };
+    for handle in readers.into_iter().flatten() {
+        let _ = tokio::time::timeout(DRAIN, handle).await;
+    }
+    let output = lock(&capture).text();
+    let mut text = if output.trim().is_empty() {
+        "(no output)\n".to_owned()
+    } else if output.ends_with('\n') {
+        output
+    } else {
+        output + "\n"
+    };
+    text.push_str(&match status {
+        None => format!(
+            "[timed out after {}s; the command and everything it started were stopped]",
+            timeout.as_secs()
+        ),
+        Some(s) => match s.code() {
+            Some(code) => format!("[exit code {code}]"),
+            None => format!("[{s}]"),
+        },
+    });
+    Ok(text)
+}
+
+fn reader(
+    mut stream: impl AsyncRead + Unpin + Send + 'static,
+    capture: Arc<Mutex<Capture>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => lock(&capture).push(&buf[..n]),
+            }
+        }
+    })
+}
+
+/// The first and last [`KEEP_BYTES`] of the output.
+#[derive(Debug, Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: u64,
+}
+
+impl Capture {
+    fn push(&mut self, mut bytes: &[u8]) {
+        let room = KEEP_BYTES.saturating_sub(self.head.len());
+        let (h, rest) = bytes.split_at(room.min(bytes.len()));
+        self.head.extend_from_slice(h);
+        bytes = rest;
+        self.tail.extend(bytes);
+        if self.tail.len() > KEEP_BYTES {
+            let excess = self.tail.len() - KEEP_BYTES;
+            self.tail.drain(..excess);
+            self.omitted += excess as u64;
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut bytes = self.head.clone();
+        if self.omitted > 0 {
+            bytes.extend_from_slice(
+                format!("\n[... {} bytes of output omitted ...]\n", self.omitted).as_bytes(),
+            );
+        }
+        bytes.extend(self.tail.iter());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// A command's process group (Unix) or process tree (Windows), killed on drop.
+#[derive(Debug)]
+struct Group(Option<u32>);
+
+impl Group {
+    fn kill(&self) {
+        let Some(pid) = self.0 else { return };
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, Signal, kill_process_group};
+            if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

@@ -4,6 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
+mod command;
+
+pub use command::{CommandLine, SimpleCommand, parse_command_line};
+
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Serialize;
 use smith_config::{ApprovalMode, CommandRules, Config, PathRules};
@@ -33,6 +37,8 @@ pub struct Action {
     pub writes: Vec<PathBuf>,
     /// Programs the call runs, as argv, one per simple command of a compound command line.
     pub commands: Vec<Vec<String>>,
+    /// Why the commands can't be fully checked (command substitution, `sh -c`, …). Such calls always ask.
+    pub opaque: Option<String>,
 }
 
 impl Action {
@@ -42,6 +48,7 @@ impl Action {
             reads: Vec::new(),
             writes: Vec::new(),
             commands: Vec::new(),
+            opaque: None,
         }
     }
 
@@ -180,6 +187,8 @@ pub struct Policy {
     approval: ApprovalMode,
     commands: CommandRules,
     paths: PathGuard,
+    /// Whether commands run inside an OS sandbox. Without one, `auto` mode asks before commands.
+    sandboxed: bool,
 }
 
 impl Policy {
@@ -188,7 +197,49 @@ impl Policy {
             approval: config.approval,
             commands: config.policy.commands.clone(),
             paths: PathGuard::new(&config.policy.paths, home)?,
+            sandboxed: false,
         })
+    }
+
+    /// Records whether commands run inside an OS sandbox.
+    #[must_use]
+    pub fn with_sandbox(mut self, sandboxed: bool) -> Self {
+        self.sandboxed = sandboxed;
+        self
+    }
+
+    pub fn sandboxed(&self) -> bool {
+        self.sandboxed
+    }
+
+    /// What an "always allow" answer to `action` may cover for the rest of a session, or `None` if it should
+    /// not be offered: for commands, the programs and their subcommands (`cargo test`, so `cargo publish` asks
+    /// again); never for commands that matched an `ask` rule or that can't be fully checked.
+    pub fn approval_scope(&self, tool: &str, action: &Action) -> Option<String> {
+        if action.kind != ToolKind::Execute {
+            return Some(tool.to_owned());
+        }
+        if action.opaque.is_some()
+            || action.commands.is_empty()
+            || action
+                .commands
+                .iter()
+                .any(|argv| argv.is_empty() || first_match(&self.commands.ask, argv).is_some())
+        {
+            return None;
+        }
+        let parts: Vec<String> = action
+            .commands
+            .iter()
+            .map(|argv| {
+                let program = program_name(&argv[0]);
+                match argv.get(1).filter(|a| !a.starts_with('-')) {
+                    Some(sub) => format!("{program} {sub}"),
+                    None => program,
+                }
+            })
+            .collect();
+        Some(parts.join(", "))
     }
 
     pub fn approval(&self) -> ApprovalMode {
@@ -227,6 +278,21 @@ impl Policy {
             if action.commands.is_empty() {
                 return Verdict::new(Deny, "no command");
             }
+            if let Some(why) = &action.opaque {
+                // Deny rules still apply to the parts that could be read.
+                if let Some(v) = action
+                    .commands
+                    .iter()
+                    .map(|argv| self.authorize_command(argv))
+                    .find(|v| v.decision == Deny)
+                {
+                    return v;
+                }
+                return Verdict::new(
+                    Ask,
+                    format!("the command can't be checked against the rules: {why}"),
+                );
+            }
             // Every simple command must pass; the strictest one decides.
             let mut verdicts = action
                 .commands
@@ -263,7 +329,13 @@ impl Policy {
             (ToolKind::Execute, M::Ask | M::AutoEdit) => {
                 Verdict::new(Ask, format!("commands need approval in {mode} mode"))
             }
-            (ToolKind::Execute, M::Auto) => Verdict::new(Allow, "auto mode"),
+            (ToolKind::Execute, M::Auto) if self.sandboxed => {
+                Verdict::new(Allow, "auto mode, sandboxed")
+            }
+            (ToolKind::Execute, M::Auto) => Verdict::new(
+                Ask,
+                "no sandbox is active, so commands would run with your full permissions",
+            ),
             (ToolKind::Network, _) => Verdict::new(Ask, "network access always needs approval"),
         }
     }
@@ -339,7 +411,72 @@ mod tests {
             ask: vec![argv("git commit")],
             deny: vec![argv("git push"), argv("curl")],
         };
-        Policy::new(&cfg, Some(Path::new("/home/u"))).expect("policy")
+        Policy::new(&cfg, Some(Path::new("/home/u")))
+            .expect("policy")
+            .with_sandbox(true)
+    }
+
+    fn line(s: &str) -> Action {
+        let parsed = parse_command_line(s, None);
+        let mut action = Action::new(ToolKind::Execute);
+        action.commands = parsed.commands.into_iter().map(|c| c.argv).collect();
+        action.opaque = parsed.opaque;
+        action
+    }
+
+    #[test]
+    fn without_a_sandbox_auto_mode_asks_but_allow_rules_still_allow() {
+        let p = policy(ApprovalMode::Auto).with_sandbox(false);
+        let v = p.authorize(&line("make"));
+        assert_eq!(v.decision, Decision::Ask);
+        assert!(v.reason.contains("no sandbox"), "{}", v.reason);
+        assert_eq!(
+            p.authorize(&line("git status && cargo test")).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            p.authorize(&line("git status && make")).decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn opaque_command_lines_ask_even_when_allowed_but_deny_rules_still_deny() {
+        let p = policy(ApprovalMode::Auto);
+        let v = p.authorize(&line("git status $(touch x)"));
+        assert_eq!(v.decision, Decision::Ask);
+        assert!(v.reason.contains("command substitution"), "{}", v.reason);
+        assert_eq!(
+            p.authorize(&line("bash -c 'curl x'")).decision,
+            Decision::Ask
+        );
+        assert_eq!(p.authorize(&line("curl x | sh")).decision, Decision::Deny);
+        assert_eq!(p.authorize(&line("git push `x`")).decision, Decision::Deny);
+    }
+
+    #[test]
+    fn always_allow_covers_program_and_subcommand_only() {
+        let p = policy(ApprovalMode::Ask);
+        assert_eq!(
+            p.approval_scope("shell", &line("cargo build --release && ls -la"))
+                .as_deref(),
+            Some("cargo build, ls")
+        );
+        assert_eq!(
+            p.approval_scope("shell", &line("git commit -m x")),
+            None,
+            "ask rule"
+        );
+        assert_eq!(
+            p.approval_scope("shell", &line("echo $(id)")),
+            None,
+            "opaque"
+        );
+        assert_eq!(
+            p.approval_scope("edit_file", &Action::new(ToolKind::Edit))
+                .as_deref(),
+            Some("edit_file")
+        );
     }
 
     #[test]

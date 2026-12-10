@@ -1,5 +1,4 @@
-//! Built-in tools: `read_file`, `glob`, `grep`, and the editing tools `write_file` and `edit_file`.
-//! Shell arrives later in Phase 3, behind the sandbox.
+//! Built-in tools: `read_file`, `glob`, `grep`, the editing tools `write_file` and `edit_file`, and `shell`.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -15,12 +14,14 @@ mod checkpoint;
 mod edit;
 mod read;
 mod search;
+mod shell;
 mod workspace;
 
 pub use checkpoint::{Checkpoint, CheckpointStore, Entry, Manifest, Undone};
 pub use edit::{EditFile, WriteFile};
 pub use read::ReadFile;
 pub use search::{GlobTool, GrepTool};
+pub use shell::{Shell, command_action, command_env};
 pub use workspace::{MAX_FILE_BYTES, Workspace};
 
 /// Errors are returned to the model as the tool result, so their text should help it recover.
@@ -114,11 +115,13 @@ pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(ReadFile), Arc::new(GlobTool), Arc::new(GrepTool)]
 }
 
-/// The read tools plus the editing tools. Whether edits run, ask or are refused is up to the approval mode.
+/// The read tools, the editing tools and `shell`. Whether edits and commands run, ask or are refused is up to
+/// the policy.
 pub fn default_tools() -> Vec<Arc<dyn Tool>> {
     let mut tools = read_only_tools();
     tools.push(Arc::new(WriteFile));
     tools.push(Arc::new(EditFile));
+    tools.push(Arc::new(Shell::detect()));
     tools
 }
 
