@@ -409,7 +409,7 @@ fn first_match<'a>(rules: &'a [Vec<String>], argv: &[String]) -> Option<&'a Vec<
 pub fn home_dir() -> Option<PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let home = PathBuf::from(std::env::var_os(var).filter(|v| !v.is_empty())?);
-    Some(home.canonicalize().unwrap_or(home))
+    Some(dunce::canonicalize(&home).unwrap_or(home))
 }
 
 #[cfg(test)]

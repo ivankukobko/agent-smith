@@ -159,7 +159,7 @@ impl LoadedConfig {
 
 /// Finds the nearest ancestor of `cwd` (inclusive) that has `.agent-smith/config.toml`.
 pub fn find_project(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
-    let start = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let start = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     start.ancestors().find_map(|dir| {
         let file = dir.join(PROJECT_DIR).join(CONFIG_FILE);
         file.is_file().then(|| (dir.to_owned(), file))

@@ -239,7 +239,8 @@ async fn exec_warns_when_the_workspace_is_the_home_directory() {
                 .current_dir(cwd)
                 .env("AGENT_SMITH_STATE_DIR", user.join("state"))
                 .env("AGENT_SMITH_CONFIG_DIR", user)
-                .env("HOME", home)
+                .env("HOME", &home)
+                .env("USERPROFILE", home) // the home directory on Windows
                 .env_remove("AGENT_SMITH_MODEL")
                 .env_remove("AGENT_SMITH_APPROVAL")
                 .output()
@@ -403,15 +404,13 @@ async fn commands_run_when_a_rule_allows_them_and_are_refused_otherwise() {
 async fn mcp_server_tools_run_sandboxed_and_audited() {
     // Outside the temp dir, which the sandbox lets commands read and write.
     let secrets = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
-    let secrets_dir = secrets.path().canonicalize().expect("canonical");
+    let secrets_dir = dunce::canonicalize(secrets.path()).expect("canonical");
     let key = secrets_dir.join("id_test");
     fs::write(&key, "PRIVATE-MCP-KEY-7c1e").expect("write");
     // A copy in the temp dir, which the sandbox can always read (Landlock rules don't attach to files on some
     // shared filesystems, such as Docker Desktop's mounts of macOS folders).
     let scripts = tempfile::tempdir().expect("tempdir");
-    let script = scripts
-        .path()
-        .canonicalize()
+    let script = dunce::canonicalize(scripts.path())
         .expect("canonical")
         .join("fake-server.sh");
     fs::copy(

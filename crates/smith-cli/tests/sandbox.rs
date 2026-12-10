@@ -50,7 +50,7 @@ trait CanonicalizeOrCreate {
 impl CanonicalizeOrCreate for PathBuf {
     fn canonicalize_or_create(self) -> PathBuf {
         fs::create_dir_all(&self).expect("mkdir");
-        self.canonicalize().expect("canonical")
+        dunce::canonicalize(&self).expect("canonical")
     }
 }
 

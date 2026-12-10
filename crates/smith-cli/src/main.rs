@@ -386,7 +386,7 @@ fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<
 
 fn audit(out: &mut impl Write, opts: &LoadOptions, lines: usize, json: bool) -> Result<()> {
     let root = smith_core::find_workspace_root(&opts.cwd);
-    let root = root.canonicalize().unwrap_or(root);
+    let root = dunce::canonicalize(&root).unwrap_or(root);
     let Some(state) = setup::state_dir() else {
         bail!("no state directory: set HOME or AGENT_SMITH_STATE_DIR");
     };

@@ -24,7 +24,7 @@ fn fixture() -> Fx {
     fs::create_dir_all(root.join(".git/hooks")).expect("mkdir");
     fs::write(root.join(".env"), "KEY=1\n").expect("write");
     fs::write(root.join("sub/a.txt"), "a\n").expect("write");
-    let root = root.canonicalize().expect("canonical");
+    let root = dunce::canonicalize(&root).expect("canonical");
     let guard = PathGuard::new(&PathRules::default(), None).expect("guard");
     let ws = Arc::new(Workspace::open(&root, guard).expect("workspace"));
     Fx {

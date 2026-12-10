@@ -29,7 +29,7 @@ impl Fx {
         put(&root, ".git/config", "[core]\n");
         put(&root, ".env", "KEY=1\n");
         put(tmp.path(), "outside/target.txt", "outside\n");
-        let root = root.canonicalize().expect("canonical");
+        let root = dunce::canonicalize(&root).expect("canonical");
         let state = tmp.path().join("state");
         let guard = PathGuard::new(&PathRules::default(), None).expect("guard");
         let ws = Workspace::open(&root, guard)

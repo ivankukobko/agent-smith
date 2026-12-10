@@ -138,7 +138,7 @@ impl Approver for DenyApprovals {
 /// The directory the agent works in: the nearest ancestor of `cwd` with `.agent-smith/config.toml`, else the
 /// nearest with `.git`, else `cwd` itself.
 pub fn find_workspace_root(cwd: &Path) -> PathBuf {
-    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let cwd = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     if let Some((root, _)) = smith_config::find_project(&cwd) {
         return root;
     }

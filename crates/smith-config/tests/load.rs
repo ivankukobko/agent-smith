@@ -19,7 +19,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path().canonicalize().expect("canonical tmp");
+        let root = dunce::canonicalize(tmp.path()).expect("canonical tmp");
         let f = Fixture {
             system: root.join("etc/config.toml"),
             user_dir: root.join("user"),

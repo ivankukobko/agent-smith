@@ -95,7 +95,7 @@ impl SessionFactory for Factory {
 
 fn workspace() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().canonicalize().expect("canonicalize");
+    let root = dunce::canonicalize(tmp.path()).expect("canonicalize");
     fs::write(root.join("README.md"), "The answer is 42.\n").expect("write");
     (tmp, root)
 }

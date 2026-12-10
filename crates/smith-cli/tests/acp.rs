@@ -72,7 +72,7 @@ async fn acp_session_over_stdio() {
         ),
     )
     .expect("write");
-    let work: PathBuf = work.canonicalize().expect("canonicalize");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
 
     let run = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_smith"))

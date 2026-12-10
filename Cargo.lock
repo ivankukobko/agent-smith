@@ -2139,6 +2139,7 @@ version = "0.0.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "dunce",
  "futures-util",
  "serde_json",
  "smith-config",
@@ -2156,6 +2157,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "dunce",
  "serde_json",
  "smith-acp",
  "smith-config",
@@ -2175,6 +2177,7 @@ dependencies = [
 name = "smith-config"
 version = "0.0.1"
 dependencies = [
+ "dunce",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -2188,6 +2191,7 @@ dependencies = [
 name = "smith-core"
 version = "0.0.1"
 dependencies = [
+ "dunce",
  "futures-util",
  "serde",
  "serde_json",
@@ -2222,6 +2226,7 @@ dependencies = [
 name = "smith-policy"
 version = "0.0.1"
 dependencies = [
+ "dunce",
  "globset",
  "serde",
  "smith-config",
@@ -2247,6 +2252,7 @@ dependencies = [
 name = "smith-sandbox"
 version = "0.0.1"
 dependencies = [
+ "dunce",
  "landlock",
  "libc",
  "seccompiler",
@@ -2268,6 +2274,7 @@ name = "smith-tools"
 version = "0.0.1"
 dependencies = [
  "cap-std",
+ "dunce",
  "futures-util",
  "globset",
  "ignore",

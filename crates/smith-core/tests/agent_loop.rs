@@ -564,7 +564,7 @@ fn system_prompt_includes_agents_md() {
 #[test]
 fn workspace_root_prefers_project_then_git() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().canonicalize().expect("canon");
+    let root = dunce::canonicalize(tmp.path()).expect("canon");
     let deep = root.join("a/b/c");
     fs::create_dir_all(&deep).expect("mkdir");
     assert_eq!(smith_core::find_workspace_root(&deep), deep);

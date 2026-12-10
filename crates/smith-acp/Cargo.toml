@@ -16,6 +16,7 @@ smith-tools.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+dunce.workspace = true
 smith-config.workspace = true
 smith-policy.workspace = true
 smith-providers.workspace = true

@@ -111,7 +111,7 @@ impl Spec {
         writable.extend(extra_writable.iter().cloned());
         let mut writable: Vec<PathBuf> = writable
             .into_iter()
-            .filter_map(|p| p.canonicalize().ok())
+            .filter_map(|p| dunce::canonicalize(p).ok())
             .collect();
         writable.sort();
         writable.dedup();

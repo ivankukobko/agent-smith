@@ -36,7 +36,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn open(root: &Path, guard: PathGuard) -> io::Result<Self> {
-        let root = root.canonicalize()?;
+        let root = dunce::canonicalize(root)?;
         let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
         Ok(Self {
             root,
@@ -475,13 +475,10 @@ impl Workspace {
     /// A directory to walk, checked to be inside the workspace after resolving symlinks.
     pub fn walk_base(&self, rel: &Path) -> Result<PathBuf, ToolError> {
         let shown = Self::display(rel);
-        let abs = self
-            .absolute(rel)
-            .canonicalize()
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => ToolError::NotFound(shown.clone()),
-                _ => ToolError::Io(format!("{shown}: {e}")),
-            })?;
+        let abs = dunce::canonicalize(self.absolute(rel)).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ToolError::NotFound(shown.clone()),
+            _ => ToolError::Io(format!("{shown}: {e}")),
+        })?;
         if !abs.starts_with(&self.root) {
             return Err(outside(&shown));
         }

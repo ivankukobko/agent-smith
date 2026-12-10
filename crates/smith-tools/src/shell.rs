@@ -289,8 +289,8 @@ pub fn command_action(command: &str, start: &Path, home: Option<&Path>) -> Actio
 fn forms(path: &Path) -> Vec<PathBuf> {
     let lexical = normalize(path);
     let mut out = vec![lexical.clone()];
-    let resolved = lexical.canonicalize().ok().or_else(|| {
-        let parent = lexical.parent()?.canonicalize().ok()?;
+    let resolved = dunce::canonicalize(&lexical).ok().or_else(|| {
+        let parent = dunce::canonicalize(lexical.parent()?).ok()?;
         Some(parent.join(lexical.file_name()?))
     });
     if let Some(r) = resolved.filter(|r| *r != lexical) {
