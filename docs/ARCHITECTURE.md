@@ -221,6 +221,8 @@ Rules that hold the shape together:
       lists them in the popup and `/help` (never over a built-in name) and labels the prompt with what was typed,
       so `/rewind` brings the command back; `smith exec "/name args"` and ACP expand them too, and ACP
       advertises them. A command only makes a prompt: everything it leads to goes through the policy.
+      `/init` (write or update `AGENTS.md`) and `/review` (review uncommitted changes or a named target,
+      without editing) ship as `builtin_commands`, replaced by a file of the same name.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

@@ -371,6 +371,7 @@ async fn worker(
                             .strip_prefix('/')
                             .and_then(|r| r.split_whitespace().next())
                             .and_then(|name| commands.get(name))
+                            .filter(|c| c.source != smith_core::CommandSource::Builtin)
                         {
                             let _ = out.send(Report::Note(format!(
                                 "/{}: the prompt from {}",

@@ -6,6 +6,8 @@
 //! `description` and `argument-hint`. In the body, `$ARGUMENTS` is everything typed after the name and `$1` to
 //! `$9` the separate arguments (quotes group words); a body with neither gets the arguments appended.
 //!
+//! `/init` and `/review` are built in ([`builtin_commands`]); a file of the same name replaces them.
+//!
 //! A command only produces a prompt: what the model does with it goes through the policy like anything else.
 //! A project's commands come with its files, so they are as trustworthy as its AGENTS.md; frontends say which
 //! commands are the project's.
@@ -26,6 +28,8 @@ const MAX_COMMANDS: usize = 200;
 pub enum CommandSource {
     Project,
     User,
+    /// Shipped with smith (`/init`, `/review`); a file of the same name replaces it.
+    Builtin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -144,6 +148,11 @@ pub fn load_commands(workspace: &Path, user_dir: Option<&Path>) -> Commands {
     if let Some(dir) = user_dir {
         read_dir(dir, CommandSource::User, &mut found);
     }
+    let builtin = builtin_commands()
+        .into_iter()
+        .filter(|b| found.get(&b.name).is_none())
+        .collect::<Vec<_>>();
+    found.commands.extend(builtin);
     let mut project = Commands::default();
     read_dir(
         &workspace.join(PROJECT_COMMANDS_DIR),
@@ -156,6 +165,68 @@ pub fn load_commands(workspace: &Path, user_dir: Option<&Path>) -> Commands {
     found.commands.sort_by(|a, b| a.name.cmp(&b.name));
     found
 }
+
+/// The commands shipped with smith.
+pub fn builtin_commands() -> Vec<CustomCommand> {
+    let command = |name: &str, description: &str, hint: &str, template: &str| CustomCommand {
+        name: name.into(),
+        description: description.into(),
+        argument_hint: Some(hint.into()),
+        template: template.trim().into(),
+        source: CommandSource::Builtin,
+        path: PathBuf::new(),
+    };
+    vec![
+        command(
+            "init",
+            "write or update AGENTS.md for this project",
+            "[what to focus on]",
+            INIT_PROMPT,
+        ),
+        command(
+            "review",
+            "review the uncommitted changes, or a file, commit or branch",
+            "[file, commit or range]",
+            REVIEW_PROMPT,
+        ),
+    ]
+}
+
+const INIT_PROMPT: &str = r"
+Write or update AGENTS.md at the root of this repository: the instructions an AI coding agent (or a new
+contributor) needs to work here.
+
+First look around: the README and other docs, the build files (Cargo.toml, package.json, pyproject.toml, go.mod,
+Makefile, …), the CI workflows, and how the source is laid out. If AGENTS.md exists, read it and improve it instead
+of starting over, keeping what is still right.
+
+Cover, briefly and concretely:
+- what the project is, in two or three sentences;
+- how to build, run, test (including running a single test) and lint it, with the exact commands;
+- how the code is organized: the main directories and what lives where;
+- conventions that the code doesn't make obvious: style, naming, error handling, how tests are written, commit
+  messages;
+- what to be careful with: generated files, secrets, slow or destructive commands.
+
+Write only what you checked in the repository; don't guess commands. Keep it under about 150 lines.
+";
+
+const REVIEW_PROMPT: &str = r"
+Review code changes and report the problems you find. Don't edit any files.
+
+What to review: if this message ends with a file, a commit, a branch or a range (such as main..HEAD), review that.
+Otherwise review the uncommitted changes: run `git status`, `git diff` and `git diff --staged`, and read new
+untracked files.
+
+Read enough of the surrounding code to judge each change. Look for, most important first:
+1. bugs: wrong logic, missed edge cases, error handling, races, leaks;
+2. security: injection, leaked secrets, unchecked input, permissions;
+3. missing or wrong tests for the changed behavior;
+4. clarity and maintainability, only where it really matters.
+
+Report each finding with its `path:line`, its severity (high, medium or low), what is wrong and how to fix it, most
+severe first. Skip style nits a formatter would fix. If you find nothing worth fixing, say so plainly.
+";
 
 fn read_dir(dir: &Path, source: CommandSource, found: &mut Commands) {
     let mut files = Vec::new();
@@ -353,9 +424,17 @@ mod tests {
 
         let found = load_commands(&root, Some(&user));
         let names: Vec<&str> = found.commands.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["git:commit", "review"]);
+        assert_eq!(names, ["git:commit", "init", "review"]);
+        assert_eq!(
+            found.get("init").expect("init").source,
+            CommandSource::Builtin
+        );
         let review = found.get("review").expect("review");
-        assert_eq!(review.source, CommandSource::Project, "the project's wins");
+        assert_eq!(
+            review.source,
+            CommandSource::Project,
+            "the project's wins, over the built-in too"
+        );
         assert_eq!(review.description, "Review against our checklist");
         assert_eq!(review.argument_hint.as_deref(), Some("<file>"));
         assert_eq!(
@@ -369,5 +448,24 @@ mod tests {
         );
         assert_eq!(found.expand("/unknown x"), None);
         assert_eq!(found.expand("plain text"), None);
+    }
+}
+
+#[cfg(test)]
+mod builtin_tests {
+    use super::*;
+
+    #[test]
+    fn built_in_commands_take_what_follows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let found = load_commands(tmp.path(), None);
+        let review = found.expand("/review main..HEAD").expect("review");
+        assert!(review.starts_with("Review code changes"));
+        assert!(
+            review.ends_with("say so plainly.\n\nmain..HEAD"),
+            "{review}"
+        );
+        let init = found.expand("/init").expect("init");
+        assert!(init.ends_with("about 150 lines."), "{init}");
     }
 }

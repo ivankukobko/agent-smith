@@ -1469,6 +1469,7 @@ fn custom_detail(c: &smith_core::CustomCommand) -> String {
     let whose = match c.source {
         smith_core::CommandSource::Project => "project",
         smith_core::CommandSource::User => "yours",
+        smith_core::CommandSource::Builtin => "built in",
     };
     match &c.argument_hint {
         Some(hint) => format!("{} · {whose} · /{} {hint}", c.description, c.name),

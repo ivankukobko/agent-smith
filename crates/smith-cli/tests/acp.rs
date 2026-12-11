@@ -159,7 +159,9 @@ async fn acp_session_over_stdio() {
             offered,
             [
                 ("goal", "what to achieve [--until \"<command>\"]"),
-                ("explain", "<file>")
+                ("explain", "<file>"),
+                ("init", "[what to focus on]"),
+                ("review", "[file, commit or range]"),
             ],
             "/goal and the project's commands are offered to the editor"
         );

@@ -202,18 +202,23 @@ arguments (quotes group words); without them, what you type is added at the end.
 
 ```markdown
 ---
-description: Review a file against our checklist
+description: Check a file against our checklist
 argument-hint: <file>
 ---
-Review $1 against CHECKLIST.md. List problems by severity; don't edit anything.
+Check $1 against CHECKLIST.md. List problems by severity; don't edit anything.
 ```
 
-`/review src/main.rs` then sends that prompt. Commands show in the `/` popup (with "project" or "yours") and in
-`/help`, and new files appear without restarting. A project's command wins over yours of the same name; a file
-named like a built-in command is skipped with a notice. They work in `smith exec "/review src/main.rs"` (also
-with `--goal`) and in editors over ACP. A command is only a
-prompt: what the agent does with it is approved like anything else, and a project's commands deserve the same
-trust as its `AGENTS.md`.
+Saved as `checklist.md`, `/checklist src/main.rs` sends that prompt. Commands show in the `/` popup (marked
+"project", "yours" or "built in") and in `/help`, and new files appear without restarting. A project's command wins
+over yours of the same name; a file named like one of the app's own commands (`/model`, `/goal`, …) is skipped with
+a notice. They work in `smith exec "/checklist src/main.rs"` (also with `--goal`) and in editors over ACP. A
+command is only a prompt: what the agent does with it is approved like anything else, and a project's commands
+deserve the same trust as its `AGENTS.md`.
+
+Two come built in, and a file of the same name replaces them: **`/init`** writes an `AGENTS.md` for the project
+from what the agent finds in it (or improves the one there), and **`/review`** reviews your uncommitted changes, or
+the file, commit or range you name (`/review main..HEAD`), reporting problems by severity without editing
+anything.
 
 **The side panel** (F2 or `/panel`, in windows at least 100 columns wide) starts with the model's to-do list
 when it keeps one for multi-step work (▶ in progress, ○ to do, ✓ done; with the panel hidden, the status line
