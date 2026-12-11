@@ -380,6 +380,24 @@ async fn run_in_editor(
 /// Starts editor-terminal commands with a clean environment.
 const ENV_PROGRAM: &str = "/usr/bin/env";
 
+/// The raw command line for `cmd.exe /C <command>`, so quotes in the command reach cmd as written.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cmd_exe_line(program: &Path, args: &[std::ffi::OsString]) -> Option<std::ffi::OsString> {
+    let is_cmd = program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe") || n.eq_ignore_ascii_case("cmd"));
+    match args {
+        [flag, command] if is_cmd && flag == "/C" => {
+            let mut line = std::ffi::OsString::from("/S /C \"");
+            line.push(command);
+            line.push("\"");
+            Some(line)
+        }
+        _ => None,
+    }
+}
+
 async fn run(
     program: &Path,
     args: &[std::ffi::OsString],
@@ -387,8 +405,20 @@ async fn run(
     timeout: Duration,
 ) -> ToolResult {
     let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .current_dir(dir)
+    // cmd.exe doesn't understand the C runtime's argument quoting (`"a b"` arrives as `\"a b\"`), so it gets
+    // the command line as written: `/S /C "<command>"`, where /S strips exactly the outer quotes.
+    #[cfg(windows)]
+    match cmd_exe_line(program, args) {
+        Some(line) => {
+            cmd.raw_arg(line);
+        }
+        None => {
+            cmd.args(args);
+        }
+    }
+    #[cfg(not(windows))]
+    cmd.args(args);
+    cmd.current_dir(dir)
         .env_clear()
         .envs(command_env(std::env::vars()))
         .stdin(Stdio::null())
@@ -535,4 +565,22 @@ impl Drop for Group {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod cmd_exe_tests {
+    use super::*;
+
+    #[test]
+    fn cmd_exe_gets_the_command_line_as_written() {
+        let args = [
+            std::ffi::OsString::from("/C"),
+            "echo hi> \"a b.txt\"".into(),
+        ];
+        assert_eq!(
+            cmd_exe_line(Path::new("cmd.exe"), &args),
+            Some("/S /C \"echo hi> \"a b.txt\"\"".into())
+        );
+        assert_eq!(cmd_exe_line(Path::new("/bin/bash"), &args), None);
+    }
 }
