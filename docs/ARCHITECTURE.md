@@ -67,19 +67,19 @@ Rules that hold the shape together:
   Verified live against Ollama (`qwen3.5:9b-mlx`), which surfaced two fixes: reasoning streamed in
   `delta.reasoning` / `reasoning_content` is now decoded (shown to frontends, not sent back), and a response with
   neither an answer nor a tool call gets one "answer now" nudge before the prompt ends.
-  Known gaps, carried forward: reasoning isn't round-tripped to the model (Anthropic extended thinking isn't
-  requested); cost is tracked only for models with prices in config (no built-in price table); the replay
-  fixtures are hand-written from the documented wire formats, not yet recorded from live APIs; no OpenAI
-  Responses API (Chat Completions only).
+  The gaps it left are closed (Phase 6): reasoning goes back to the model, prices are built in for current
+  Claude models and `gpt-5.2`, the OpenAI Responses API is there, and Chat Completions and Responses replays are
+  recorded from LM Studio. The Anthropic, OpenAI and Gemini replays are still written from the documented wire
+  formats: recording them means paying for the calls.
 - **Phase 2 — ACP:** `smith acp`, permission requests over ACP. *(done)*
   Stable ACP v1 via the official `agent-client-protocol` crate (5.x). Each prompt runs in a task off the dispatch
   loop; cancellation is cooperative (the core's `CancellationToken`), records results for interrupted tool calls
   and a "cancelled" note, so the session continues with a valid history. Tool calls carry a title, kind and
   locations (`Tool::summarize`). Verified end to end with CodeCompanion's ACP client (headless Neovim) against
   Ollama, and in CI by driving `smith acp` over pipes and by an in-process client.
-  Known gaps, carried forward: MCP servers sent by the client are ignored with a notice (Phase 4); no
-  `session/load`/resume, modes or model selection; no images; the client's `fs/*` and `terminal/*` capabilities
-  aren't used yet (they matter once the agent edits and runs commands, Phase 3); not yet tried in Zed itself.
+  The gaps it left were closed later: the client's MCP servers (Phase 4.3), its `fs/*` and `terminal/*` (Phase
+  3.4), images (below), saved sessions with `session/list`/`load`/`resume`/`delete` (Phase 5.5), and the mode,
+  model and effort as config options (Phase 6). Used in Zed.
   Found along the way: the ACP crates turn on serde_json's `preserve_order` for the whole build, so nothing may
   rely on sorted JSON keys (the stuck detector now canonicalizes); and the largest practical limit for local
   models is the context window.
@@ -95,8 +95,8 @@ Rules that hold the shape together:
   message, with the instructions as the system prompt and no tools (small models otherwise summarize the
   instructions), its oldest part cut if it won't fit; the summary replaces the history, the latest `todo_write`
   call and result are kept, and prompt marks are dropped. `[compaction] auto` runs it before a prompt that would
-  fill `at_percent` of the window: by default for models not on a loopback address. Later: asking Ollama for the
-  window (`/api/ps`) instead of configuring it.
+  fill `at_percent` of the window: by default for models not on a loopback address. The window a local server
+  actually runs the model with (LM Studio's API, Ollama's `/api/ps`) is read before each prompt (Phase 5.17).
   *(done)* Images: `ContentBlock::Image` (base64, PNG/JPEG/GIF/WebP sniffed from the bytes, ≤ 3.75 MB) goes to
   Anthropic as a base64 source and to OpenAI-compatible servers as a `data:` URL content part;
   `Session::run_with_images` sends them before the prompt's text. The TUI attaches `@image` mentions and
@@ -132,8 +132,11 @@ Rules that hold the shape together:
      `.agent-smith`, reads of denied globs as regexes, network, and access to other processes). With a backend,
      `auto` mode runs commands without asking. `smith sandbox` shows the spec; `smith sandbox run -- …` runs a
      line in it. Adversarial suite in `crates/smith-cli/tests/sandbox.rs` (`SMITH_REQUIRE_SANDBOX=1` in CI).
-     Later: resource limits (rlimits/cgroups), a Landlock way to protect `.git/hooks` (e.g. a mount namespace
-     where available), the container backend.
+     Since: rlimits for sandboxed commands and MCP servers (`[sandbox.limits]`: processes, file size, memory on
+     Linux, CPU time); on Linux, where Landlock can't deny inside a writable root, `smith_sandbox::Guard`
+     snapshots `.git/hooks`, `.git/config` and `.agent-smith` before each command and puts back what it changed;
+     `mode = "container"` for smith running inside a container. Still open: cgroup limits for a command's whole
+     process tree.
   4. *(done)* Audit log: `smith-tools::AuditLog`, JSON lines per workspace under the state dir, a `decision`
      entry before each call runs (input with long strings hashed, verdict, reason, approval) and a `result`
      entry after; a call whose decision can't be recorded doesn't run. `smith audit`. ACP editor I/O through a
@@ -141,9 +144,11 @@ Rules that hold the shape together:
      writes file text through it after its own checks (blocking tool threads wait on the async request), and
      `shell` runs the sandbox-wrapped argv through `env -i` in a client terminal, shown in the tool call via
      the `CALL_ID` task-local. The terminal is released (killing the command) however the call ends.
-  Still open: argv rules are prefix matches, so `git push -f` or `git -C . push` slip past `deny = [["git",
-  "push", "--force"]]`: keep rules at program + subcommand level and rely on the sandbox, or add flag-aware
-  matching.
+  Since: deny and ask rules match a command however it is spelled (`git -C dir push`, `git push -f`, `rm -r
+  -f`), allow rules only their exact prefix; tool output is scanned for secrets before the model sees it
+  (`policy.redact_secrets`); and checkpoints cover commands as well as edits: `Workspace::before_command` stats
+  the workspace's files (keeping copies of new or changed ones, up to 8 MiB each, under the checkpoint store)
+  and `after_command` records the originals of whatever the command changed, removed or created.
 - **Phase 4 — MCP:**
   1. *(done)* `smith-mcp`: a small synchronous JSON-RPC client for the stdio transport (reader thread routing
      responses by id; server requests answered "method not found"; paged `tools/list`; `tools/call` text
@@ -262,15 +267,28 @@ Rules that hold the shape together:
       with a notice comparing it with the configured `context_window`. `/reload [tokens]` (`Host::reload_model`) loads the model
       again through LM Studio's `/api/v1/models/unload` and `/load` (unload first, so two copies never share
       memory) and sets the session's window to the loaded `context_length`.
-- **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
-  eval harness, signing + notarization of releases.
+- **Phase 6.** *(done)* Compaction and session resume (above); stuck detection beyond identical calls (below).
+  *(done)* Reasoning round-trip: Anthropic models get adaptive thinking on 4.6 and later (a `budget_tokens`
+  budget from the effort before that); `thinking` and `redacted_thinking` blocks keep their signatures and go
+  back unchanged. Responses API reasoning items (`api = "responses"`; encrypted from OpenAI, `store: false`)
+  do the same. Since such blocks are valid only for the conversation and model that produced them, the session
+  strips them all when the model, system prompt or tools change, or when trimming edits old messages, and
+  resends once without them if a provider still refuses one.
+  *(done)* Built-in prices and context windows (`smith_config::known_model`), priced request by request so
+  cache reads and long-prompt tiers count; config overrides them field by field.
+  *(done)* ACP config options: mode, model (what `/model` lists, through `smith_acp::SessionControls`, which
+  the CLI implements with the TUI's switcher) and effort, plus session modes for older clients.
+  *(done)* `smith eval`: tasks in `evals/` (`task.toml` + `files/`), each run in a fresh temporary git
+  repository and judged by a check command run in the sandbox.
+  Open: a native Windows sandbox (AppContainer) or a WSL backend; a VS Code extension of its own; signing and
+  notarizing releases (needs the maintainer's accounts); per-chat git worktrees for parallel edits.
 
 ## Limits
 
 Configured in `[limits]`. Enforced by the core, not the model. `max_turns` and `max_duration_secs` apply per prompt;
 the rest per session. Every tool call always gets a result (a "not run: …" error when a limit stops the batch), so
-the conversation stays valid. Implemented today: all eight limits, and stuck detection for identical repeated tool
-calls (a nudge at `stuck_repeat_threshold`, a stop at twice that).
+the conversation stays valid. `max_cost_usd` needs the model's price: built in for current Claude models and
+`gpt-5.2`, otherwise from config.
 `max_turns`, `max_tool_calls`, `max_tokens` (session total), `max_cost_usd`, `max_duration_secs`,
 `tool_timeout_secs`, `max_tool_output_bytes`, `stuck_repeat_threshold`.
 
