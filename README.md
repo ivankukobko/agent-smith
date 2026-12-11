@@ -98,6 +98,22 @@ says how to load the model again with your configured size, or type `/reload` in
 model and loads it again with the model's `context_window` (or `/reload 32768`, `/reload 32k`). That needs LM
 Studio 0.4 or later. It waits while a prompt is running on that model, since reloading would cut the prompt off.
 
+**Models without tool calling.** Some local models can't take tools (Ollama answers "does not support tools"),
+and some small ones call them unreliably. For an OpenAI-compatible server, agent-smith notices the first kind on
+its own: when the server refuses a request because of its tools, it switches that model to a text protocol for the
+rest of the session. The tools are described in the system prompt, the model writes
+`<tool_call>{"name": "read_file", "arguments": {"path": "src/lib.rs"}}</tool_call>` in its answer, and the
+results come back as text. To use the text protocol from the start, for a model whose native calls misbehave:
+
+```toml
+[providers.lmstudio.models."google/gemma-4-e4b"]
+supports_tools = false
+```
+
+The parser is forgiving: a code fence around the call, `parameters` instead of `arguments`, a missing closing tag,
+and Gemma's own `<|tool_call>call:name{…}` syntax all work. A call it can't read goes back to the model as an error
+that shows the format, so it can try again.
+
 `smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
 `3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C). With `--goal` (and optionally
 `--until "<command>"`) the prompt is a goal, worked on as `/goal` does below: `0` means it was met, `3` the

@@ -462,6 +462,19 @@ pub(crate) fn model_setup(
         smith_config::SecretRef::resolve,
     )?;
     let model_info = provider_cfg.models.get(model);
+    // The fallback tool protocol: always for `supports_tools = false`; for local and other OpenAI-compatible
+    // servers, once the server rejects tools for this model.
+    let text_tools = match model_info.and_then(|m| m.supports_tools) {
+        Some(false) => Some(smith_providers::TextToolsMode::Always),
+        None if provider_cfg.kind == smith_config::ProviderKind::OpenaiCompatible => {
+            Some(smith_providers::TextToolsMode::OnRejection)
+        }
+        _ => None,
+    };
+    let provider: Arc<dyn smith_providers::LlmProvider> = match text_tools {
+        Some(mode) => Arc::new(smith_providers::TextTools::new(provider, mode)),
+        None => provider,
+    };
     let price = model_info.and_then(|m| match (m.input_usd_per_mtok, m.output_usd_per_mtok) {
         (Some(i), Some(o)) => Some(Price {
             input_usd_per_mtok: i,

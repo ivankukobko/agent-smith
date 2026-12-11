@@ -338,7 +338,10 @@ pub struct ModelInfo {
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
-    /// Whether the model handles native tool calls well. `false` selects the fallback tool protocol.
+    /// Whether the model handles native tool calls. `false`: the tools are described in the system prompt and
+    /// the model writes `<tool_call>{"name": …, "arguments": {…}}</tool_call>` blocks instead (for models whose
+    /// native calls are missing or unreliable). Unset: native calls, and for `openai-compatible` servers the
+    /// same fallback once the server answers that the model doesn't support tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tools: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

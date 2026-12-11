@@ -258,7 +258,7 @@
           "minimum": 0
         },
         "supports_tools": {
-          "description": "Whether the model handles native tool calls well. `false` selects the fallback tool protocol.",
+          "description": "Whether the model handles native tool calls. `false`: the tools are described in the system prompt and\nthe model writes `<tool_call>{\"name\": …, \"arguments\": {…}}</tool_call>` blocks instead (for models whose\nnative calls are missing or unreliable). Unset: native calls, and for `openai-compatible` servers the\nsame fallback once the server answers that the model doesn't support tools.",
           "type": [
             "boolean",
             "null"

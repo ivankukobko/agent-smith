@@ -15,11 +15,13 @@ mod http;
 pub mod mock;
 mod openai;
 mod sse;
+mod text_tools;
 mod types;
 
 pub use anthropic::AnthropicProvider;
 pub use openai::{OpenAiFlavor, OpenAiProvider};
 pub use sse::{SseEvent, SseParser};
+pub use text_tools::{TextTools, TextToolsMode, rejects_tools, to_text_request};
 pub use types::{
     ChatRequest, ContentBlock, FinishReason, MAX_IMAGE_BYTES, Message, Role, StreamEvent, ToolDef,
     Usage, image_type,
