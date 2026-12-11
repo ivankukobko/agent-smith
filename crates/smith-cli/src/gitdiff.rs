@@ -60,19 +60,15 @@ fn git(root: &Path, args: &[&str], sandbox: Option<&Sandbox>) -> Result<String, 
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe {
-            let _ = pipe.take(MAX_GIT_STDOUT).read_to_end(&mut buf);
-        }
-        buf
+    let out_thread = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_capped(p, MAX_GIT_STDOUT))
+            .unwrap_or_default()
     });
-    let err_thread = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(MAX_GIT_STDERR).read_to_end(&mut buf);
-        }
-        buf
+    let err_thread = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_capped(p, MAX_GIT_STDERR))
+            .unwrap_or_default()
     });
 
     let deadline = Instant::now() + GIT_TIMEOUT;
@@ -99,13 +95,30 @@ fn git(root: &Path, args: &[&str], sandbox: Option<&Sandbox>) -> Result<String, 
         }
     };
 
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let (stdout, cut) = out_thread.join().unwrap_or_default();
+    let (stderr, _) = err_thread.join().unwrap_or_default();
     if !status.success() {
         let err = String::from_utf8_lossy(&stderr);
         return Err(err.lines().next().unwrap_or("git failed").to_owned());
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    if cut > 0 {
+        text.push_str(&format!(
+            "\n[… {cut} more bytes of git output left out: over {} MiB]\n",
+            MAX_GIT_STDOUT / (1024 * 1024)
+        ));
+    }
+    Ok(text)
+}
+
+/// Up to `cap` bytes of `pipe`, and how many more there were. Reads to the end either way: a pipe that stops
+/// being read fills up and leaves git waiting forever (which looked like a timeout).
+fn read_capped(pipe: impl Read, cap: u64) -> (Vec<u8>, u64) {
+    let mut pipe = std::io::BufReader::new(pipe);
+    let mut buf = Vec::new();
+    let _ = (&mut pipe).take(cap).read_to_end(&mut buf);
+    let rest = std::io::copy(&mut pipe, &mut std::io::sink()).unwrap_or(0);
+    (buf, rest)
 }
 
 /// Tracked changes against `HEAD` (staged or not), then untracked files as additions.
@@ -188,6 +201,14 @@ mod tests {
     }
 
     #[test]
+    fn output_past_the_cap_is_drained_and_counted() {
+        let (kept, rest) = read_capped(&[7u8; 10_000][..], 4096);
+        assert_eq!((kept.len(), rest), (4096, 10_000 - 4096));
+        let (kept, rest) = read_capped(&b"small"[..], 4096);
+        assert_eq!((kept.as_slice(), rest), (&b"small"[..], 0));
+    }
+
+    #[test]
     fn shows_tracked_and_untracked_changes() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
@@ -205,6 +226,30 @@ mod tests {
         assert!(
             diff.contains("+++ b/new.txt\n") && diff.contains("+hello"),
             "{diff}"
+        );
+    }
+
+    #[test]
+    fn a_diff_over_the_cap_is_cut_short_not_timed_out() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        run(root, &["init", "-q"]);
+        std::fs::write(root.join("big.txt"), "").expect("write");
+        run(root, &["add", "big.txt"]);
+        run(root, &["commit", "-q", "-m", "empty"]);
+        let line = "x".repeat(99) + "\n";
+        std::fs::write(root.join("big.txt"), line.repeat(60_000)).expect("write");
+        let started = Instant::now();
+        let diff = workspace_diff(root, None, None).expect("diff");
+        assert!(
+            started.elapsed() < GIT_TIMEOUT,
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            diff.contains("more bytes of git output left out"),
+            "{}",
+            &diff[diff.len() - 200..]
         );
     }
 }
