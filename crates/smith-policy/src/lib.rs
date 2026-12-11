@@ -237,12 +237,27 @@ fn home_glob_prefix(home: &Path) -> String {
 }
 
 fn escape_glob(literal: &str) -> String {
+    escape_glob_for(literal, cfg!(windows))
+}
+
+/// `literal` as a glob matching only itself. globset takes `\` as an escape on Unix but as a path separator on
+/// Windows, so there each metacharacter goes in a character class instead (`[[]`). Unix keeps backslashes: the
+/// sandboxes read these patterns, and they understand that form.
+fn escape_glob_for(literal: &str, windows: bool) -> String {
     let mut out = String::with_capacity(literal.len());
     for c in literal.chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
-            out.push('\\');
+        match c {
+            '*' | '?' | '[' | ']' | '{' | '}' if windows => {
+                out.push('[');
+                out.push(c);
+                out.push(']');
+            }
+            '*' | '?' | '[' | ']' | '{' | '}' | '\\' if !windows => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
         }
-        out.push(c);
     }
     out
 }
@@ -906,6 +921,27 @@ mod tests {
             write_deny: vec![],
         };
         assert!(PathGuard::new(&rules, None).is_err());
+    }
+
+    #[test]
+    fn escaped_globs_match_only_themselves_with_either_escaping() {
+        let home = "/Users/dev[1]{x}*?";
+        for windows in [false, true] {
+            let glob = GlobBuilder::new(&format!("{}/.ssh/**", escape_glob_for(home, windows)))
+                .literal_separator(true)
+                .backslash_escape(!windows)
+                .build()
+                .expect("glob")
+                .compile_matcher();
+            assert!(
+                glob.is_match("/Users/dev[1]{x}*?/.ssh/id"),
+                "windows={windows}"
+            );
+            assert!(
+                !glob.is_match("/Users/dev1x__/.ssh/id"),
+                "windows={windows}"
+            );
+        }
     }
 
     #[test]
