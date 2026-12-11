@@ -209,7 +209,7 @@ impl FileLayer {
     /// table defined below it (e.g. only `providers.ollama.base_url`) while errors still name this file.
     fn apply(&self, base: &Table) -> Result<(Table, Config), ConfigError> {
         let mut merged = base.clone();
-        merge(&mut merged, self.table.clone(), false);
+        merge(&mut merged, self.table.clone(), false, true);
         let typed = Value::Table(merged.clone())
             .try_into()
             .map_err(|e: toml::de::Error| ConfigError::Parse {
@@ -220,12 +220,13 @@ impl FileLayer {
     }
 }
 
-/// Recursive merge: tables merge, `policy.*` arrays concatenate (without duplicates), everything else is replaced.
-fn merge(base: &mut Table, overlay: Table, in_policy: bool) {
+/// Recursive merge: tables merge, top-level `policy.*` arrays concatenate (without duplicates), everything
+/// else is replaced.
+fn merge(base: &mut Table, overlay: Table, in_policy: bool, at_root: bool) {
     for (key, value) in overlay {
-        let in_policy = in_policy || key == "policy";
+        let in_policy = in_policy || (at_root && key == "policy");
         match (base.get_mut(&key), value) {
-            (Some(Value::Table(b)), Value::Table(o)) => merge(b, o, in_policy),
+            (Some(Value::Table(b)), Value::Table(o)) => merge(b, o, in_policy, false),
             (Some(Value::Array(b)), Value::Array(o)) if in_policy => {
                 for item in o {
                     if !b.contains(&item) {
@@ -280,9 +281,17 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
             "mcp" => {
                 for mk in sub("mcp").into_iter().flat_map(Table::keys) {
                     match mk.as_str() {
-                        // How tools are offered changes nothing about what may run.
-                        "tool_loading" => config.mcp.tool_loading = project.mcp.tool_loading,
-                        "lazy_over" => config.mcp.lazy_over = project.mcp.lazy_over,
+                        // Only allow narrowing toward on-demand loading (`eager` < `auto` < `lazy`),
+                        // never forcing `eager` or raising `lazy_over` to inflate prompt token spend.
+                        "tool_loading"
+                            if project.mcp.tool_loading.strictness()
+                                >= config.mcp.tool_loading.strictness() =>
+                        {
+                            config.mcp.tool_loading = project.mcp.tool_loading;
+                        }
+                        "lazy_over" if project.mcp.lazy_over <= config.mcp.lazy_over => {
+                            config.mcp.lazy_over = project.mcp.lazy_over;
+                        }
                         "editor_servers" if !project.mcp.editor_servers => {
                             config.mcp.editor_servers = false;
                         }
@@ -303,7 +312,11 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                 for sk in sub("sessions").into_iter().flat_map(Table::keys) {
                     match sk.as_str() {
                         "save" if !project.sessions.save => config.sessions.save = false,
-                        "keep" if project.sessions.keep <= config.sessions.keep => {
+                        // Do not allow an untrusted repo to set `keep = 0` and wipe saved workspace history.
+                        "keep"
+                            if project.sessions.keep > 0
+                                && project.sessions.keep <= config.sessions.keep =>
+                        {
                             config.sessions.keep = project.sessions.keep;
                         }
                         _ => ignored.push(format!("sessions.{sk}")),
@@ -321,9 +334,18 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                 }
                 for ck in section("commands").into_iter().flat_map(Table::keys) {
                     let rules = &project.policy.commands;
+                    let valid = |entries: &[Vec<String>]| -> Vec<Vec<String>> {
+                        entries
+                            .iter()
+                            .filter(|r| r.first().is_some_and(|p| !p.trim().is_empty()))
+                            .cloned()
+                            .collect()
+                    };
                     match ck.as_str() {
-                        "deny" => extend_unique(&mut config.policy.commands.deny, &rules.deny),
-                        "ask" => extend_unique(&mut config.policy.commands.ask, &rules.ask),
+                        "deny" => {
+                            extend_unique(&mut config.policy.commands.deny, &valid(&rules.deny))
+                        }
+                        "ask" => extend_unique(&mut config.policy.commands.ask, &valid(&rules.ask)),
                         _ => ignored.push(format!("policy.commands.{ck}")),
                     }
                 }
@@ -493,21 +515,43 @@ mod tests {
 
     #[test]
     fn merge_replaces_scalars_merges_tables_concatenates_policy_arrays() {
-        let mut base =
-            table("a = 1\nlist = [1]\n[t]\nx = 1\ny = 1\n[policy.commands]\ndeny = [[\"rm\"]]");
+        let mut base = table(
+            "a = 1\nlist = [1]\n[t]\nx = 1\ny = 1\n[mcp_servers.policy]\nargs = [\"a\"]\n[policy.commands]\ndeny = [[\"rm\"]]",
+        );
         merge(
             &mut base,
             table(
-                "a = 2\nlist = [2]\n[t]\ny = 2\n[policy.commands]\ndeny = [[\"rm\"], [\"curl\"]]",
+                "a = 2\nlist = [2]\n[t]\ny = 2\n[mcp_servers.policy]\nargs = [\"b\"]\n[policy.commands]\ndeny = [[\"rm\"], [\"curl\"]]",
             ),
             false,
+            true,
         );
         assert_eq!(
             base,
             table(
-                "a = 2\nlist = [2]\n[t]\nx = 1\ny = 2\n[policy.commands]\ndeny = [[\"rm\"], [\"curl\"]]"
+                "a = 2\nlist = [2]\n[t]\nx = 1\ny = 2\n[mcp_servers.policy]\nargs = [\"b\"]\n[policy.commands]\ndeny = [[\"rm\"], [\"curl\"]]"
             )
         );
+    }
+
+    #[test]
+    fn untrusted_cannot_disable_stuck_detector_or_widen_mcp_loading() {
+        let mut cfg = Config::default();
+        let raw = table(
+            "[limits]\nstuck_repeat_threshold = 0\nmax_cost_usd = -1.0\n[mcp]\ntool_loading = \"eager\"\nlazy_over = 100\n[sessions]\nkeep = 0\n",
+        );
+        let project: Config = Value::Table(raw.clone()).try_into().expect("config");
+        let ignored = apply_untrusted(&mut cfg, &raw, &project);
+        assert_eq!(cfg.limits.stuck_repeat_threshold, 3);
+        assert_eq!(cfg.limits.max_cost_usd, 10.0);
+        assert_eq!(cfg.mcp.tool_loading, crate::ToolLoading::Auto);
+        assert_eq!(cfg.mcp.lazy_over, 30);
+        assert_eq!(cfg.sessions.keep, 50);
+        assert!(ignored.contains(&"limits.stuck_repeat_threshold".to_owned()));
+        assert!(ignored.contains(&"limits.max_cost_usd".to_owned()));
+        assert!(ignored.contains(&"mcp.tool_loading".to_owned()));
+        assert!(ignored.contains(&"mcp.lazy_over".to_owned()));
+        assert!(ignored.contains(&"sessions.keep".to_owned()));
     }
 
     #[test]

@@ -75,41 +75,49 @@ impl TrustStore {
         before != self.workspaces.len()
     }
 
-    /// Writes the store atomically (temp file + rename), readable only by the user on Unix.
+    /// Writes the store atomically (unique temp file + rename), readable only by the user on Unix.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let io = |source| ConfigError::Io {
             path: path.to_owned(),
             source,
         };
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(dir).map_err(io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
         let text = toml::to_string_pretty(self).map_err(|e| ConfigError::Invalid {
             path: Some(path.to_owned()),
             problems: vec![e.to_string()],
         })?;
-        let tmp = path.with_extension("toml.tmp");
-        {
-            let mut file = fs::File::create(&tmp).map_err(io)?;
-            restrict_permissions(&file).map_err(io)?;
+        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
             file.write_all(
                 b"# Managed by `smith trust`. Workspaces listed here may widen permissions.\n",
-            )
-            .and_then(|()| file.write_all(text.as_bytes()))
-            .and_then(|()| file.sync_all())
-            .map_err(io)?;
+            )?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(io(e));
         }
-        fs::rename(&tmp, path).map_err(io)
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(io(e));
+        }
+        Ok(())
     }
-}
-
-#[cfg(unix)]
-fn restrict_permissions(file: &fs::File) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_file: &fs::File) -> std::io::Result<()> {
-    // %APPDATA% is per-user already; explicit ACLs come with the Windows work in Phase 6.
-    Ok(())
 }

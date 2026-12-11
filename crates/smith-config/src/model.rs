@@ -190,6 +190,17 @@ pub enum ToolLoading {
     Lazy,
 }
 
+impl ToolLoading {
+    /// Strictness rank for untrusted-project narrowing: `eager` (0) < `auto` (1) < `lazy` (2).
+    pub(crate) fn strictness(self) -> u8 {
+        match self {
+            ToolLoading::Eager => 0,
+            ToolLoading::Auto => 1,
+            ToolLoading::Lazy => 2,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let mut providers = BTreeMap::new();
@@ -432,16 +443,30 @@ impl Limits {
                 "max_turns" => lower(&mut self.max_turns, other.max_turns),
                 "max_tool_calls" => lower(&mut self.max_tool_calls, other.max_tool_calls),
                 "max_tokens" => lower(&mut self.max_tokens, other.max_tokens),
-                "max_cost_usd" => lower(&mut self.max_cost_usd, other.max_cost_usd),
+                "max_cost_usd" => {
+                    if other.max_cost_usd.is_finite() && other.max_cost_usd >= 0.0 {
+                        lower(&mut self.max_cost_usd, other.max_cost_usd)
+                    } else {
+                        false
+                    }
+                }
                 "max_duration_secs" => lower(&mut self.max_duration_secs, other.max_duration_secs),
                 "tool_timeout_secs" => lower(&mut self.tool_timeout_secs, other.tool_timeout_secs),
                 "max_tool_output_bytes" => {
                     lower(&mut self.max_tool_output_bytes, other.max_tool_output_bytes)
                 }
-                "stuck_repeat_threshold" => lower(
-                    &mut self.stuck_repeat_threshold,
-                    other.stuck_repeat_threshold,
-                ),
+                "stuck_repeat_threshold" => {
+                    // `0` disables stuck detection entirely, so an untrusted project must never lower a
+                    // non-zero threshold to `0`.
+                    if other.stuck_repeat_threshold == 0 && self.stuck_repeat_threshold > 0 {
+                        false
+                    } else {
+                        lower(
+                            &mut self.stuck_repeat_threshold,
+                            other.stuck_repeat_threshold,
+                        )
+                    }
+                }
                 "max_goal_rounds" => lower(&mut self.max_goal_rounds, other.max_goal_rounds),
                 _ => false,
             };
@@ -543,6 +568,7 @@ impl Default for PathRules {
                 "**/.git/**".to_owned(),
                 "**/.git".to_owned(),
                 "**/.agent-smith/**".to_owned(),
+                "**/.agent-smith".to_owned(),
             ],
         }
     }
@@ -646,6 +672,30 @@ impl Config {
                 problems.push(format!(
                     "providers.{name}: openai-compatible needs base_url"
                 ));
+            }
+            for (model_name, info) in &p.models {
+                if let Some(price) = info.input_usd_per_mtok
+                    && (!price.is_finite() || price < 0.0)
+                {
+                    problems.push(format!(
+                        "providers.{name}.models.{model_name}.input_usd_per_mtok must be a non-negative number"
+                    ));
+                }
+                if let Some(price) = info.output_usd_per_mtok
+                    && (!price.is_finite() || price < 0.0)
+                {
+                    problems.push(format!(
+                        "providers.{name}.models.{model_name}.output_usd_per_mtok must be a non-negative number"
+                    ));
+                }
+            }
+        }
+        if !(10..=95).contains(&self.compaction.at_percent) {
+            problems.push("compaction.at_percent must be between 10 and 95".to_owned());
+        }
+        for (i, hook) in self.hooks.iter().enumerate() {
+            if hook.command.trim().is_empty() {
+                problems.push(format!("hooks[{i}].command must not be empty"));
             }
         }
         for (name, s) in &self.mcp_servers {

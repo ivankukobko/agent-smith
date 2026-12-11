@@ -89,7 +89,8 @@
           "write_deny": [
             "**/.git/**",
             "**/.git",
-            "**/.agent-smith/**"
+            "**/.agent-smith/**",
+            "**/.agent-smith"
           ]
         },
         "web": {
@@ -453,7 +454,8 @@
             "write_deny": [
               "**/.git/**",
               "**/.git",
-              "**/.agent-smith/**"
+              "**/.agent-smith/**",
+              "**/.agent-smith"
             ]
           }
         },
@@ -542,7 +544,8 @@
           "default": [
             "**/.git/**",
             "**/.git",
-            "**/.agent-smith/**"
+            "**/.agent-smith/**",
+            "**/.agent-smith"
           ]
         }
       },
