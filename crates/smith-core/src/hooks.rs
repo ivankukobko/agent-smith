@@ -82,21 +82,58 @@ impl Hook {
             .collect()
     }
 
-    /// The command with `{files}` and `{command}` filled in, each quoted for the shell.
-    pub(crate) fn expand(&self, files: &[&String], command: &str) -> String {
-        let files: Vec<String> = files.iter().map(|f| quote(f)).collect();
-        self.command
-            .replace("{files}", &files.join(" "))
-            .replace("{command}", &quote(command))
+    /// Single-pass expansion of `{files}` and `{command}`, each safely quoted for the platform shell.
+    /// Returns `Err` on Windows if a substituted value contains characters `cmd.exe` cannot quote safely.
+    pub(crate) fn expand(&self, files: &[&String], command: &str) -> Result<String, String> {
+        let mut quoted_files = Vec::with_capacity(files.len());
+        for f in files {
+            quoted_files.push(quote(f)?);
+        }
+        let files_joined = quoted_files.join(" ");
+        let mut out = String::with_capacity(self.command.len());
+        let mut rest = self.command.as_str();
+        while !rest.is_empty() {
+            let next_files = rest.find("{files}");
+            let next_cmd = rest.find("{command}");
+            match (next_files, next_cmd) {
+                (Some(fi), Some(ci)) if fi < ci => {
+                    out.push_str(&rest[..fi]);
+                    out.push_str(&files_joined);
+                    rest = &rest[fi + "{files}".len()..];
+                }
+                (Some(fi), None) => {
+                    out.push_str(&rest[..fi]);
+                    out.push_str(&files_joined);
+                    rest = &rest[fi + "{files}".len()..];
+                }
+                (_, Some(ci)) => {
+                    out.push_str(&rest[..ci]);
+                    out.push_str(&quote(command)?);
+                    rest = &rest[ci + "{command}".len()..];
+                }
+                (None, None) => {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
-/// `text` as one shell word: single quotes on Unix, double quotes on Windows.
-pub(crate) fn quote(text: &str) -> String {
+/// `text` as one shell word: single quotes on Unix; on Windows `cmd.exe`, rejects characters that break out
+/// of double-quoted strings (`"`, `%`, `!`, `\r`, `\n`).
+pub(crate) fn quote(text: &str) -> Result<String, String> {
     if cfg!(windows) {
-        format!("\"{}\"", text.replace('"', "\\\""))
+        if text.contains(['"', '%', '!', '\r', '\n']) {
+            return Err(
+                "value contains characters (\", %, !, or newline) that cannot be safely quoted for cmd.exe"
+                    .into(),
+            );
+        }
+        Ok(format!("\"{text}\""))
     } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
+        Ok(format!("'{}'", text.replace('\'', r"'\''")))
     }
 }
 
@@ -129,12 +166,20 @@ mod tests {
         assert_eq!(matched, [&files[0], &files[2]]);
         if !cfg!(windows) {
             assert_eq!(
-                hook.expand(&matched, ""),
+                hook.expand(&matched, "").expect("expand"),
                 r"rustfmt 'src/a.rs' 'it'\''s.rs'"
             );
             assert_eq!(
-                hooks.before_command[0].expand(&[], "rm -rf x"),
+                hooks.before_command[0]
+                    .expand(&[], "rm -rf x")
+                    .expect("expand"),
                 "check 'rm -rf x'"
+            );
+            // Single-pass substitution must not re-expand `{command}` inside a filename.
+            let tricky = "a{command}b.rs".to_owned();
+            assert_eq!(
+                hook.expand(&[&tricky], ";id;").expect("expand"),
+                "rustfmt 'a{command}b.rs'"
             );
         }
         assert!(

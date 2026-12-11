@@ -28,7 +28,7 @@ use smith_tools::{Editor, TerminalCommand, TerminalOutput};
 
 mod prompt;
 
-pub use prompt::{prompt_images, prompt_text};
+pub use prompt::{prompt_images, prompt_parts, prompt_text};
 
 /// Builds sessions for the adapter. The CLI loads config for the session's directory; tests script the model.
 pub trait SessionFactory: Send + Sync + 'static {
@@ -364,9 +364,9 @@ impl Shared {
                 format!("unknown session {}", req.session_id.0),
             ));
         };
-        let text = prompt_text(&req.prompt);
+        let (typed_text, embedded_context) = prompt_parts(&req.prompt);
         let images = prompt_images(&req.prompt);
-        if text.trim().is_empty() && images.is_empty() {
+        if typed_text.trim().is_empty() && embedded_context.trim().is_empty() && images.is_empty() {
             return responder.respond_with_error(error(
                 ErrorCode::INVALID_PARAMS,
                 "empty prompt: send at least one text block",
@@ -394,7 +394,7 @@ impl Shared {
             let request_cancelled = responder.cancellation();
             let on_request_cancel = cancel.clone();
             let result = tokio::select! {
-                result = run_prompt(&slot, &cx, &req.session_id, &text, images, &cancel, notices) => result,
+                result = run_prompt(&slot, &cx, &req.session_id, &typed_text, &embedded_context, images, &cancel, notices) => result,
                 () = async move {
                     request_cancelled.cancelled().await;
                     on_request_cancel.cancel();
@@ -420,11 +420,13 @@ impl Shared {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_prompt(
     slot: &Slot,
     cx: &ConnectionTo<Client>,
     session_id: &acp::SessionId,
-    text: &str,
+    typed_text: &str,
+    embedded_context: &str,
     images: Vec<smith_providers::ContentBlock>,
     cancel: &CancellationToken,
     notices: bool,
@@ -436,34 +438,39 @@ async fn run_prompt(
         notices,
         terminals: Some(&slot.terminals),
     };
-    // `/goal <text> [--until "<command>"]` runs goal mode; `/<name>` a custom command's prompt. Both are
-    // advertised at session start.
-    let is_goal = |t: &str| {
+    // Built-in `/goal` and `/compact` are parsed strictly from `typed_text` (never from embedded file
+    // context) and cannot be shadowed by untrusted project commands.
+    let matches_cmd = |t: &str, cmd: &str| {
         t.trim_start()
-            .strip_prefix("/goal")
+            .strip_prefix(cmd)
             .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
     };
-    let expanded = if is_goal(text) {
+    let is_builtin = matches_cmd(typed_text, "/goal") || matches_cmd(typed_text, "/compact");
+    let expanded = if is_builtin {
         None
     } else {
-        session.custom_commands().expand(text)
+        session.custom_commands().expand(typed_text)
     };
-    let text = expanded.as_deref().unwrap_or(text);
     // A custom command's prompt runs as a prompt, even if it starts with "/goal" (as in the TUI and exec).
     let goal = match expanded
         .is_none()
-        .then(|| text.trim_start().strip_prefix("/goal"))
+        .then(|| typed_text.trim_start().strip_prefix("/goal"))
         .flatten()
     {
         Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
-            Some(smith_core::Goal::parse(rest).map_err(|e| error(ErrorCode::INVALID_PARAMS, e))?)
+            let mut g =
+                smith_core::Goal::parse(rest).map_err(|e| error(ErrorCode::INVALID_PARAMS, e))?;
+            if !embedded_context.is_empty() {
+                g.text.push_str(embedded_context);
+            }
+            Some(g)
         }
         _ => None,
     };
     let mut on_event = |event| updates.event(event);
     // `/compact [what to keep]`: the conversation replaced by its summary.
     if expanded.is_none()
-        && let Some(focus) = text
+        && let Some(focus) = typed_text
             .trim_start()
             .strip_prefix("/compact")
             .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
@@ -482,6 +489,10 @@ async fn run_prompt(
             acp::StopReason::EndTurn
         }));
     }
+    let full_text = format!(
+        "{}{embedded_context}",
+        expanded.as_deref().unwrap_or(typed_text)
+    );
     let report = match &goal {
         Some(goal) => session
             .run_goal(goal, &mut on_event, cancel)
@@ -489,7 +500,7 @@ async fn run_prompt(
             .map(|r| r.last),
         None => {
             session
-                .run_with_images(text, images, &mut on_event, cancel)
+                .run_with_images(&full_text, images, &mut on_event, cancel)
                 .await
         }
     }

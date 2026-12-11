@@ -764,7 +764,15 @@ impl Session {
     ) -> Option<String> {
         let command = input.get("command").and_then(Value::as_str)?;
         for hook in &self.hooks.before_command {
-            let expanded = hook.expand(&[], command);
+            let expanded = match hook.expand(&[], command) {
+                Ok(cmd) => cmd,
+                Err(why) => {
+                    return Some(format!(
+                        "blocked by the user's before_command hook `{}`: {why}",
+                        hook.command
+                    ));
+                }
+            };
             let (output, passed) = self
                 .run_hook("before_command", &expanded, on_event, cancel)
                 .await?;
@@ -801,7 +809,16 @@ impl Session {
             let read =
                 |f: &String| std::fs::read(self.workspace.absolute(std::path::Path::new(f))).ok();
             let before: Vec<_> = matched.iter().map(|f| read(f)).collect();
-            let expanded = hook.expand(&matched, "");
+            let expanded = match hook.expand(&matched, "") {
+                Ok(cmd) => cmd,
+                Err(why) => {
+                    notes.push_str(&format!(
+                        "\n\n[the user's after_edit hook `{}` skipped: {why}]",
+                        hook.command
+                    ));
+                    continue;
+                }
+            };
             let Some((output, passed)) = self
                 .run_hook("after_edit", &expanded, on_event, cancel)
                 .await
@@ -1651,21 +1668,12 @@ impl Session {
                     } else {
                         None
                     };
-                    let blocked = if subagent.is_none()
-                        && name == "shell"
-                        && !self.hooks.before_command.is_empty()
-                    {
-                        self.before_command_hooks(&input, on_event, cancel).await
-                    } else {
-                        None
-                    };
-                    let executed = match (subagent, blocked) {
-                        (Some(done), _) => Some(done),
-                        (None, Some(why)) => Some((why, true)),
-                        (None, None) => tokio::select! {
+                    let executed = match subagent {
+                        Some(done) => Some(done),
+                        None => tokio::select! {
                             biased;
                             () = cancel.cancelled() => None,
-                            r = self.execute(&id, &name, &summary.title, input.clone(), preview, bounds) => Some(r),
+                            r = self.execute(&id, &name, &summary.title, input.clone(), preview, bounds, on_event, cancel) => Some(r),
                         },
                     };
                     let executed = match executed {
@@ -1905,7 +1913,8 @@ impl Session {
             .collect()
     }
 
-    /// Runs one tool call through policy, approval, timeout and output truncation.
+    /// Runs one tool call through policy, approval, before-command hooks, timeout and output truncation.
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
         id: &str,
@@ -1914,6 +1923,8 @@ impl Session {
         input: Value,
         preview: Option<String>,
         bounds: CallBounds,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
     ) -> (String, bool) {
         let Some(tool) = self.find_tool(name) else {
             let names: Vec<_> = self.tools.iter().map(|t| t.name()).collect();
@@ -1972,6 +1983,14 @@ impl Session {
             (Decision::Deny, _) => return (format!("denied by policy: {}", verdict.reason), true),
             (_, Some(false)) => return (format!("not approved ({})", verdict.reason), true),
             _ => {}
+        }
+        // Run `before_command` hooks only after policy and approval allow the command, so denied or
+        // read-only commands can never trigger hook execution.
+        if name == "shell"
+            && !self.hooks.before_command.is_empty()
+            && let Some(why) = self.before_command_hooks(&input, on_event, cancel).await
+        {
+            return (why, true);
         }
         let budget = bounds
             .timeout
