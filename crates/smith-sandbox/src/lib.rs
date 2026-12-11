@@ -79,7 +79,8 @@ impl Spec {
         extra_writable: &[PathBuf],
         network: bool,
     ) -> Self {
-        let mut writable = vec![workspace.to_path_buf()];
+        let workspace = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut writable = vec![workspace.clone()];
         let tmpdir = std::env::var_os("TMPDIR").map(PathBuf::from);
         writable.extend(
             [
@@ -115,10 +116,15 @@ impl Spec {
             .collect();
         writable.sort();
         writable.dedup();
-        let protected = [".git/hooks", ".git/config", ".agent-smith"]
-            .into_iter()
-            .map(|p| workspace.join(p))
-            .collect();
+        let protected = [
+            ".git/hooks",
+            ".git/config",
+            ".git/config.worktree",
+            ".agent-smith",
+        ]
+        .into_iter()
+        .map(|p| workspace.join(p))
+        .collect();
         Self {
             writable,
             deny,

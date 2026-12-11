@@ -22,9 +22,23 @@ pub(crate) fn available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Device files every command may write.
+/// Device files every command may write. `/dev/tty` is intentionally omitted so sandboxed commands cannot
+/// inject terminal escape sequences into the user's controlling terminal.
 const DEVICES: &str = r#"(literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper")
-    (regex #"^/dev/fd/") (regex #"^/dev/tty") (regex #"^/dev/std(in|out|err)$")"#;
+    (regex #"^/dev/fd/") (regex #"^/dev/std(in|out|err)$")"#;
+
+/// Safe system Mach services required by normal CLI tools (`git`, `cargo`, `sh`, DNS/user lookups).
+/// Everything else — LaunchServices (`open`), `launchd` (`launchctl`), AppleEvents (`osascript`),
+/// pasteboard (`pbpaste`), and SecurityServer (`security`) — stays denied.
+const ALLOWED_MACH_SERVICES: &[&str] = &[
+    "com.apple.system.logger",
+    "com.apple.system.notification_center",
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.DirectoryService.libinfo_v1",
+    "com.apple.bsd.dirhelper",
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
+];
 
 /// The profile text for `spec`.
 pub fn profile(spec: &Spec) -> String {
@@ -45,6 +59,25 @@ pub fn profile(spec: &Spec) -> String {
             .map(|w| format!(" (subpath {})", quote(w)))
             .collect();
         let _ = writeln!(p, "(deny file-write*{protected})");
+        // Block unlinking/renaming `.git` or `.agent-smith` itself (which would otherwise let a command
+        // `mv .git .git-real` and plant a `gitdir:` file pointing at attacker-controlled hooks/config).
+        let mut unlink_protected: Vec<std::path::PathBuf> = Vec::new();
+        for path in &spec.protected {
+            if let Some(parent) = path.parent()
+                && parent.file_name().and_then(|n| n.to_str()) == Some(".git")
+                && !unlink_protected.contains(&parent.to_path_buf())
+            {
+                unlink_protected.push(parent.to_path_buf());
+            }
+            if !unlink_protected.contains(path) {
+                unlink_protected.push(path.clone());
+            }
+        }
+        let unlinks: String = unlink_protected
+            .iter()
+            .map(|w| format!(" (literal {})", quote(w)))
+            .collect();
+        let _ = writeln!(p, "(deny file-write-unlink{unlinks})");
     }
     let denied: Vec<String> = spec.deny.iter().filter_map(|g| filter(g)).collect();
     if !denied.is_empty() {
@@ -57,20 +90,26 @@ pub fn profile(spec: &Spec) -> String {
     if !spec.network {
         p.push_str("(deny network*)\n");
     }
-    // Other processes' arguments and environment (where the provider API keys live).
+    // Restrict Mach IPC so sandboxed commands cannot reach LaunchServices, launchd, AppleEvents,
+    // pasteboard, or Keychain/SecurityServer.
+    p.push_str("(deny mach-lookup)\n");
+    let services: String = ALLOWED_MACH_SERVICES
+        .iter()
+        .map(|s| format!(" (global-name \"{s}\")"))
+        .collect();
+    let _ = writeln!(p, "(allow mach-lookup{services})");
+    // Other processes' arguments, environment (where provider API keys live), and signals.
     p.push_str("(deny process-info* (target others))\n");
+    p.push_str("(deny signal (target others))\n");
     p.push_str(
         "(deny sysctl-read (sysctl-name \"kern.procargs\") (sysctl-name \"kern.procargs2\"))\n",
     );
     p
 }
 
-/// A Seatbelt filter for one deny glob: `subpath` for a literal path or `dir/**`, else a regex.
+/// A Seatbelt filter for one deny glob: `subpath` for a literal path or `dir/**`, else a case-insensitive regex.
 fn filter(glob: &str) -> Option<String> {
-    if glob.contains('"') {
-        return None;
-    }
-    let literal = |s: &str| !s.contains(['*', '?', '[', '{']);
+    let literal = |s: &str| !s.contains(['*', '?', '[', '{', '}']);
     if let Some(dir) = glob
         .strip_suffix("/**")
         .filter(|d| literal(d) && d.starts_with('/'))
@@ -80,10 +119,13 @@ fn filter(glob: &str) -> Option<String> {
     if literal(glob) && glob.starts_with('/') {
         return Some(format!("(subpath {})", quote(Path::new(glob))));
     }
-    Some(format!("(regex #\"{}\")", glob_regex(glob)))
+    let re = glob_regex(glob).replace('"', "\\\"");
+    Some(format!("(regex #\"{re}\")"))
 }
 
-/// A glob as an anchored regex. `**/` matches any number of directories; relative globs match at any depth.
+/// A glob as an anchored case-insensitive POSIX ERE. `**/` matches any number of directories; relative globs
+/// match at any depth. Tracks `{...}` brace depth so `,` only acts as alternation inside braces, and tracks
+/// `[...]` character classes so `[!...]` becomes `[^...]` and `^` is not escaped.
 fn glob_regex(glob: &str) -> String {
     let mut re = String::from("^");
     if !glob.starts_with('/') && !glob.starts_with("**") {
@@ -91,8 +133,35 @@ fn glob_regex(glob: &str) -> String {
     }
     let chars: Vec<char> = glob.chars().collect();
     let mut i = 0;
+    let mut brace_depth = 0usize;
+    let mut in_class = false;
+    let mut class_start = false;
     while i < chars.len() {
-        match chars[i] {
+        let ch = chars[i];
+        if in_class {
+            match ch {
+                ']' if !class_start => {
+                    in_class = false;
+                    re.push(']');
+                }
+                '!' if class_start => {
+                    re.push('^');
+                    class_start = false;
+                }
+                c => {
+                    re.push(c);
+                    class_start = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\\' if i + 1 < chars.len() => {
+                push_ci_escaped(&mut re, chars[i + 1]);
+                i += 2;
+                continue;
+            }
             '*' if chars.get(i + 1) == Some(&'*') => {
                 if chars.get(i + 2) == Some(&'/') {
                     re.push_str("(.*/)?");
@@ -105,20 +174,47 @@ fn glob_regex(glob: &str) -> String {
             }
             '*' => re.push_str("[^/]*"),
             '?' => re.push_str("[^/]"),
-            '{' => re.push('('),
-            '}' => re.push(')'),
-            ',' => re.push('|'),
-            '[' | ']' => re.push(chars[i]),
-            c if "\\.+()|^$".contains(c) => {
-                re.push('\\');
-                re.push(c);
+            '{' => {
+                brace_depth += 1;
+                re.push('(');
             }
-            c => re.push(c),
+            '}' if brace_depth > 0 => {
+                brace_depth -= 1;
+                re.push(')');
+            }
+            ',' if brace_depth > 0 => re.push('|'),
+            '[' => {
+                in_class = true;
+                class_start = true;
+                re.push('[');
+            }
+            c => push_ci_escaped(&mut re, c),
         }
         i += 1;
     }
+    while brace_depth > 0 {
+        brace_depth -= 1;
+        re.push(')');
+    }
+    if in_class {
+        re.push(']');
+    }
     re.push('$');
     re
+}
+
+fn push_ci_escaped(re: &mut String, c: char) {
+    if c.is_ascii_alphabetic() {
+        re.push('[');
+        re.push(c.to_ascii_lowercase());
+        re.push(c.to_ascii_uppercase());
+        re.push(']');
+    } else if "\\.+()|^${}[]".contains(c) {
+        re.push('\\');
+        re.push(c);
+    } else {
+        re.push(c);
+    }
 }
 
 fn quote(path: &Path) -> String {
@@ -146,21 +242,32 @@ mod tests {
         );
         assert_eq!(
             filter("**/.env").as_deref(),
-            Some("(regex #\"^(.*/)?\\.env$\")")
+            Some("(regex #\"^(.*/)?\\.[eE][nN][vV]$\")")
         );
         assert_eq!(
             filter("**/.env.*").as_deref(),
-            Some("(regex #\"^(.*/)?\\.env\\.[^/]*$\")")
+            Some("(regex #\"^(.*/)?\\.[eE][nN][vV]\\.[^/]*$\")")
         );
         assert_eq!(
             filter("/Users/*/x/**").as_deref(),
-            Some("(regex #\"^/Users/[^/]*/x/.*$\")")
+            Some("(regex #\"^/[uU][sS][eE][rR][sS]/[^/]*/[xX]/.*$\")")
         );
         assert_eq!(
             filter("secrets/**").as_deref(),
-            Some("(regex #\"^(.*/)?secrets/.*$\")")
+            Some("(regex #\"^(.*/)?[sS][eE][cC][rR][eE][tT][sS]/.*$\")")
         );
-        assert_eq!(filter("a\"b"), None);
+        // Commas outside `{...}` must stay literal (never become `|` alternation).
+        assert_eq!(filter("x,").as_deref(), Some("(regex #\"^(.*/)?[xX],$\")"));
+        // Commas inside `{...}` become alternation; `[!...]` becomes `[^...]`.
+        assert_eq!(
+            filter("{a,b}[!0]").as_deref(),
+            Some("(regex #\"^(.*/)?([aA]|[bB])[^0]$\")")
+        );
+        // Quotes are escaped rather than dropping the deny rule.
+        assert_eq!(
+            filter("a\"b").as_deref(),
+            Some("(regex #\"^(.*/)?[aA]\\\"[bB]$\")")
+        );
     }
 
     #[test]
@@ -176,12 +283,16 @@ mod tests {
             "(allow default)",
             "(require-any (subpath \"/w\") (subpath \"/private/tmp\")",
             "(deny file-write* (subpath \"/w/.git/hooks\"))",
+            "(deny file-write-unlink (literal \"/w/.git\") (literal \"/w/.git/hooks\"))",
             "(subpath \"/h/.ssh\")",
             "(deny network*)",
+            "(deny mach-lookup)",
+            "(deny signal (target others))",
             "(target others)",
         ] {
             assert!(p.contains(part), "{part} missing from\n{p}");
         }
+        assert!(!p.contains("/dev/tty"), "tty must not be writable\n{p}");
         let open = profile(&Spec {
             network: true,
             ..spec

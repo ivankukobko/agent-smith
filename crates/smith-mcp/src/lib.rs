@@ -302,6 +302,9 @@ fn connect(server: &ServerConfig, options: &StartOptions<'_>) -> Result<Client, 
         } => {
             let mut env = options.base_env.clone();
             for (k, v) in extra {
+                if is_loader_env(k) {
+                    continue;
+                }
                 env.retain(|(existing, _)| existing != k);
                 env.push((k.clone(), v.clone()));
             }
@@ -337,6 +340,25 @@ fn connect(server: &ServerConfig, options: &StartOptions<'_>) -> Result<Client, 
             Client::connect(Box::new(transport), options.timeout)
         }
     }
+}
+
+/// Dynamic-linker / loader variables that could inject code into the sandbox helper process before it
+/// applies Landlock/seccomp or into child binaries.
+fn is_loader_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "GCONV_PATH"
+                | "GETCONF_DIR"
+                | "HOSTALIASES"
+                | "LOCALDOMAIN"
+                | "LOCPATH"
+                | "MALLOC_CONF"
+                | "NLSPATH"
+                | "RES_OPTIONS"
+        )
 }
 
 /// `server__tool`, with characters providers reject replaced and cut to their length limit.
