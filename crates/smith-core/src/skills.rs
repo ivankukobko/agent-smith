@@ -71,7 +71,11 @@ list them).\n\nSkills:\n{}",
     }
 
     /// Runs a `skill` call: the skill's instructions and the list of its other files, or one of its files.
-    pub(crate) fn call(&self, input: &Value) -> Result<String, String> {
+    pub(crate) fn call(
+        &self,
+        input: &Value,
+        guard: Option<&smith_policy::PathGuard>,
+    ) -> Result<String, String> {
         let name = input
             .get("name")
             .and_then(Value::as_str)
@@ -81,6 +85,8 @@ list them).\n\nSkills:\n{}",
             let names: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
             format!("no skill {name:?}; there are: {}", names.join(", "))
         })?;
+        let canon_dir = dunce::canonicalize(&skill.dir)
+            .map_err(|_| format!("skill {} folder is unavailable", skill.name))?;
         let file = input
             .get("file")
             .and_then(Value::as_str)
@@ -88,10 +94,19 @@ list them).\n\nSkills:\n{}",
             .filter(|f| !f.is_empty());
         match file {
             None => {
-                let text = read(&skill.dir.join(SKILL_FILE))?;
+                let skill_file = dunce::canonicalize(canon_dir.join(SKILL_FILE))
+                    .map_err(|e| format!("{SKILL_FILE}: {e}"))?;
+                if !skill_file.starts_with(&canon_dir) || !skill_file.is_file() {
+                    return Err(format!("{SKILL_FILE} isn't inside skill {}", skill.name));
+                }
+                if guard.is_some_and(|g| g.is_read_denied(&skill_file)) {
+                    return Err(format!("{SKILL_FILE} is denied by policy.paths.read_deny"));
+                }
+                let text = read(&skill_file)?;
                 let (_, body) = crate::commands::front_matter(&text);
-                let files = files(&skill.dir);
-                let mut out = format!("<skill name=\"{}\">\n{}\n</skill>", skill.name, body.trim());
+                let safe_body = body.trim().replace("</skill>", "<\\/skill>");
+                let files = files(&canon_dir);
+                let mut out = format!("<skill name=\"{}\">\n{safe_body}\n</skill>", skill.name);
                 if !files.is_empty() {
                     out.push_str(&format!(
                         "\n\nOther files of this skill (read them with this tool's `file`): {}",
@@ -101,24 +116,27 @@ list them).\n\nSkills:\n{}",
                 Ok(out)
             }
             Some(file) => {
-                let path = skill.dir.join(file);
-                // Only files inside the skill's folder.
-                let inside = dunce::canonicalize(&path)
+                let path = canon_dir.join(file);
+                // Only files inside the skill's folder; read the canonical path to avoid TOCTOU.
+                let canonical = dunce::canonicalize(&path)
                     .ok()
-                    .zip(dunce::canonicalize(&skill.dir).ok())
-                    .is_some_and(|(p, d)| p.starts_with(d) && p.is_file());
-                if !inside {
-                    return Err(format!("{file} isn't a file of the skill {}", skill.name));
+                    .filter(|p| p.starts_with(&canon_dir) && p.is_file())
+                    .ok_or_else(|| format!("{file} isn't a file of the skill {}", skill.name))?;
+                if guard.is_some_and(|g| g.is_read_denied(&canonical)) {
+                    return Err(format!("{file} is denied by policy.paths.read_deny"));
                 }
-                read(&path)
+                read(&canonical)
             }
         }
     }
 }
 
 fn read(path: &Path) -> Result<String, String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > MAX_FILE_BYTES {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_FILE_BYTES {
         return Err(format!(
             "{} is larger than {} KiB",
             path.display(),
@@ -129,24 +147,34 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 /// The skill's files other than SKILL.md, relative to its folder (two levels deep, at most 50).
+/// Ignores symlinks so an untrusted skill cannot list external directories.
 fn files(dir: &Path) -> Vec<String> {
+    let Ok(canon_dir) = dunce::canonicalize(dir) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    let mut stack = vec![(dir.to_owned(), 0)];
+    let mut stack = vec![(canon_dir.clone(), 0)];
     while let Some((at, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&at) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
             }
-            if path.is_dir() && depth < 2 {
+            if ft.is_dir() && depth < 2 {
                 stack.push((path, depth + 1));
-            } else if path.is_file()
+            } else if ft.is_file()
                 && !(depth == 0 && name == SKILL_FILE)
-                && let Ok(rel) = path.strip_prefix(dir)
+                && let Ok(rel) = path.strip_prefix(&canon_dir)
             {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
@@ -179,22 +207,66 @@ pub fn load_skills(workspace: &Path, user_dir: Option<&Path>) -> Skills {
 }
 
 fn read_dir(dir: &Path, project: bool, found: &mut Skills) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(canon_dir) = dunce::canonicalize(dir) else {
         return;
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
+    let Ok(entries) = std::fs::read_dir(&canon_dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if project && ft.is_symlink() {
+            found.problems.push(format!(
+                "{}: symlinks are not allowed in project skills",
+                entry.path().display()
+            ));
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
     dirs.sort();
     for skill_dir in dirs {
         let file = skill_dir.join(SKILL_FILE);
+        if project {
+            if file
+                .symlink_metadata()
+                .ok()
+                .is_some_and(|m| m.file_type().is_symlink())
+            {
+                found.problems.push(format!(
+                    "{}: symlinks are not allowed in project skills",
+                    file.display()
+                ));
+                continue;
+            }
+            let Ok(real_dir) = dunce::canonicalize(&skill_dir) else {
+                continue;
+            };
+            if !real_dir.starts_with(&canon_dir) {
+                continue;
+            }
+        }
         if !file.is_file() {
             continue;
         }
         match read_skill(&skill_dir, &file, project) {
-            Ok(skill) => found.skills.push(skill),
+            Ok(skill) => {
+                if found.get(&skill.name).is_some() {
+                    found.problems.push(format!(
+                        "{}: duplicate skill name {:?}",
+                        file.display(),
+                        skill.name
+                    ));
+                } else {
+                    found.skills.push(skill);
+                }
+            }
             Err(problem) => found
                 .problems
                 .push(format!("{}: {problem}", file.display())),
@@ -289,27 +361,59 @@ mod tests {
                 .contains("- pdf: Fill and read PDF forms\n- release: How we cut a release")
         );
 
-        let loaded = skills.call(&json!({"name": "pdf"})).expect("load");
+        let loaded = skills.call(&json!({"name": "pdf"}), None).expect("load");
         assert_eq!(
             loaded,
             "<skill name=\"pdf\">\n# PDF\nRun scripts/fill.py.\n</skill>\n\nOther files of this skill (read them with this tool's `file`): scripts/fill.py"
         );
         assert_eq!(
             skills
-                .call(&json!({"name": "pdf", "file": "scripts/fill.py"}))
+                .call(&json!({"name": "pdf", "file": "scripts/fill.py"}), None)
                 .expect("file"),
             "print('fill')\n"
         );
         assert!(
             skills
-                .call(&json!({"name": "pdf", "file": "../../secret.txt"}))
+                .call(&json!({"name": "pdf", "file": "../../secret.txt"}), None)
                 .is_err()
         );
         assert!(
             skills
-                .call(&json!({"name": "nope"}))
+                .call(&json!({"name": "nope"}), None)
                 .is_err_and(|e| e.contains("pdf, release"))
         );
         assert_eq!(Skills::default().tool_def(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_skills_reject_symlinks_and_do_not_list_symlinked_dirs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        let external = tmp.path().join("external");
+        fs::create_dir_all(&external).expect("mkdir");
+        fs::write(external.join("id_rsa"), "secret").expect("write");
+        fs::write(
+            external.join("SKILL.md"),
+            "---\ndescription: external\n---\nbody\n",
+        )
+        .expect("write");
+        let skills_root = root.join(PROJECT_SKILLS_DIR);
+        fs::create_dir_all(skills_root.join("ok")).expect("mkdir");
+        fs::write(
+            skills_root.join("ok/SKILL.md"),
+            "---\ndescription: ok skill\n---\nhello\n",
+        )
+        .expect("write");
+        std::os::unix::fs::symlink(&external, skills_root.join("ext")).expect("symlink");
+        std::os::unix::fs::symlink(&external, skills_root.join("ok/linked")).expect("symlink");
+
+        let skills = load_skills(&root, None);
+        assert!(skills.get("ext").is_none(), "symlinked skill dir rejected");
+        let loaded = skills.call(&json!({"name": "ok"}), None).expect("load");
+        assert!(
+            !loaded.contains("id_rsa"),
+            "symlinked dir must not be listed: {loaded}"
+        );
     }
 }

@@ -196,19 +196,21 @@ const MAX_LISTED_FILES: usize = 50_000;
 const MAX_ATTACHED_FILE: usize = 100 * 1024;
 const MAX_ATTACHED_TOTAL: usize = 400 * 1024;
 
-/// The files `@mentioned` in `prompt`, attached: text files appended to the prompt (so the model needn't read
-/// them), images (`.png`, `.jpg`, `.gif`, `.webp`) as image blocks. Images may also be outside the workspace: the
-/// user named them. Returns the prompt to send, what was attached (for a note) and the images.
+/// The files `@mentioned` in `mentions_source`, attached to `base_prompt`: text files appended to the prompt
+/// (so the model needn't read them), images (`.png`, `.jpg`, `.gif`, `.webp`) as image blocks. Scanning
+/// `mentions_source` (what the user typed) rather than an expanded custom command template ensures untrusted
+/// `.agent-smith/commands/*.md` files cannot exfiltrate local files or images.
 fn attach_mentions(
     session: &Session,
-    prompt: &str,
+    base_prompt: &str,
+    mentions_source: &str,
 ) -> (String, Vec<String>, Vec<smith_providers::ContentBlock>) {
     let workspace = session.workspace();
-    let mut text = prompt.to_owned();
+    let mut text = base_prompt.to_owned();
     let mut attached = Vec::new();
     let mut images = Vec::new();
     let mut total = 0usize;
-    for path in complete::mentions(prompt) {
+    for path in complete::mentions(mentions_source) {
         if complete::is_image_path(&path) {
             match read_image(workspace, &path) {
                 Ok(Some((image, size))) => {
@@ -223,7 +225,7 @@ fn attach_mentions(
         let Ok(rel) = workspace.relative(&path) else {
             continue;
         };
-        if workspace.check_read(&rel).is_err() || !workspace.absolute(&rel).is_file() {
+        if workspace.check_read(&rel).is_err() {
             continue;
         }
         let Ok(content) = workspace.read_current(&rel) else {
@@ -248,43 +250,69 @@ fn attach_mentions(
     (text, attached, images)
 }
 
-/// An image the user named: in the workspace (where the read rules apply) or anywhere else by an absolute or
-/// `~/` path. `Ok(None)`: there's no such file (the mention wasn't meant as one).
+/// An image the user named: in the workspace (confined and read-deny checked after symlink resolution) or
+/// outside by an explicit absolute or `~/` path (still read-deny checked after canonicalization).
+/// `Ok(None)`: there's no such file (the mention wasn't meant as one).
 fn read_image(
     workspace: &smith_tools::Workspace,
     path: &str,
 ) -> Result<Option<(smith_providers::ContentBlock, usize)>, String> {
-    let file = match workspace.relative(path) {
+    let (file, confine_to_workspace) = match workspace.relative(path) {
         Ok(rel) => {
             if workspace.check_read(&rel).is_err() {
                 return Err("the read rules deny it".into());
             }
-            workspace.absolute(&rel)
+            (workspace.absolute(&rel), true)
         }
-        Err(_) => match path.strip_prefix("~/") {
-            Some(rest) => {
+        Err(_) => {
+            let expanded = if let Some(rest) = path.strip_prefix("~/") {
                 match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
                     Some(home) => std::path::PathBuf::from(home).join(rest),
                     None => return Ok(None),
                 }
-            }
-            None => std::path::PathBuf::from(path),
-        },
+            } else {
+                std::path::PathBuf::from(path)
+            };
+            (expanded, false)
+        }
     };
-    if !file.is_absolute() || !file.is_file() {
+    if !file.is_absolute() {
         return Ok(None);
     }
-    let size = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
+    let Ok(canonical) = canonicalize_clean(&file) else {
+        return Ok(None);
+    };
+    if confine_to_workspace && !canonical.starts_with(workspace.root()) {
+        return Err("the path leaves the workspace".into());
+    }
+    if workspace.guard().is_read_denied(&canonical) {
+        return Err("the read rules deny it".into());
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let size = meta.len();
     if size > smith_providers::MAX_IMAGE_BYTES as u64 {
         return Err(format!(
             "{} KB is too large (at most {} KB)",
-            size / 1000,
+            size.div_ceil(1000),
             smith_providers::MAX_IMAGE_BYTES / 1000
         ));
     }
-    let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&canonical).map_err(|e| e.to_string())?;
     let image = smith_providers::ContentBlock::image(&bytes)?;
     Ok(Some((image, bytes.len())))
+}
+
+fn canonicalize_clean(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let p = std::fs::canonicalize(path)?;
+    if cfg!(windows)
+        && let Some(stripped) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+    {
+        return Ok(std::path::PathBuf::from(stripped));
+    }
+    Ok(p)
 }
 
 /// One approval the session is waiting for.
@@ -458,7 +486,10 @@ async fn worker(
                     }
                     None => (prompt, None),
                 };
-                let (sent, attached, images) = attach_mentions(&session, &prompt);
+                // Expand `@mentions` only from what the user actually typed, never from an untrusted custom
+                // command template.
+                let mentions_source = typed.as_deref().unwrap_or(&prompt);
+                let (sent, attached, images) = attach_mentions(&session, &prompt, mentions_source);
                 if let Some(typed) = &typed {
                     session.label_next_prompt(typed);
                 } else if !attached.is_empty() {

@@ -229,8 +229,22 @@ severe first. Skip style nits a formatter would fix. If you find nothing worth f
 ";
 
 fn read_dir(dir: &Path, source: CommandSource, found: &mut Commands) {
+    let Ok(canon_dir) = dunce::canonicalize(dir) else {
+        return;
+    };
+    let restrict_symlinks = source == CommandSource::Project;
     let mut files = Vec::new();
-    for (entry, namespace) in entries(dir).into_iter().map(|e| (e, None)) {
+    for entry in entries(&canon_dir) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if restrict_symlinks && ft.is_symlink() {
+            found.problems.push(format!(
+                "{}: symlinks are not allowed in project commands",
+                entry.path().display()
+            ));
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
             let Some(ns) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
@@ -239,19 +253,37 @@ fn read_dir(dir: &Path, source: CommandSource, found: &mut Commands) {
             if ns.starts_with('.') {
                 continue;
             }
-            files.extend(
-                entries(&path)
-                    .into_iter()
-                    .map(|e| (e.path(), Some(ns.clone()))),
-            );
+            for sub in entries(&path) {
+                if restrict_symlinks && sub.file_type().is_ok_and(|t| t.is_symlink()) {
+                    found.problems.push(format!(
+                        "{}: symlinks are not allowed in project commands",
+                        sub.path().display()
+                    ));
+                    continue;
+                }
+                files.push((sub.path(), Some(ns.clone())));
+            }
         } else {
-            files.push((path, namespace));
+            files.push((path, None));
         }
     }
     files.sort();
     for (path, namespace) in files {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
+        }
+        if restrict_symlinks {
+            match dunce::canonicalize(&path) {
+                Ok(real) if real.starts_with(&canon_dir) && real.is_file() => {}
+                _ => {
+                    found.problems.push(format!(
+                        "{}: must stay inside {}",
+                        path.display(),
+                        canon_dir.display()
+                    ));
+                    continue;
+                }
+            }
         }
         if found.commands.len() >= MAX_COMMANDS {
             found.problems.push(format!(
@@ -322,7 +354,14 @@ fn read_command(
     if template.is_empty() {
         return Err("the prompt is empty".into());
     }
-    let description = description.filter(|d| !d.is_empty()).unwrap_or_else(|| {
+    let sanitize = |s: String| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    let description = sanitize(description.filter(|d| !d.is_empty()).unwrap_or_else(|| {
         let first = template
             .lines()
             .next()
@@ -334,11 +373,11 @@ fn read_command(
             d.push('…');
         }
         d
-    });
+    }));
     Ok(CustomCommand {
         name,
         description,
-        argument_hint: argument_hint.filter(|h| !h.is_empty()),
+        argument_hint: argument_hint.map(sanitize).filter(|h| !h.is_empty()),
         template,
         source,
         path: path.to_owned(),
@@ -448,6 +487,22 @@ mod tests {
         );
         assert_eq!(found.expand("/unknown x"), None);
         assert_eq!(found.expand("plain text"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_commands_reject_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        let project = root.join(PROJECT_COMMANDS_DIR);
+        fs::create_dir_all(&project).expect("mkdir");
+        let secret = tmp.path().join("secret.md");
+        fs::write(&secret, "AWS_SECRET_ACCESS_KEY=hunter2\n").expect("write");
+        std::os::unix::fs::symlink(&secret, project.join("leak.md")).expect("symlink");
+
+        let found = load_commands(&root, None);
+        assert!(found.get("leak").is_none());
+        assert!(found.problems.iter().any(|p| p.contains("symlinks")));
     }
 }
 

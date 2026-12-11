@@ -1661,8 +1661,17 @@ impl Session {
                         && self.find_tool(&name).is_none()
                         && !self.skills.skills.is_empty()
                     {
-                        Some(match self.skills.call(&input) {
-                            Ok(text) => (text, false),
+                        let skills = self.skills.clone();
+                        let input_clone = input.clone();
+                        let guard = self.policy.paths().clone();
+                        let cap = bounds.output_cap;
+                        let result = tokio::task::spawn_blocking(move || {
+                            skills.call(&input_clone, Some(&guard))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("skill task failed: {e}")));
+                        Some(match result {
+                            Ok(text) => (truncate_middle(text, cap), false),
                             Err(e) => (e, true),
                         })
                     } else {
