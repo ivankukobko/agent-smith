@@ -506,14 +506,59 @@ pub struct SandboxConfig {
     /// home directory; directories that don't exist are skipped.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub writable_roots: Vec<PathBuf>,
+    /// Resource limits for sandboxed commands and MCP servers (Linux and macOS). 0 turns a limit off.
+    pub limits: SandboxLimits,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// Resource limits for sandboxed commands; 0 turns a limit off. All but `max_processes` apply to each process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxLimits {
+    /// How many more processes (threads, on Linux) your user may have while a command runs; stops fork bombs.
+    /// Not applied in the container backend (scripts/smith-docker sets the container's `--pids-limit`).
+    pub max_processes: u64,
+    /// Largest file a command may write, in MiB.
+    pub max_file_size_mb: u64,
+    /// Memory each process may allocate, in MiB. Linux only; off by default, since some runtimes reserve far more
+    /// than they use.
+    pub max_memory_mb: u64,
+    /// CPU time each process may use, in seconds. Off by default: the command timeout already bounds commands,
+    /// and MCP servers run for the whole session.
+    pub max_cpu_seconds: u64,
+}
+
+impl Default for SandboxLimits {
+    fn default() -> Self {
+        Self {
+            max_processes: 4096,
+            max_file_size_mb: 4096,
+            max_memory_mb: 0,
+            max_cpu_seconds: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
     pub commands: CommandRules,
     pub paths: PathRules,
     pub web: WebRules,
+    /// Hide secrets in tool output (known token formats such as `ghp_…`, `sk-…`, `AKIA…` and private keys, and
+    /// the values of smith's own secret-looking environment variables) before the model, the audit log or the
+    /// screen sees them. Best effort: it misses secrets without a recognizable shape. On by default.
+    pub redact_secrets: bool,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            commands: CommandRules::default(),
+            paths: PathRules::default(),
+            web: WebRules::default(),
+            redact_secrets: true,
+        }
+    }
 }
 
 /// Domains for `web_fetch`. `docs.rs` also covers its subdomains (`*.docs.rs` means the same); `*` is every

@@ -15,10 +15,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+mod guard;
+#[cfg(unix)]
+mod limits;
 #[cfg(target_os = "linux")]
 mod linux;
 mod seatbelt;
 
+pub use guard::Guard;
 pub use seatbelt::profile as seatbelt_profile;
 
 /// First argument of the Linux helper invocation. Hidden from `smith --help`.
@@ -94,7 +98,8 @@ pub struct Spec {
     /// `**/`. Linux enforces the absolute ones outside the writable roots; macOS enforces all of them.
     pub deny: Vec<String>,
     /// Paths inside writable roots that must not be written (`.git/hooks`, `.git/config`, `.agent-smith`).
-    /// macOS only: Landlock can't take away part of a writable directory.
+    /// macOS denies the writes; Linux, where Landlock can't take away part of a writable directory, and the
+    /// container backend put back what a command changed (see [`Sandbox::guard`]).
     pub protected: Vec<PathBuf>,
     /// Allow network access.
     pub network: bool,
@@ -102,6 +107,30 @@ pub struct Spec {
     /// apply (the container backend).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container: bool,
+    /// Resource limits for the command and everything it starts.
+    #[serde(default, skip_serializing_if = "Limits::is_none")]
+    pub limits: Limits,
+}
+
+/// Resource limits (`setrlimit`) for a sandboxed command; 0 means no limit. Each applies per process except
+/// `processes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// How many more processes (threads, on Linux) the user may have while the command runs: stops fork bombs.
+    /// Not applied in the container backend, where the container's own limit (`--pids-limit`) is what counts.
+    pub processes: u64,
+    /// Largest file a process may write, in MiB (`RLIMIT_FSIZE`; the process gets `SIGXFSZ`).
+    pub file_size_mb: u64,
+    /// Memory a process may allocate, in MiB (`RLIMIT_DATA`). Linux only: macOS doesn't enforce it.
+    pub memory_mb: u64,
+    /// CPU time a process may use, in seconds (`RLIMIT_CPU`; the process gets `SIGXCPU`).
+    pub cpu_seconds: u64,
+}
+
+impl Limits {
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Spec {
@@ -151,32 +180,42 @@ impl Spec {
             .collect();
         writable.sort();
         writable.dedup();
-        let protected = [
-            ".git/hooks",
-            ".git/config",
-            ".git/config.worktree",
-            ".agent-smith",
-        ]
-        .into_iter()
-        .map(|p| workspace.join(p))
-        .collect();
+        let protected = protected_paths(&workspace);
         Self {
             writable,
             deny,
             protected,
             network,
             container: false,
+            limits: Limits::default(),
         }
     }
 
-    /// The spec for the container backend: only the network setting applies.
-    pub fn for_container(network: bool) -> Self {
+    /// The spec for the container backend: the network setting, and the workspace's protected paths, which the
+    /// container can't protect (they are guarded instead, see [`Sandbox::guard`]).
+    pub fn for_container(workspace: &Path, network: bool) -> Self {
+        let workspace = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         Self {
             network,
             container: true,
+            protected: protected_paths(&workspace),
             ..Self::default()
         }
     }
+}
+
+/// Paths in a workspace that commands must not change: git hooks and config (which run code outside the sandbox
+/// the next time *you* use git) and smith's project config.
+pub fn protected_paths(workspace: &Path) -> Vec<PathBuf> {
+    [
+        ".git/hooks",
+        ".git/config",
+        ".git/config.worktree",
+        ".agent-smith",
+    ]
+    .into_iter()
+    .map(|p| workspace.join(p))
+    .collect()
 }
 
 /// A sandbox ready to wrap commands.
@@ -195,6 +234,20 @@ impl Sandbox {
             spec,
             helper,
         }
+    }
+
+    /// For backends that can't deny writes to the protected paths (Linux, container): a snapshot of them to
+    /// [`Guard::restore`] when the command is done. `None` where the kernel protects them (macOS).
+    pub fn guard(&self) -> Option<Guard> {
+        (self.backend != Backend::MacosSeatbelt && !self.spec.protected.is_empty())
+            .then(|| Guard::snapshot(&self.spec.protected))
+    }
+
+    /// The same sandbox with these resource limits.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.spec.limits = limits;
+        self
     }
 
     /// The same sandbox with network access turned on or off.
@@ -258,6 +311,23 @@ impl Sandbox {
                 out.push(serde_json::to_string(&self.spec).unwrap_or_default().into());
                 self.helper.clone()
             }
+            // Resource limits need the helper in front of `sandbox-exec`, which has no options for them.
+            Backend::MacosSeatbelt if !self.spec.limits.is_none() => {
+                let only_limits = Spec {
+                    limits: self.spec.limits,
+                    ..Spec::default()
+                };
+                out.push(HELPER_ARG.into());
+                out.push(
+                    serde_json::to_string(&only_limits)
+                        .unwrap_or_default()
+                        .into(),
+                );
+                out.push(seatbelt::SANDBOX_EXEC.into());
+                out.push("-p".into());
+                out.push(seatbelt::profile(&self.spec).into());
+                self.helper.clone()
+            }
             Backend::MacosSeatbelt => {
                 out.push("-p".into());
                 out.push(seatbelt::profile(&self.spec).into());
@@ -279,11 +349,30 @@ pub fn run_helper_if_requested() {
     }
     #[cfg(target_os = "linux")]
     std::process::exit(linux::helper(args.collect()));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    std::process::exit(limits::helper(args.collect()));
+    #[cfg(not(unix))]
     {
         let _ = args;
-        eprintln!("smith sandbox: the helper only runs on Linux");
+        eprintln!("smith sandbox: the helper only runs on Linux and macOS");
         std::process::exit(126);
+    }
+}
+
+/// The helper's arguments: the spec as JSON, then the program and its arguments. Says what's wrong on stderr.
+#[cfg(unix)]
+fn helper_args(args: Vec<OsString>) -> Option<(Spec, OsString, std::vec::IntoIter<OsString>)> {
+    let mut args = args.into_iter();
+    let (Some(spec), Some(program)) = (args.next(), args.next()) else {
+        eprintln!("smith sandbox: usage: smith {HELPER_ARG} <spec> <program> [args...]");
+        return None;
+    };
+    match spec.to_str().map(serde_json::from_str) {
+        Some(Ok(spec)) => Some((spec, program, args)),
+        _ => {
+            eprintln!("smith sandbox: invalid spec");
+            None
+        }
     }
 }
 
@@ -351,10 +440,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_container_spec_keeps_only_the_network_setting() {
-        let spec = Spec::for_container(false);
+    fn the_container_spec_keeps_only_the_network_setting_and_guarded_paths() {
+        let spec = Spec::for_container(Path::new("/w"), false);
         assert!(spec.container && !spec.network);
-        assert!(spec.writable.is_empty() && spec.deny.is_empty() && spec.protected.is_empty());
+        assert!(spec.writable.is_empty() && spec.deny.is_empty());
+        assert!(spec.protected.contains(&PathBuf::from("/w/.git/hooks")));
         // The helper reads the spec back as JSON: an OS spec must not come back as a container one.
         let os = Spec::for_workspace(Path::new("/"), None, vec![], &[], false);
         let json = serde_json::to_string(&os).expect("json");

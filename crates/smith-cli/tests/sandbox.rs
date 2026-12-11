@@ -169,18 +169,61 @@ fn the_agents_environment_is_out_of_reach() {
     assert!(!out.contains(ENV_SECRET), "{out}");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn macos_also_protects_secrets_and_git_hooks_inside_the_workspace() {
-    let fx = fixture("");
+fn resource_limits_apply_to_commands() {
+    let fx = fixture("[sandbox.limits]\nmax_processes = 64\nmax_file_size_mb = 1\n");
     let Some(out) = run(
         &fx,
-        "cat .env; echo hook > .git/hooks/pre-commit; echo cfg >> .git/config; echo ok > .git/allowed; echo done",
+        "ulimit -H -u; (head -c 2097152 /dev/zero > big) 2>/dev/null; wc -c < big; echo done",
     ) else {
+        return;
+    };
+    // stdout and stderr are merged, with an exit-code trailer: keep the lines the command printed itself.
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains("limit exceeded") && !l.starts_with('['))
+        .collect();
+    assert!(lines.contains(&"done"), "{out}");
+    let outside = Command::new("sh")
+        .args(["-c", "ulimit -H -u"])
+        .output()
+        .expect("sh");
+    let outside = String::from_utf8_lossy(&outside.stdout).trim().to_owned();
+    let inside: u64 = lines[0]
+        .parse()
+        .unwrap_or_else(|_| panic!("a process limit: {out}"));
+    // `sh` may not know `ulimit -u` (dash): then only the inside value is checked.
+    if let Ok(outside) = outside.parse::<u64>() {
+        assert!(inside < outside, "inside {inside}, outside {outside}");
+    }
+    assert_eq!(lines[1], "1048576", "the file stops at 1 MiB: {out}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_also_protects_secrets_inside_the_workspace() {
+    let fx = fixture("");
+    let Some(out) = run(&fx, "cat .env; echo done") else {
         return;
     };
     assert!(out.contains("done"), "{out}");
     assert!(!out.contains(SECRET), "{out}");
+}
+
+/// macOS refuses the writes; Linux lets them happen and puts everything back when the command ends.
+#[test]
+fn git_hooks_and_config_inside_the_workspace_stay_as_they_were() {
+    let fx = fixture("");
+    let Some(out) = run(
+        &fx,
+        "echo hook > .git/hooks/pre-commit; echo cfg >> .git/config; echo ok > .git/allowed; \
+         mkdir -p .agent-smith && echo 'approval = \"auto\"' > .agent-smith/config.toml; echo done",
+    ) else {
+        return;
+    };
+    assert!(out.contains("done"), "{out}");
+    assert!(!fx.ws.join(".agent-smith").exists(), "{out}");
     assert!(!fx.ws.join(".git/hooks/pre-commit").exists());
     assert!(!fx.ws.join(".git/config").exists());
     assert!(

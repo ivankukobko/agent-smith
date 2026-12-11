@@ -61,7 +61,16 @@ max_goal_rounds = 20
 mode = "os"        # os | container (smith runs in a container, e.g. scripts/smith-docker) | none
 network = false    # sandboxed commands get no network unless you turn this on
 
-# Rules match parsed argv: program + argument prefix. deny > ask > allow.
+# Resource limits for sandboxed commands and MCP servers (Linux, macOS); 0 turns one off.
+[sandbox.limits]
+max_processes = 4096       # more processes (threads on Linux) than your user already has: stops fork bombs
+max_file_size_mb = 4096    # largest file a command may write
+max_memory_mb = 0          # per process, Linux only; off because some runtimes reserve far more than they use
+max_cpu_seconds = 0        # per process; the command timeout already bounds commands
+
+# Rules match parsed argv: program + argument prefix. deny > ask > allow. Deny and ask rules also match the
+# command however it is spelled (`git -C dir push` matches ["git", "push"], `rm -r -f x` matches ["rm", "-rf"]);
+# allow rules match only their exact prefix.
 # Lists from every layer are combined; built-in read_deny entries protect ~/.ssh, ~/.aws, .env files, etc.,
 # and built-in write_deny entries protect .git and .agent-smith (anything read-denied is write-denied too).
 [policy.commands]
@@ -74,6 +83,9 @@ allow = [
 ]
 ask = [["git", "commit"]]
 deny = [["git", "push", "--force"], ["sudo"]]
+
+[policy]
+redact_secrets = true      # hide API keys, tokens and private keys in tool output before the model sees them
 
 [policy.paths]
 read_deny = ["~/Documents/private/**"]

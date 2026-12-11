@@ -400,7 +400,11 @@ fn sandbox(
         for p in &spec.deny {
             writeln!(out, "  {p}")?;
         }
-        writeln!(out, "no write (macOS only):")?;
+        if sandbox.backend() == smith_sandbox::Backend::MacosSeatbelt {
+            writeln!(out, "no write:")?;
+        } else {
+            writeln!(out, "no write (changes are put back after each command):")?;
+        }
         for p in &spec.protected {
             writeln!(out, "  {}", p.display())?;
         }

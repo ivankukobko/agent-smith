@@ -231,11 +231,22 @@ impl Tool for Shell {
                 Some(sb) => sb.wrap(&program, &argv),
                 None => (program, argv.to_vec()),
             };
-            match ws.editor().filter(|e| e.runs() && cfg!(unix)) {
+            let guard = sandbox.as_ref().and_then(|sb| sb.guard());
+            let result = match ws.editor().filter(|e| e.runs() && cfg!(unix)) {
                 Some(editor) => {
                     run_in_editor(editor.as_ref(), &program, &argv, &dir, timeout).await
                 }
                 None => run(&program, &argv, &dir, timeout).await,
+            };
+            let notes = guard.map(|g| g.restore()).unwrap_or_default();
+            if notes.is_empty() {
+                return result;
+            }
+            let notes = format!("\n[agent-smith: {}]", notes.join("; "));
+            match result {
+                Ok(out) => Ok(out + &notes),
+                Err(ToolError::Failed(out)) => Err(ToolError::Failed(out + &notes)),
+                Err(e) => Err(ToolError::Failed(format!("{e}{notes}"))),
             }
         })
     }

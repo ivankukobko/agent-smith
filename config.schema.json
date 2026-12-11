@@ -56,7 +56,13 @@
       "$ref": "#/$defs/SandboxConfig",
       "default": {
         "mode": "os",
-        "network": false
+        "network": false,
+        "limits": {
+          "max_processes": 4096,
+          "max_file_size_mb": 4096,
+          "max_memory_mb": 0,
+          "max_cpu_seconds": 0
+        }
       }
     },
     "policy": {
@@ -96,7 +102,8 @@
         "web": {
           "allow": [],
           "deny": []
-        }
+        },
+        "redact_secrets": true
       }
     },
     "mcp_servers": {
@@ -397,6 +404,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "limits": {
+          "description": "Resource limits for sandboxed commands and MCP servers (Linux and macOS). 0 turns a limit off.",
+          "$ref": "#/$defs/SandboxLimits",
+          "default": {
+            "max_processes": 4096,
+            "max_file_size_mb": 4096,
+            "max_memory_mb": 0,
+            "max_cpu_seconds": 0
+          }
         }
       },
       "additionalProperties": false
@@ -419,6 +436,41 @@
           "const": "none"
         }
       ]
+    },
+    "SandboxLimits": {
+      "description": "Resource limits for sandboxed commands; 0 turns a limit off. All but `max_processes` apply to each process.",
+      "type": "object",
+      "properties": {
+        "max_processes": {
+          "description": "How many more processes (threads, on Linux) your user may have while a command runs; stops fork bombs.\nNot applied in the container backend (scripts/smith-docker sets the container's `--pids-limit`).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 4096
+        },
+        "max_file_size_mb": {
+          "description": "Largest file a command may write, in MiB.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 4096
+        },
+        "max_memory_mb": {
+          "description": "Memory each process may allocate, in MiB. Linux only; off by default, since some runtimes reserve far more\nthan they use.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "max_cpu_seconds": {
+          "description": "CPU time each process may use, in seconds. Off by default: the command timeout already bounds commands,\nand MCP servers run for the whole session.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "additionalProperties": false
     },
     "PolicyConfig": {
       "type": "object",
@@ -465,6 +517,11 @@
             "allow": [],
             "deny": []
           }
+        },
+        "redact_secrets": {
+          "description": "Hide secrets in tool output (known token formats such as `ghp_…`, `sk-…`, `AKIA…` and private keys, and\nthe values of smith's own secret-looking environment variables) before the model, the audit log or the\nscreen sees them. Best effort: it misses secrets without a recognizable shape. On by default.",
+          "type": "boolean",
+          "default": true
         }
       },
       "additionalProperties": false

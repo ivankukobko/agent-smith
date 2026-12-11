@@ -62,19 +62,13 @@ pub(crate) fn cgroup_says_container(cgroup: &str) -> bool {
 
 /// `args`: the spec as JSON, then the program and its arguments. Returns an exit code only on failure.
 pub fn helper(args: Vec<OsString>) -> i32 {
-    let mut args = args.into_iter();
-    let (Some(spec), Some(program)) = (args.next(), args.next()) else {
-        eprintln!("smith sandbox: usage: smith __sandbox-exec <spec> <program> [args...]");
+    let Some((spec, program, args)) = crate::helper_args(args) else {
         return 126;
     };
-    let spec: Spec = match spec.to_str().map(serde_json::from_str) {
-        Some(Ok(spec)) => spec,
-        _ => {
-            eprintln!("smith sandbox: invalid spec");
-            return 126;
-        }
-    };
-    if let Err(e) = confine(&spec) {
+    // Limits first: counting the user's processes reads /proc, which the Landlock rules may not allow.
+    if let Err(e) =
+        crate::limits::apply(&spec.limits, !spec.container).and_then(|()| confine(&spec))
+    {
         eprintln!("smith sandbox: {e}; not running the command");
         return 126;
     }

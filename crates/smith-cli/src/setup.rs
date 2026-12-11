@@ -144,6 +144,11 @@ pub(crate) fn build_session(
     .with_user_commands(opts.user_dir.as_ref().map(|d| d.join("commands")))
     .with_user_skills(opts.user_dir.as_ref().map(|d| d.join("skills")))
     .with_subagents(config.subagents)
+    .with_redactor(if config.policy.redact_secrets {
+        smith_tools::Redactor::new().with_secret_env()
+    } else {
+        smith_tools::Redactor::off()
+    })
     .with_hooks(smith_core::Hooks::new(&config.hooks).unwrap_or_else(|e| {
         notices.push(format!("hooks are off: {e}"));
         smith_core::Hooks::default()
@@ -200,8 +205,9 @@ pub(crate) fn command_sandbox(
         }
     };
     if backend == Backend::Container {
-        let spec = Spec::for_container(config.sandbox.network);
-        return (Some(Arc::new(Sandbox::new(backend, spec, helper))), None);
+        let spec = Spec::for_container(workspace.root(), config.sandbox.network);
+        let sandbox = Sandbox::new(backend, spec, helper).with_limits(limits(config));
+        return (Some(Arc::new(sandbox)), None);
     }
     let home = smith_policy::home_dir();
     // `~/x` in writable_roots is relative to the home directory.
@@ -222,11 +228,21 @@ pub(crate) fn command_sandbox(
         &writable,
         config.sandbox.network,
     );
-    let sandbox = Sandbox::new(backend, spec, helper);
+    let sandbox = Sandbox::new(backend, spec, helper).with_limits(limits(config));
     if let Err(why) = sandbox.check_dir(workspace.root()) {
         return (None, Some(without(&why)));
     }
     (Some(Arc::new(sandbox)), None)
+}
+
+fn limits(config: &Config) -> smith_sandbox::Limits {
+    let l = config.sandbox.limits;
+    smith_sandbox::Limits {
+        processes: l.max_processes,
+        file_size_mb: l.max_file_size_mb,
+        memory_mb: l.max_memory_mb,
+        cpu_seconds: l.max_cpu_seconds,
+    }
 }
 
 /// The configured MCP servers, ready to start: enabled ones, with secret references in `env` and `headers`

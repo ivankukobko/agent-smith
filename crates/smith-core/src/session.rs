@@ -83,6 +83,8 @@ pub struct Session {
     tool_calls: u64,
     budget: Option<ContextBudget>,
     audit: Option<Arc<AuditLog>>,
+    /// Hides secrets in tool output before the model, the audit log or a frontend sees it.
+    redactor: Arc<smith_tools::Redactor>,
     /// Shared by sibling sessions (chats on one workspace): a prompt takes it before its first call that can
     /// change the workspace and keeps it to the end, so only one chat changes files or runs commands at a time.
     edit_lock: Arc<tokio::sync::Mutex<()>>,
@@ -120,6 +122,7 @@ pub struct SessionTemplate {
     policy: Arc<Policy>,
     config: SessionConfig,
     audit: Option<Arc<AuditLog>>,
+    redactor: Arc<smith_tools::Redactor>,
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     user_commands: Option<std::path::PathBuf>,
     user_skills: Option<std::path::PathBuf>,
@@ -161,6 +164,7 @@ impl SessionTemplate {
                 .context_window
                 .map(|w| ContextBudget::new(w, self.config.max_output_tokens)),
             audit: self.audit.clone(),
+            redactor: self.redactor.clone(),
             edit_lock: self.edit_lock.clone(),
             user_commands: self.user_commands.clone(),
             user_skills: self.user_skills.clone(),
@@ -212,6 +216,7 @@ impl Session {
             tool_calls: 0,
             budget,
             audit: None,
+            redactor: Arc::default(),
             edit_lock: Arc::default(),
             user_commands: None,
             user_skills: None,
@@ -246,6 +251,7 @@ impl Session {
             policy: self.policy.clone(),
             config: self.config.clone(),
             audit: self.audit.clone(),
+            redactor: self.redactor.clone(),
             edit_lock: self.edit_lock.clone(),
             user_commands: self.user_commands.clone(),
             user_skills: self.user_skills.clone(),
@@ -298,6 +304,13 @@ impl Session {
     #[must_use]
     pub fn with_audit(mut self, log: Arc<AuditLog>) -> Self {
         self.audit = Some(log);
+        self
+    }
+
+    /// Hides secrets in tool output with `redactor` (by default: known token formats).
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: smith_tools::Redactor) -> Self {
+        self.redactor = Arc::new(redactor);
         self
     }
 
@@ -745,6 +758,7 @@ impl Session {
             }
             Ok(Err(e)) => (e.to_string(), false),
         };
+        let output = self.redactor.redact_owned(output);
         if let Some(audit) = &self.audit {
             let event = AuditEvent::Result {
                 ok: passed,
@@ -1846,6 +1860,9 @@ impl Session {
                         }
                         other => other,
                     };
+                    // Every result, also a subagent's or an after-edit hook's, goes through the redactor.
+                    let executed = executed
+                        .map(|(output, is_error)| (self.redactor.redact_owned(output), is_error));
                     let Some((mut output, is_error)) = executed else {
                         stop_after = Some(StopReason::Cancelled);
                         let output = "cancelled by the user".to_owned();
@@ -2177,6 +2194,7 @@ impl Session {
             Ok(Ok(output)) => (truncate_middle(output, bounds.output_cap), false),
             Ok(Err(e)) => (e.to_string(), true),
         };
+        let output = self.redactor.redact_owned(output);
         if let Some(audit) = &self.audit {
             let event = AuditEvent::Result {
                 ok: !is_error,

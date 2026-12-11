@@ -80,6 +80,7 @@ args=(
   --add-host host.docker.internal:host-gateway   # Ollama on the host (needed on Linux; harmless elsewhere)
   --cap-drop ALL
   --security-opt no-new-privileges
+  --pids-limit 4096   # the container's fork-bomb limit; smith's own per-command count can't see the host's
 )
 
 # `smith trust` and the interactive TUI (`subcommand=""`, which can trust projects or save default_model)

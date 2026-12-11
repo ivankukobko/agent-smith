@@ -1802,3 +1802,30 @@ async fn the_window_follows_the_context_the_server_loaded() {
         ["LM Studio has m loaded with the 6000 token context the config sets"]
     );
 }
+
+#[tokio::test]
+async fn secrets_in_tool_output_are_redacted_everywhere() {
+    let fx = fixture(ApprovalMode::Ask);
+    let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    fs::write(
+        fx.ws.root().join("notes.txt"),
+        format!("token: {token}\nlocal: correct-horse-battery-staple\n"),
+    )
+    .expect("write");
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c", "read_file", json!({"path": "notes.txt"})),
+        Step::text("ok"),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default()).with_redactor(
+        smith_tools::Redactor::new().with_values(["correct-horse-battery-staple".to_owned()]),
+    );
+    let (_, events) = run(&mut s, "go").await;
+    let sent = format!("{:?}", p.requests()[1].messages);
+    let shown = format!("{events:?}");
+    for text in [&sent, &shown] {
+        assert!(!text.contains(token), "{text}");
+        assert!(!text.contains("correct-horse"), "{text}");
+        assert!(text.contains("[redacted: GitHub token]"), "{text}");
+        assert!(text.contains("[redacted: secret value]"), "{text}");
+    }
+}

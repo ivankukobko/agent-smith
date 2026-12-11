@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 mod command;
+mod rules;
 
 pub use command::{
     CommandLine, ShellSyntax, SimpleCommand, parse_command_line, parse_command_line_with,
@@ -331,7 +332,7 @@ impl Policy {
             || action
                 .commands
                 .iter()
-                .any(|argv| argv.is_empty() || first_match(&self.commands.ask, argv).is_some())
+                .any(|argv| argv.is_empty() || first_meaning(&self.commands.ask, argv).is_some())
         {
             return None;
         }
@@ -514,14 +515,14 @@ impl Policy {
         if argv.is_empty() {
             return Verdict::new(Deny, "empty command");
         }
-        if let Some(rule) = first_match(&self.commands.deny, argv) {
+        if let Some(rule) = first_meaning(&self.commands.deny, argv) {
             return Verdict::new(Deny, format!("matches deny rule {rule:?}"));
         }
         // Read-only is a hard floor: no rule (ask or allow, from any layer) can lift it.
         if self.approval == ApprovalMode::ReadOnly {
             return Verdict::new(Deny, "approval mode is read-only");
         }
-        if let Some(rule) = first_match(&self.commands.ask, argv) {
+        if let Some(rule) = first_meaning(&self.commands.ask, argv) {
             return Verdict::new(Ask, format!("matches ask rule {rule:?}"));
         }
         if let Some(rule) = first_match(&self.commands.allow, argv) {
@@ -574,13 +575,14 @@ fn program_name(arg0: &str) -> String {
     normalize_program_name(arg0)
 }
 
+/// The first `allow` rule that is a prefix of `argv`.
 fn first_match<'a>(rules: &'a [Vec<String>], argv: &[String]) -> Option<&'a Vec<String>> {
-    let program = program_name(&argv[0]);
-    rules.iter().find(|rule| {
-        rule.len() <= argv.len()
-            && rule.first().is_some_and(|p| program_name(p) == program)
-            && rule[1..] == argv[1..rule.len()]
-    })
+    rules.iter().find(|rule| rules::prefix_match(rule, argv))
+}
+
+/// The first `deny`/`ask` rule that `argv` means, however it is spelled (`git -C x push`, `rm -r -f`).
+fn first_meaning<'a>(rules: &'a [Vec<String>], argv: &[String]) -> Option<&'a Vec<String>> {
+    rules.iter().find(|rule| rules::meaning_match(rule, argv))
 }
 
 /// The user's home directory, canonicalized when possible, for `~/` patterns.
@@ -858,6 +860,22 @@ mod tests {
         assert_eq!(
             p.authorize_command(&argv("git status --short")).decision,
             Decision::Allow
+        );
+        // Deny and ask rules see through global options and flag spelling; allow rules don't.
+        assert_eq!(
+            p.authorize_command(&argv("git -C .. push origin")).decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            p.authorize_command(&argv("git --no-pager commit -m x"))
+                .decision,
+            Decision::Ask
+        );
+        assert_eq!(
+            policy(ApprovalMode::Ask)
+                .authorize_command(&argv("git -C .. status"))
+                .decision,
+            Decision::Ask
         );
         assert_eq!(
             p.authorize_command(&argv("make")).decision,

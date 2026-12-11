@@ -168,11 +168,20 @@ sharing, which Landlock can't see into: smith then warns and asks, see `sandbox.
 macOS (Seatbelt), every command runs in a
 sandbox: it can write only in the workspace, temp directories and build caches, can't read `~/.ssh`, `~/.aws`
 and the other `read_deny` paths, has no network, and can't see the agent's environment. macOS also keeps it out of
-`.env` files and `.git/hooks` inside the workspace; Linux can't (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
+`.env` files and `.git/hooks` inside the workspace. Linux can't deny those (Landlock can only grant access), so
+there smith puts `.git/hooks`, `.git/config` and `.agent-smith` back after each command that changed them, and
+tells the model; `.env` stays readable (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)). Commands also run
+under resource limits (`[sandbox.limits]`: process count, file size, and optionally memory and CPU time), so a
+fork bomb or a runaway write stops there.
 On macOS a command also can't reach other programs' services (the keychain, the pasteboard, opening apps); with
 `network = true` it may ask the system whether a server's certificate is trusted. Neither sandbox lets commands
 write to your terminal (`/dev/tty`).
 Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
+
+Tool output is checked for secrets before the model sees it: API keys and tokens in known formats (GitHub,
+OpenAI, Anthropic, AWS, Slack, Stripe, …), private keys, and the values of smith's own secret environment
+variables become `[redacted: …]`, also in the audit log. It is best effort; `policy.redact_secrets = false`
+turns it off.
 
 When smith itself runs in a container (the Docker wrapper above), `sandbox.mode = "container"` makes the container
 the sandbox: smith adds no file rules, so commands can use whatever is mounted into it, and they still get no
@@ -196,7 +205,12 @@ writable_roots = ["~/go/pkg/mod"]  # more writable directories
 ```toml
 [policy.commands]
 allow = [["cargo", "test"], ["cargo", "check"], ["git", "status"], ["git", "diff"]]
+deny = [["git", "push"], ["rm", "-rf"]]
 ```
+
+Allow rules match only their exact prefix (`git -C ../other status` asks). Deny and ask rules match however the
+command is spelled: `git -C . push`, `git --no-pager push` and `rm -r -f`, `rm -fr` or `rm -R --force` are all
+caught by the rules above.
 
 In an editor, "Always allow" covers the program and its subcommand for the session (`cargo test`, not all of
 `cargo`), and is not offered for lines that can't be checked, that matched an `ask` rule, that write a file

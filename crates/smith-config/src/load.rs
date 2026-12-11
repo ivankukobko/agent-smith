@@ -338,6 +338,43 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                 for sk in sub("sandbox").into_iter().flat_map(Table::keys) {
                     if sk == "network" && !project.sandbox.network {
                         config.sandbox.network = false;
+                    } else if sk == "limits" {
+                        // Limits can only get tighter: a lower non-zero value, or one where there was none.
+                        let limits = sub("sandbox")
+                            .and_then(|t| t.get("limits"))
+                            .and_then(Value::as_table);
+                        let (mine, theirs) = (&mut config.sandbox.limits, project.sandbox.limits);
+                        for (key, value, wanted) in [
+                            (
+                                "max_processes",
+                                &mut mine.max_processes,
+                                theirs.max_processes,
+                            ),
+                            (
+                                "max_file_size_mb",
+                                &mut mine.max_file_size_mb,
+                                theirs.max_file_size_mb,
+                            ),
+                            (
+                                "max_memory_mb",
+                                &mut mine.max_memory_mb,
+                                theirs.max_memory_mb,
+                            ),
+                            (
+                                "max_cpu_seconds",
+                                &mut mine.max_cpu_seconds,
+                                theirs.max_cpu_seconds,
+                            ),
+                        ] {
+                            if !limits.is_some_and(|t| t.contains_key(key)) {
+                                continue;
+                            }
+                            if wanted > 0 && (*value == 0 || wanted < *value) {
+                                *value = wanted;
+                            } else if wanted != *value {
+                                ignored.push(format!("sandbox.limits.{key}"));
+                            }
+                        }
                     } else {
                         ignored.push(format!("sandbox.{sk}"));
                     }
@@ -363,7 +400,9 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                 let section =
                     |name: &str| policy.and_then(|p| p.get(name)).and_then(Value::as_table);
                 for pk in policy.into_iter().flat_map(Table::keys) {
-                    if pk != "commands" && pk != "paths" && pk != "web" {
+                    if pk == "redact_secrets" && project.policy.redact_secrets {
+                        config.policy.redact_secrets = true;
+                    } else if pk != "commands" && pk != "paths" && pk != "web" {
                         ignored.push(format!("policy.{pk}"));
                     }
                 }
@@ -587,6 +626,41 @@ mod tests {
         assert!(ignored.contains(&"mcp.tool_loading".to_owned()));
         assert!(ignored.contains(&"mcp.lazy_over".to_owned()));
         assert!(ignored.contains(&"sessions.keep".to_owned()));
+    }
+
+    #[test]
+    fn untrusted_can_only_tighten_sandbox_limits_and_turn_redaction_on() {
+        let mut cfg = Config::default();
+        cfg.sandbox.limits.max_memory_mb = 0;
+        cfg.policy.redact_secrets = false;
+        let raw = table(
+            "[sandbox.limits]\nmax_processes = 100\nmax_file_size_mb = 0\nmax_memory_mb = 512\n\
+             max_cpu_seconds = 0\n[policy]\nredact_secrets = true\n",
+        );
+        let project: Config = Value::Table(raw.clone()).try_into().expect("config");
+        let ignored = apply_untrusted(&mut cfg, &raw, &project);
+        let limits = cfg.sandbox.limits;
+        assert_eq!(limits.max_processes, 100, "lower: taken");
+        assert_eq!(
+            limits.max_file_size_mb, 4096,
+            "0 would turn it off: ignored"
+        );
+        assert_eq!(limits.max_memory_mb, 512, "one where there was none: taken");
+        assert_eq!(limits.max_cpu_seconds, 0, "unchanged");
+        assert!(cfg.policy.redact_secrets);
+        assert_eq!(ignored, ["sandbox.limits.max_file_size_mb"]);
+
+        let mut cfg = Config::default();
+        let raw =
+            table("[sandbox.limits]\nmax_processes = 100000\n[policy]\nredact_secrets = false\n");
+        let project: Config = Value::Table(raw.clone()).try_into().expect("config");
+        let ignored = apply_untrusted(&mut cfg, &raw, &project);
+        assert_eq!(cfg.sandbox.limits.max_processes, 4096);
+        assert!(cfg.policy.redact_secrets);
+        assert_eq!(
+            ignored,
+            ["policy.redact_secrets", "sandbox.limits.max_processes"]
+        );
     }
 
     #[test]

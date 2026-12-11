@@ -22,7 +22,7 @@ pub use model::{
     ApprovalMode, AutoCompact, CONFIG_VERSION, CommandRules, CompactionConfig, Config, Effort,
     HookConfig, HookEvent, Limits, McpConfig, McpOAuthConfig, McpServerConfig, ModelInfo,
     NotificationsConfig, NotifyMethod, NotifyWhen, PathRules, PolicyConfig, ProviderConfig,
-    ProviderKind, SandboxConfig, SandboxMode, SessionsConfig, ToolLoading, WebRules,
+    ProviderKind, SandboxConfig, SandboxLimits, SandboxMode, SessionsConfig, ToolLoading, WebRules,
     mcp_url_allowed,
 };
 pub use secret::{Secret, SecretError, SecretRef, expand_secrets};

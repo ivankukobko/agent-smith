@@ -294,6 +294,7 @@ mod tests {
             protected: vec![PathBuf::from("/w/.git/hooks")],
             network: false,
             container: false,
+            limits: crate::Limits::default(),
         };
         let p = profile(&spec);
         for part in [

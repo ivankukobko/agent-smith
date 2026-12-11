@@ -37,7 +37,7 @@ allowed the domain, network-capable MCP servers are behind policy, and secrets a
 | Control | What it stops | Where |
 |---|---|---|
 | Single policy choke point: each tool describes its call (kind, resolved paths, commands) and `Policy::authorize` decides on all of it | Tools bypassing rules | all OSes |
-| Allow/deny/ask rules on **parsed argv**; deny beats allow; compound commands (`&&`, pipes, redirects, `-c`, `eval`), inline code (`python -c`, `node -e`, risky `awk`), `export` of `PATH`/`LD_*`/`GIT_*`-like variables, and programs that run commands outside the sandbox (`docker`, `ssh`) → ask | Accidental auto-approval | all OSes |
+| Allow/deny/ask rules on **parsed argv**; deny beats allow; deny and ask rules match what the command means (global options such as `git -C x`, `cargo +nightly`, `kubectl -n x` skipped; flags bundled, split, reordered or long: `rm -r -f`, `rm -R --force` match `rm -rf`), allow rules only their exact prefix; compound commands (`&&`, pipes, redirects, `-c`, `eval`), inline code (`python -c`, `node -e`, risky `awk`), `export` of `PATH`/`LD_*`/`GIT_*`-like variables, and programs that run commands outside the sandbox (`docker`, `ssh`) → ask | Accidental auto-approval | all OSes |
 | **Project config can only narrow** until the workspace is trusted; trust pinned to the file hash | Malicious repo widening permissions, adding MCP servers, redirecting `base_url` to steal API keys | all OSes |
 | Secrets only as references (`${env:X}`, `keyring:x`); config with a literal `api_key` is rejected | Secrets in dotfiles, transcripts, screenshots | all OSes |
 | OS sandbox: write only to workspace + temp, deny reads of secret paths, **no network**, no `/dev/tty`; on macOS only a few system Mach services (no keychain, pasteboard, LaunchServices; certificate trust only with the network on) | Damage outside workspace, exfiltration via commands | Linux (Landlock + seccomp), macOS (Seatbelt) |
@@ -46,7 +46,7 @@ allowed the domain, network-capable MCP servers are behind policy, and secrets a
 | Capability-based file access (`cap-std` / `openat2 RESOLVE_BENEATH`) for built-in tools; `read_deny` checked on the path as given and after resolving symlinks; only regular files are read | `..`, symlink, junction and TOCTOU escapes; `notes.txt -> .env`; FIFOs that block | all OSes |
 | Workspace checkpoints: the original of every file an edit tool changes is saved per prompt, outside the workspace; `smith undo` restores them | Damage inside the workspace by the edit tools (shell commands are not checkpointed yet) | all OSes |
 | Edit tools: `write_deny` (default `.git`, `.agent-smith` and everything in `read_deny`) checked on the path and on where symlinks lead; no change to a file the agent hasn't read or that changed since; atomic replace keeping permissions | Planting git hooks or `core.fsmonitor`, editing its own config, clobbering the user's concurrent edits | all OSes |
-| Resource limits, timeouts, process-tree kill | Fork bombs, runaway processes, hangs | cgroups/rlimits, Job objects |
+| Resource limits (`[sandbox.limits]`): process count over the user's current one (default +4096), file size (4 GiB), opt-in memory and CPU time per process; set by the sandbox helper with `setrlimit` before the command starts, so it can't raise them. Timeouts, process-tree kill | Fork bombs, runaway processes, disk-filling files, hangs | Linux, macOS (memory: Linux only); container backend: `--pids-limit` |
 | Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |
 | The TUI's side panel asks only the current model's server, and only on a loopback address (no proxy); it runs `/usr/sbin/ioreg` on macOS and `nvidia-smi` from `PATH` elsewhere, with fixed arguments, and only while shown | Resource monitoring reaching the network or running model-chosen commands | all OSes |
 | A goal's `--until` command runs without approval because the user typed it, but in the OS sandbox like the agent's commands (it runs after the agent changed files, so it may run code the agent wrote), under the tool timeout, and is recorded in the audit log | Model-written code running unsandboxed through a check | Linux, macOS |
@@ -61,7 +61,7 @@ allowed the domain, network-capable MCP servers are behind policy, and secrets a
 | ACP: stdout carries protocol frames only; permission prompts go to the editor; "always allow" is per session and per tool, never persisted; MCP servers sent by the editor run like configured ones but always sandboxed without network (stdio) or asking before each call (HTTP), pinned, and can be turned off with `mcp.editor_servers = false` | Log lines corrupting the protocol, silent approvals outliving the session, unvetted servers | all OSes |
 | Local MCP servers run in the command sandbox (network only per server opt-in) with the command environment plus their own configured variables; tools namespaced `server__tool` and approved like commands; name, description and schema pinned by hash on first use, new or changed tools withheld until `smith mcp pin`; project-config servers ignored until trusted | Malicious or compromised MCP servers, tool poisoning and rug pulls, shadowing built-in tools | Linux, macOS (elsewhere servers run unsandboxed, with a warning) |
 | Remote MCP servers: tools ask before every call in every mode unless the user sets `auto_approve` on that server; `https://` only (plain HTTP to loopback only), redirects not followed; header secrets only as references; OAuth with PKCE and a `resource` indicator, tokens stored 0600 per server name + URL and never sent elsewhere; tool descriptions pinned like local servers | Exfiltration through tool arguments, token theft or replay to another server, credentials in config files | all OSes |
-| Best-effort secret redaction on tool output and logs | Accidental secret exposure to the model/provider | all OSes |
+| Best-effort secret redaction of every tool result (built-in, MCP, subagent, hook) before the model, the audit log or a frontend sees it: known token formats (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Google, Stripe, Hugging Face, npm, PyPI, JWTs, private-key blocks) and the values of smith's own secret-looking environment variables; `policy.redact_secrets` (on; an untrusted project can only turn it on) | Accidental secret exposure to the model/provider, e.g. `cat .env` where the sandbox can't deny it (Linux) | all OSes |
 | Audit log of every tool call: input (long strings as length + hash), decision, reason, approval, outcome; `0600`, appended per line; no decision record, no call | Undetected misuse; not knowing what an agent did | all OSes |
 | cargo-deny / cargo-audit / pinned toolchain / signed, attested releases | Supply chain | build |
 
@@ -75,12 +75,13 @@ runs on Linux (Landlock ABI 8 in Docker) and macOS and must not skip in CI.
 | Commands write only to the workspace, temp dirs, build caches (`~/.cargo/registry`, `~/.cache`, `~/.npm`, …) and `sandbox.writable_roots` | ✅ | ✅ | ❌ relies on approvals |
 | Commands can't read `read_deny` paths outside those writable dirs (`~/.ssh`, `~/.aws`, …), also through symlinks | ✅ | ✅ | ❌ |
 | … nor inside them (`**/.env` in the workspace) | ❌ Landlock can only grant, so a writable dir is wholly readable | ✅ | ❌ |
-| Commands can't write `.git/hooks`, `.git/config`, `.agent-smith` (the edit tools can't on any OS) | ❌ same reason | ✅ | ❌ |
+| Commands can't change `.git/hooks`, `.git/config`, `.agent-smith` (the edit tools can't on any OS) | ⚠️ the writes succeed, but smith snapshots these paths before each command and puts them back after it (no symlinks followed), telling the model; a process the command leaves running in its own session, or a stdio MCP server, can still write them | ✅ denied | ❌ |
 | No network by default: no TCP/UDP sockets, no `connect` (also not to Unix sockets such as Docker's), no io_uring | ✅ seccomp | ✅ `deny network*` | ❌ |
 | Commands can't read the agent's environment (API keys): not passed to them, and other processes' `/proc/*/environ` / `ps -E` blocked | ✅ (Landlock blocks ptrace-class access to processes outside the sandbox) | ✅ (`process-info*`, `kern.procargs*`) | env allowlist only |
 | Auto mode runs commands without asking only inside a sandbox | ✅ | ✅ | asks |
 | Process-tree kill on exit, timeout, cancel | ✅ process groups | ✅ process groups | `taskkill /T` |
-| CPU / memory / process-count limits | ❌ not yet | ❌ not yet | ❌ |
+| Process-count, file-size, CPU-time limits (rlimits) | ✅ (process count not for root, and in the container backend left to `--pids-limit`) | ✅ | ❌ |
+| Memory limit | ✅ opt-in, per process (`RLIMIT_DATA`) | ❌ not enforced by macOS | ❌ |
 | Built-in file tools confined to the workspace | ✅ | ✅ | ✅ |
 
 Side effects of the Linux approach: directories on the way to a denied path (`/`, `/home`, your home) can't be
@@ -125,20 +126,24 @@ the sandbox; on Windows v1 it does not.
   for code that must not leave the machine.
 - Prompt injection can still make the agent do wrong things *inside the workspace*. Checkpoints make that recoverable,
   not impossible.
-- Redaction is pattern-based and will miss secrets.
+- Redaction is pattern-based and will miss secrets: a password in a config file looks like any other string. It
+  also hides a secret only when it appears whole; output that splits or encodes one gets through.
 - Seatbelt (`sandbox-exec`) is deprecated by Apple, though still functional and widely used.
 - A trusted workspace's config is fully trusted.
 - Inside the sandbox, commands still run the project's own code (`cargo test` runs build scripts and tests)
   with full access to the workspace: they can change any file there (not checkpointed), and on Linux read
-  `.env` and write `.git/hooks`. A planted hook runs later, outside the sandbox, when *you* run git. Review
-  `git status` after letting an agent run commands in an untrusted repository.
+  `.env` (redaction hides recognizable keys, not every secret). On Linux `.git/hooks` and `.git/config` are put
+  back after each command, but a background process started with `setsid` can write them later, and a planted
+  hook runs outside the sandbox when *you* run git. Review `git status` after letting an agent run commands in an
+  untrusted repository.
 - Where no sandbox is available, an approved or allow-listed command runs with the user's full permissions.
   Path checks on command lines only see what is written on the line, not what the programs do.
 - Build caches are writable so offline builds work; a command could poison them (e.g. a crate in
   `~/.cargo/registry`) to affect later builds outside the sandbox.
-- Deny rules match the parsed argv by prefix; `git -C . push` or a variable (`git $X`) gets past
-  `deny = [["git", "push"]]` and falls through to the approval mode. Rules decide when to ask; they are not a
-  security boundary.
+- Deny and ask rules see through global options and flag spellings, but not through what the argv doesn't
+  show: a variable (`git $X`), a program's own aliases (`[alias] p = push`), or an unknown global option that
+  takes a value (`git --unknown x push`) gets past `deny = [["git", "push"]]` and falls through to the approval
+  mode. Rules decide when to ask; they are not a security boundary.
 - File contents an editor embeds in an ACP prompt (an @-mention) reach the model as typed, without the
   `read_deny` check the built-in tools apply: the user attached them. Path mentions without contents still go
   through `read_file` and its checks.
