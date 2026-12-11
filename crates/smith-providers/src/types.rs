@@ -26,6 +26,51 @@ pub enum ContentBlock {
         content: String,
         is_error: bool,
     },
+    /// An image the user attached, base64-encoded (user messages only).
+    Image {
+        media_type: String,
+        data: String,
+    },
+}
+
+/// Largest image attached, in bytes: base64 makes it about 5 MB, the most hosted APIs take.
+pub const MAX_IMAGE_BYTES: usize = 3_750_000;
+
+impl ContentBlock {
+    /// An image block from a file's bytes; the error says why it can't be one (not PNG, JPEG, GIF or WebP, or
+    /// too large).
+    pub fn image(bytes: &[u8]) -> Result<Self, String> {
+        let media_type = image_type(bytes)
+            .ok_or("not a PNG, JPEG, GIF or WebP image")?
+            .to_owned();
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "{} KB is too large (at most {} KB)",
+                bytes.len() / 1000,
+                MAX_IMAGE_BYTES / 1000
+            ));
+        }
+        use base64::Engine;
+        Ok(Self::Image {
+            media_type,
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    }
+}
+
+/// The image type, from the file's first bytes.
+pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

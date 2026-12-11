@@ -96,6 +96,9 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
                     ContentBlock::ToolResult { tool_use_id, content, is_error } => Some(json!({
                         "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error,
                     })),
+                    ContentBlock::Image { media_type, data } => Some(json!({
+                        "type": "image", "source": {"type": "base64", "media_type": media_type, "data": data},
+                    })),
                 })
                 .collect();
             let role = match m.role {
@@ -277,5 +280,35 @@ impl Decoder for AnthropicDecoder {
                 "stream ended before message_stop".into(),
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::{ContentBlock, Message, Role};
+
+    #[test]
+    fn images_go_as_base64_sources() {
+        let req = ChatRequest {
+            model: "m".into(),
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::image(b"GIF89a..").expect("image")],
+            }],
+            tools: Vec::new(),
+            max_output_tokens: 10,
+            effort: None,
+        };
+        let body = request_body(&req);
+        assert_eq!(
+            body["messages"][0]["content"][0],
+            serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/gif", "data": "R0lGODlhLi4="}})
+        );
+        assert!(ContentBlock::image(b"plain text").is_err());
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(crate::MAX_IMAGE_BYTES + 1, 0);
+        assert!(ContentBlock::image(&big).is_err_and(|e| e.contains("too large")));
     }
 }

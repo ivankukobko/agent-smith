@@ -4,7 +4,8 @@ use agent_client_protocol::v1::schema as acp;
 
 /// Flattens a prompt. Text stays as typed; an @-mention becomes `@path` inline. When the client embedded the
 /// file's contents, they're appended after the message in a `<context>` block, so the model doesn't have to
-/// read it again. Images, audio and binary resources aren't supported yet and are replaced by a note.
+/// read it again. Images go separately ([`prompt_images`]); audio and binary resources aren't supported and are
+/// replaced by a note.
 pub fn prompt_text(blocks: &[acp::ContentBlock]) -> String {
     let mut text = String::new();
     let mut context = String::new();
@@ -33,13 +34,44 @@ pub fn prompt_text(blocks: &[acp::ContentBlock]) -> String {
                 }
                 _ => text.push_str("[attachment omitted: not supported]"),
             },
-            acp::ContentBlock::Image(_) => text.push_str("[image omitted: not supported]"),
+            acp::ContentBlock::Image(image) => {
+                if let Err(why) = image_block(image) {
+                    text.push_str(&format!("[image omitted: {why}]"));
+                }
+            }
             acp::ContentBlock::Audio(_) => text.push_str("[audio omitted: not supported]"),
             _ => text.push_str("[content omitted: not supported]"),
         }
     }
     text.push_str(&context);
     text
+}
+
+/// The prompt's images, for the model (those it can't take are noted in [`prompt_text`] instead).
+pub fn prompt_images(blocks: &[acp::ContentBlock]) -> Vec<smith_providers::ContentBlock> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            acp::ContentBlock::Image(image) => image_block(image).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+fn image_block(image: &acp::ImageContent) -> Result<smith_providers::ContentBlock, String> {
+    if !matches!(
+        image.mime_type.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return Err(format!("{} isn't supported", image.mime_type));
+    }
+    if image.data.len() / 4 * 3 > smith_providers::MAX_IMAGE_BYTES {
+        return Err("too large".into());
+    }
+    Ok(smith_providers::ContentBlock::Image {
+        media_type: image.mime_type.clone(),
+        data: image.data.clone(),
+    })
 }
 
 /// A `file://` URI as a plain path (the tools accept absolute paths inside the workspace); other URIs as is.
@@ -103,11 +135,19 @@ mod tests {
             )),
             text("."),
             acp::ContentBlock::Image(acp::ImageContent::new("AAAA", "image/png")),
+            acp::ContentBlock::Image(acp::ImageContent::new("AAAA", "image/tiff")),
         ];
         assert_eq!(
             prompt_text(&prompt),
-            "Compare @/work/my dir/a.rs with @/work/b.rs.[image omitted: not supported]\
+            "Compare @/work/my dir/a.rs with @/work/b.rs.[image omitted: image/tiff isn't supported]\
              \n\n<context source=\"/work/b.rs\">\nfn b() {}\n</context>"
+        );
+        assert_eq!(
+            prompt_images(&prompt),
+            [smith_providers::ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "AAAA".into()
+            }]
         );
     }
 

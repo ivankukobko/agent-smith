@@ -106,7 +106,26 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
                     }
                 }
                 let text = msg.text();
-                if !text.is_empty() {
+                let images: Vec<Value> = msg
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Image { media_type, data } => Some(json!({
+                            "type": "image_url",
+                            "image_url": {"url": format!("data:{media_type};base64,{data}")},
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                if !images.is_empty() {
+                    // With images, content is a list of parts: the text first, then the images.
+                    let mut parts = Vec::new();
+                    if !text.is_empty() {
+                        parts.push(json!({"type": "text", "text": text}));
+                    }
+                    parts.extend(images);
+                    messages.push(json!({"role": "user", "content": parts}));
+                } else if !text.is_empty() {
                     messages.push(json!({"role": "user", "content": text}));
                 }
             }
@@ -315,5 +334,40 @@ impl Decoder for OpenAiDecoder {
     fn finish(&mut self, out: &mut VecDeque<Result<StreamEvent, ProviderError>>) {
         // Servers that omit `[DONE]` still end cleanly.
         self.flush(out);
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::{ContentBlock, Message, Role};
+
+    #[test]
+    fn images_go_as_content_parts_after_the_text() {
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let req = ChatRequest {
+            model: "m".into(),
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::image(png).expect("image"),
+                    ContentBlock::Text {
+                        text: "what's this?".into(),
+                    },
+                ],
+            }],
+            tools: Vec::new(),
+            max_output_tokens: 10,
+            effort: None,
+        };
+        let body = request_body(&req, OpenAiFlavor::Compatible);
+        assert_eq!(
+            body["messages"][0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "what's this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgpyZXN0"}},
+            ])
+        );
     }
 }

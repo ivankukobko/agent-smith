@@ -1280,6 +1280,8 @@ impl App {
         if self.pending.is_some() || self.picker.is_some() {
             return;
         }
+        // A dropped image file arrives as its path: attach it.
+        let text = complete::image_mention(text).unwrap_or_else(|| text.to_owned());
         for c in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
             self.insert(c);
         }

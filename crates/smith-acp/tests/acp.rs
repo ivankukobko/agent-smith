@@ -238,7 +238,7 @@ async fn a_prompt_streams_tool_calls_and_the_answer() {
             Some("agent-smith")
         );
         assert!(init.agent_capabilities.prompt_capabilities.embedded_context);
-        assert!(!init.agent_capabilities.prompt_capabilities.image);
+        assert!(init.agent_capabilities.prompt_capabilities.image);
 
         let id = new_session(&cx, &root2).await?;
         let response = cx

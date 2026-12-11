@@ -28,7 +28,7 @@ use smith_tools::{Editor, TerminalCommand, TerminalOutput};
 
 mod prompt;
 
-pub use prompt::prompt_text;
+pub use prompt::{prompt_images, prompt_text};
 
 /// Builds sessions for the adapter. The CLI loads config for the session's directory; tests script the model.
 pub trait SessionFactory: Send + Sync + 'static {
@@ -228,7 +228,11 @@ impl Shared {
         self.notices.store(notices, Ordering::Relaxed);
         *lock(&self.capabilities) = req.client_capabilities.clone();
         let capabilities = acp::AgentCapabilities::new()
-            .prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true))
+            .prompt_capabilities(
+                acp::PromptCapabilities::new()
+                    .embedded_context(true)
+                    .image(true),
+            )
             .mcp_capabilities(acp::McpCapabilities::new().http(true));
         responder.respond(
             // We speak v1 only. The spec: echo the client's version if supported, else answer with ours and
@@ -361,7 +365,8 @@ impl Shared {
             ));
         };
         let text = prompt_text(&req.prompt);
-        if text.trim().is_empty() {
+        let images = prompt_images(&req.prompt);
+        if text.trim().is_empty() && images.is_empty() {
             return responder.respond_with_error(error(
                 ErrorCode::INVALID_PARAMS,
                 "empty prompt: send at least one text block",
@@ -389,7 +394,7 @@ impl Shared {
             let request_cancelled = responder.cancellation();
             let on_request_cancel = cancel.clone();
             let result = tokio::select! {
-                result = run_prompt(&slot, &cx, &req.session_id, &text, &cancel, notices) => result,
+                result = run_prompt(&slot, &cx, &req.session_id, &text, images, &cancel, notices) => result,
                 () = async move {
                     request_cancelled.cancelled().await;
                     on_request_cancel.cancel();
@@ -420,6 +425,7 @@ async fn run_prompt(
     cx: &ConnectionTo<Client>,
     session_id: &acp::SessionId,
     text: &str,
+    images: Vec<smith_providers::ContentBlock>,
     cancel: &CancellationToken,
     notices: bool,
 ) -> Result<acp::PromptResponse, Error> {
@@ -481,7 +487,11 @@ async fn run_prompt(
             .run_goal(goal, &mut on_event, cancel)
             .await
             .map(|r| r.last),
-        None => session.run(text, &mut on_event, cancel).await,
+        None => {
+            session
+                .run_with_images(text, images, &mut on_event, cancel)
+                .await
+        }
     }
     .map_err(|e| error(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
     match &report.stop {

@@ -915,7 +915,20 @@ impl Session {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> Result<TurnReport, CoreError> {
-        let result = self.run_prompt(prompt, on_event, cancel).await;
+        self.run_with_images(prompt, Vec::new(), on_event, cancel)
+            .await
+    }
+
+    /// [`Session::run`] with images the user attached (made with [`ContentBlock::image`]), sent before the
+    /// prompt's text.
+    pub async fn run_with_images(
+        &mut self,
+        prompt: &str,
+        images: Vec<ContentBlock>,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<TurnReport, CoreError> {
+        let result = self.run_prompt(prompt, images, on_event, cancel).await;
         self.edit_guard = None;
         result
     }
@@ -923,6 +936,7 @@ impl Session {
     async fn run_prompt(
         &mut self,
         prompt: &str,
+        images: Vec<ContentBlock>,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> Result<TurnReport, CoreError> {
@@ -938,6 +952,9 @@ impl Session {
             self.messages.last().map_or(0, |m| m.content.len()),
         );
         let label = self.next_label.take().unwrap_or_else(|| prompt.to_owned());
+        for image in images {
+            self.push_user_block(image);
+        }
         self.push_user_text(prompt);
         let checkpoint = self.workspace.begin_checkpoint(&label);
         self.marks.push(PromptMark {
@@ -1313,9 +1330,12 @@ impl Session {
     }
 
     fn push_user_text(&mut self, text: &str) {
-        let block = ContentBlock::Text {
+        self.push_user_block(ContentBlock::Text {
             text: text.to_owned(),
-        };
+        });
+    }
+
+    fn push_user_block(&mut self, block: ContentBlock) {
         match self.messages.last_mut() {
             Some(last) if last.role == Role::User => last.content.push(block),
             _ => self.messages.push(Message {
@@ -1357,8 +1377,11 @@ impl Session {
         }
         let (trimmed, bytes) = budget.make_room(&mut self.messages, bytes);
         let after = budget.tokens(bytes);
-        if trimmed.results + trimmed.texts > 0 {
+        if trimmed.results + trimmed.texts + trimmed.images > 0 {
             let mut what = Vec::new();
+            if trimmed.images > 0 {
+                what.push(format!("removed {} old image(s)", trimmed.images));
+            }
             if trimmed.results > 0 {
                 what.push(format!("elided {} old tool result(s)", trimmed.results));
             }

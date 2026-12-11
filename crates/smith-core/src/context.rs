@@ -42,7 +42,11 @@ pub(crate) struct ContextBudget {
 pub(crate) struct Trimmed {
     pub results: usize,
     pub texts: usize,
+    pub images: usize,
 }
+
+/// What an image is counted as: hosted models take ~1,500 tokens for a screenshot-sized one.
+const IMAGE_BYTES: usize = 5600;
 
 impl ContextBudget {
     /// Leaves room for the answer (up to a quarter of the window) and a 5% safety margin.
@@ -101,6 +105,13 @@ impl ContextBudget {
         for block in older.iter_mut().flat_map(|m| m.content.iter_mut()) {
             if size <= target {
                 return (trimmed, size);
+            }
+            if matches!(block, ContentBlock::Image { .. }) {
+                let note = "[agent-smith: an image the user attached was removed to fit the context window.]";
+                size = size.saturating_sub(IMAGE_BYTES) + note.len();
+                *block = ContentBlock::Text { text: note.into() };
+                trimmed.images += 1;
+                continue;
             }
             if let ContentBlock::ToolResult { content, .. } = block
                 && content.len() >= MIN_ELIDED_RESULT_BYTES
@@ -165,6 +176,7 @@ fn message_bytes(m: &Message) -> usize {
                     content,
                     ..
                 } => tool_use_id.len() + content.len(),
+                ContentBlock::Image { .. } => IMAGE_BYTES,
             })
             .sum::<usize>()
 }
@@ -245,7 +257,8 @@ mod tests {
             trimmed,
             Trimmed {
                 results: 1,
-                texts: 0
+                texts: 0,
+                images: 0
             }
         );
         assert_eq!(size, request_bytes("", &[], &messages));

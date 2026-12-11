@@ -21,7 +21,8 @@ pub use anthropic::AnthropicProvider;
 pub use openai::{OpenAiFlavor, OpenAiProvider};
 pub use sse::{SseEvent, SseParser};
 pub use types::{
-    ChatRequest, ContentBlock, FinishReason, Message, Role, StreamEvent, ToolDef, Usage,
+    ChatRequest, ContentBlock, FinishReason, MAX_IMAGE_BYTES, Message, Role, StreamEvent, ToolDef,
+    Usage, image_type,
 };
 
 pub type EventStream = BoxStream<'static, Result<StreamEvent, ProviderError>>;

@@ -98,6 +98,11 @@ Rules that hold the shape together:
   call and result are kept, and prompt marks are dropped. `[compaction] auto` runs it before a prompt that would
   fill `at_percent` of the window: by default for models not on a loopback address. Later: asking Ollama for the
   window (`/api/ps`) instead of configuring it.
+  *(done)* Images: `ContentBlock::Image` (base64, PNG/JPEG/GIF/WebP sniffed from the bytes, ≤ 3.75 MB) goes to
+  Anthropic as a base64 source and to OpenAI-compatible servers as a `data:` URL content part;
+  `Session::run_with_images` sends them before the prompt's text. The TUI attaches `@image` mentions and
+  dropped image paths, ACP the editor's image blocks (`promptCapabilities.image`). The context estimate counts
+  an image as ~1,600 tokens, and `make_room` drops old images first.
 - **Phase 3 — acting safely:** edit/write/shell inside the Linux and macOS sandboxes, network off by default, env scrubbing,
   checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals + Job objects.
   Slices:

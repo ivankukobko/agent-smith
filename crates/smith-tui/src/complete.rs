@@ -167,19 +167,73 @@ pub fn mention_at(input: &str, cursor: usize) -> Option<(usize, String)> {
     None
 }
 
-/// The paths `@mentioned` in `text`, in order, without trailing punctuation.
+/// The paths `@mentioned` in `text`: `@path`, or `@"path with spaces"`.
 pub fn mentions(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        let Some(path) = word.strip_prefix('@') else {
-            continue;
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let starts_word = at == 0 || rest[..at].ends_with(char::is_whitespace);
+        let after = &rest[at + 1..];
+        let (path, next) = match after.strip_prefix('"') {
+            Some(quoted) if starts_word => match quoted.find('"') {
+                Some(end) => (quoted[..end].to_owned(), &quoted[end + 1..]),
+                None => (String::new(), after),
+            },
+            _ => {
+                let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                let word = &after[..end];
+                let path = if starts_word {
+                    word.trim_end_matches([',', '.', ';', ':', ')', '?', '!', '"', '\''])
+                } else {
+                    ""
+                };
+                (path.to_owned(), &after[end..])
+            }
         };
-        let path = path.trim_end_matches([',', '.', ';', ':', ')', '?', '!', '"', '\'']);
-        if !path.is_empty() && !out.iter().any(|p| p == path) {
-            out.push(path.to_owned());
+        if !path.is_empty() && !out.contains(&path) {
+            out.push(path);
         }
+        rest = next;
     }
     out
+}
+
+/// Image files attach as images.
+pub fn is_image_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// A pasted or dropped path to an image file, as a mention: terminals paste dropped files as paths, quoted or
+/// with `\ ` for spaces. `None` when `pasted` isn't one path to an existing image.
+pub fn image_mention(pasted: &str) -> Option<String> {
+    let text = pasted.trim();
+    if text.contains('\n') {
+        return None;
+    }
+    let path = if let Some(inner) = text
+        .strip_prefix('\'')
+        .and_then(|t| t.strip_suffix('\''))
+        .or_else(|| text.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
+    {
+        inner.to_owned()
+    } else {
+        text.replace("\\ ", " ")
+    };
+    let path = path.strip_prefix("file://").unwrap_or(&path).to_owned();
+    if !is_image_path(&path) || !std::path::Path::new(&path).is_absolute() {
+        return None;
+    }
+    if !std::path::Path::new(&path).is_file() || path.contains('"') {
+        return None;
+    }
+    Some(if path.contains(char::is_whitespace) {
+        format!("@\"{path}\" ")
+    } else {
+        format!("@{path} ")
+    })
 }
 
 #[cfg(test)]
@@ -223,6 +277,36 @@ mod tests {
             mentions("compare @src/a.rs, @b.md and @src/a.rs. a@b.c @"),
             ["src/a.rs", "b.md"]
         );
+        assert_eq!(
+            mentions(r#"see @"/Users/me/Desktop/Screenshot at 10.15.png" and @x.rs"#),
+            ["/Users/me/Desktop/Screenshot at 10.15.png", "x.rs"]
+        );
+    }
+
+    #[test]
+    fn dropped_image_paths_become_mentions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shot = tmp.path().join("Screen Shot 1.png");
+        std::fs::write(&shot, b"x").expect("write");
+        let path = shot.display().to_string();
+        let quoted = format!("@\"{path}\" ");
+        assert_eq!(
+            image_mention(&path.replace(' ', "\\ ")).as_deref(),
+            Some(quoted.as_str())
+        );
+        assert_eq!(
+            image_mention(&format!("'{path}'")).as_deref(),
+            Some(quoted.as_str())
+        );
+        assert_eq!(
+            image_mention(&format!("file://{path}\n")).as_deref(),
+            Some(quoted.as_str())
+        );
+        assert_eq!(image_mention("Screen Shot 1.png"), None, "relative");
+        assert_eq!(image_mention(&format!("{path}\nmore")), None);
+        let text = tmp.path().join("notes.txt");
+        std::fs::write(&text, b"x").expect("write");
+        assert_eq!(image_mention(&text.display().to_string()), None);
     }
 
     #[test]

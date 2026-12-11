@@ -65,6 +65,7 @@ pub(crate) fn transcript(messages: &[Message]) -> String {
                 ContentBlock::ToolUse { name, input, .. } => {
                     out.push_str(&format!("Agent called {name} {input}\n\n"));
                 }
+                ContentBlock::Image { .. } => out.push_str("User attached an image.\n\n"),
                 ContentBlock::ToolResult {
                     content, is_error, ..
                 } => {

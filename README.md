@@ -248,6 +248,10 @@ they're on a loopback address.
 
 **Files and commands.** `@path` in a prompt attaches that file's contents (up to 100 KB each), and the agent
 counts it as read, so it can edit it straight away; files `read_deny` covers aren't listed or attached.
+`@shot.png` (PNG, JPEG, GIF or WebP, up to 3.75 MB) attaches an image for models that take them; it can be
+anywhere by an absolute or `~/` path, `@"…"` quotes a path with spaces, and dragging an image file into the
+terminal types its mention for you. Editors attach images over ACP too. Old images are the first thing dropped
+when the context window fills up.
 `!command` runs a command in your own shell in the workspace, like a terminal would (no approval and no
 sandbox, since you typed it; Ctrl+C stops it), shows its output, and gives it to the model with your next
 prompt. Prompts sent while one is running wait their turn; if that one fails or is cancelled, they come back

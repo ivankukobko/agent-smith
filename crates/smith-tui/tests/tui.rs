@@ -1191,3 +1191,37 @@ async fn compact_replaces_the_conversation_with_its_summary() {
     assert!(texts[0].ends_with("We talked about the first question."));
     assert_eq!(texts[1], "second question");
 }
+
+/// `@shot.png` attaches the image: it goes to the model before the prompt's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn mentioned_images_are_attached() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("shot.png"), b"\x89PNG\r\n\x1a\npixels").expect("write");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("a tiny image")]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("what is in @shot.png?")),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    let sent = &provider.requests()[0].messages[0].content;
+    assert!(
+        matches!(&sent[0], ContentBlock::Image { media_type, .. } if media_type == "image/png"),
+        "{sent:?}"
+    );
+    assert!(matches!(&sent[1], ContentBlock::Text { text } if text == "what is in @shot.png?"));
+    assert!(
+        app.entries
+            .iter()
+            .any(|e| matches!(e, Entry::Notice(n) if n == "attached shot.png (image, 1 KB)")),
+        "{:#?}",
+        app.entries
+    );
+}

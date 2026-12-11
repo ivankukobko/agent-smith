@@ -187,14 +187,30 @@ const MAX_LISTED_FILES: usize = 50_000;
 const MAX_ATTACHED_FILE: usize = 100 * 1024;
 const MAX_ATTACHED_TOTAL: usize = 400 * 1024;
 
-/// `prompt` with the files it `@mentions` attached after it (those that exist and may be read; each is then
-/// counted as read, so the model can edit it), and what was attached, for the user.
-fn attach_mentions(session: &Session, prompt: &str) -> (String, Vec<String>) {
+/// The files `@mentioned` in `prompt`, attached: text files appended to the prompt (so the model needn't read
+/// them), images (`.png`, `.jpg`, `.gif`, `.webp`) as image blocks. Images may also be outside the workspace: the
+/// user named them. Returns the prompt to send, what was attached (for a note) and the images.
+fn attach_mentions(
+    session: &Session,
+    prompt: &str,
+) -> (String, Vec<String>, Vec<smith_providers::ContentBlock>) {
     let workspace = session.workspace();
     let mut text = prompt.to_owned();
     let mut attached = Vec::new();
+    let mut images = Vec::new();
     let mut total = 0usize;
     for path in complete::mentions(prompt) {
+        if complete::is_image_path(&path) {
+            match read_image(workspace, &path) {
+                Ok(Some((image, size))) => {
+                    images.push(image);
+                    attached.push(format!("{path} (image, {} KB)", size.div_ceil(1000)));
+                }
+                Ok(None) => {}
+                Err(why) => attached.push(format!("{path} (not attached: {why})")),
+            }
+            continue;
+        }
         let Ok(rel) = workspace.relative(&path) else {
             continue;
         };
@@ -220,7 +236,46 @@ fn attach_mentions(session: &Session, prompt: &str) -> (String, Vec<String>) {
         text.push_str("</file>");
         attached.push(format!("{path} ({} lines)", content.lines().count()));
     }
-    (text, attached)
+    (text, attached, images)
+}
+
+/// An image the user named: in the workspace (where the read rules apply) or anywhere else by an absolute or
+/// `~/` path. `Ok(None)`: there's no such file (the mention wasn't meant as one).
+fn read_image(
+    workspace: &smith_tools::Workspace,
+    path: &str,
+) -> Result<Option<(smith_providers::ContentBlock, usize)>, String> {
+    let file = match workspace.relative(path) {
+        Ok(rel) => {
+            if workspace.check_read(&rel).is_err() {
+                return Err("the read rules deny it".into());
+            }
+            workspace.absolute(&rel)
+        }
+        Err(_) => match path.strip_prefix("~/") {
+            Some(rest) => {
+                match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                    Some(home) => std::path::PathBuf::from(home).join(rest),
+                    None => return Ok(None),
+                }
+            }
+            None => std::path::PathBuf::from(path),
+        },
+    };
+    if !file.is_absolute() || !file.is_file() {
+        return Ok(None);
+    }
+    let size = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
+    if size > smith_providers::MAX_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "{} KB is too large (at most {} KB)",
+            size / 1000,
+            smith_providers::MAX_IMAGE_BYTES / 1000
+        ));
+    }
+    let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+    let image = smith_providers::ContentBlock::image(&bytes)?;
+    Ok(Some((image, bytes.len())))
 }
 
 /// One approval the session is waiting for.
@@ -390,7 +445,7 @@ async fn worker(
                     }
                     None => (prompt, None),
                 };
-                let (sent, attached) = attach_mentions(&session, &prompt);
+                let (sent, attached, images) = attach_mentions(&session, &prompt);
                 if let Some(typed) = &typed {
                     session.label_next_prompt(typed);
                 } else if !attached.is_empty() {
@@ -405,7 +460,9 @@ async fn worker(
                 let mut on_event = move |e: AgentEvent| {
                     let _ = events.send(Report::Event(e));
                 };
-                let result = session.run(&prompt, &mut on_event, &cancel).await;
+                let result = session
+                    .run_with_images(&prompt, images, &mut on_event, &cancel)
+                    .await;
                 let _ = out.send(Report::Finished(result.map_err(|e| e.to_string())));
                 if let Some(host) = &models
                     && let Err(e) = host.save_session(&session)
