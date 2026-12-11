@@ -689,6 +689,24 @@ impl Session {
         .await
     }
 
+    /// Runs the user's own check `command` (an eval task's) in the sandbox, without asking. Its output and
+    /// whether it exited 0; `None` when cancelled or there's no shell tool.
+    pub async fn run_check_command(
+        &self,
+        command: &str,
+        cancel: &CancellationToken,
+    ) -> Option<(String, bool)> {
+        self.run_user_command(
+            command,
+            "check".into(),
+            format!("check: {command}"),
+            "the eval task's check, given by the user",
+            &mut |_| {},
+            cancel,
+        )
+        .await
+    }
+
     /// Runs a command the user configured or typed (a goal check, a hook) with the shell tool, in its sandbox,
     /// without asking, audited and shown as a tool call. The output and whether it exited 0; `None` when
     /// cancelled or there's no shell tool.

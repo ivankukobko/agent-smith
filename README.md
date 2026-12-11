@@ -649,6 +649,20 @@ provider adapters against a fake HTTP server (`smith-testkit`) replaying SSE in 
 written from the APIs' documentation, and streams recorded from LM Studio (`scripts/record-fixtures.sh` records
 them again).
 
+### Evals
+
+`smith eval` runs the small tasks in [`evals/`](evals/) against a model and checks each result, to compare models
+or see whether a prompt or tool change helped. Each run works in a fresh temporary git repository; `--repeat N`
+runs each task N times, `--json` prints a line per run, and `--keep` leaves the workspaces for a look:
+
+```bash
+smith --model lmstudio/google/gemma-4-e4b eval --repeat 3
+```
+
+A task is a directory with `task.toml` (the `prompt`, and a `check` command that passes by exiting 0) and its
+starting files in `files/`; see [evals/README.md](evals/README.md). Tasks run in auto mode unless they set
+`approval`. They spend tokens like any prompt, so mind the cost on a paid API.
+
 ## License
 
 [MIT](LICENSE).

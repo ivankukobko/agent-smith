@@ -3367,6 +3367,7 @@ dependencies = [
  "futures-util",
  "reqwest",
  "rpassword",
+ "serde",
  "serde_json",
  "smith-acp",
  "smith-config",

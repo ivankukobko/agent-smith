@@ -10,6 +10,7 @@ use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustS
 
 mod acp;
 mod doctor;
+mod eval;
 mod exec;
 mod gitdiff;
 mod models;
@@ -73,6 +74,26 @@ enum Command {
         #[arg(long, value_name = "COMMAND", requires = "goal")]
         until: Option<String>,
         prompt: Vec<String>,
+    },
+    /// Run the eval tasks (directories with a task.toml and files/) against the model and check each result.
+    ///
+    /// Each run works in a fresh temporary git repository, in auto mode unless the task says otherwise. Exits 1
+    /// unless every run passed.
+    Eval {
+        /// Where the tasks are. Default: evals/ in the current directory.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Runs per task, to see how often a model gets it right.
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        repeat: u32,
+        /// Print one JSON line per run, then a summary.
+        #[arg(long)]
+        json: bool,
+        /// Keep each run's workspace and print where it is.
+        #[arg(long)]
+        keep: bool,
+        /// Only these tasks.
+        tasks: Vec<String>,
     },
     /// Serve the Agent Client Protocol (v1) on stdio, for editors such as Zed and Neovim.
     ///
@@ -213,6 +234,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return exec::run(&opts, prompt, json, goal);
         }
         Some(Command::Acp) => return acp::run(&opts),
+        Some(Command::Eval {
+            dir,
+            repeat,
+            json,
+            keep,
+            tasks,
+        }) => return eval::run(&opts, dir, tasks, repeat, json, keep),
         None => {
             let resume = match (cli.continue_latest, cli.resume) {
                 (true, _) => tui::Resume::Latest,
@@ -268,7 +296,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Undo { list }) => undo(&mut out, &opts, list)?,
         Some(Command::Audit { lines, json }) => audit(&mut out, &opts, lines, json)?,
         Some(Command::Sandbox { command }) => return sandbox(&mut out, &opts, command),
-        Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
+        Some(Command::Exec { .. } | Command::Acp | Command::Eval { .. }) => {
+            unreachable!("handled above")
+        }
         Some(Command::Doctor { offline }) => return doctor::doctor(&mut out, &opts, offline),
         Some(Command::Mcp { command }) => mcp(&mut out, &opts, command)?,
         Some(Command::Secret { command }) => return secret(&mut out, command),

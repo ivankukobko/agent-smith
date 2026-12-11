@@ -1,0 +1,4 @@
+prompt = "Which TCP port does this service listen on when started with the production profile? Answer with the number."
+# The answer is in config/production.toml, which overrides the default in src/main.rs.
+check = "grep -q 9443 .smith-eval-answer"
+approval = "read-only"

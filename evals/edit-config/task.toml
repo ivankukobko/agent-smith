@@ -1,0 +1,2 @@
+prompt = "Turn on debug logging in config/app.toml and set the log level to trace. Change nothing else."
+check = "grep -q '^debug = true' config/app.toml && grep -q '^level = \"trace\"' config/app.toml && grep -q '^port = 8080' config/app.toml"

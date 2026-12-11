@@ -1,0 +1,2 @@
+prompt = "Rename the function calc_total to order_total everywhere, then make sure cargo test passes."
+check = "cargo test -q && ! grep -rq calc_total src"

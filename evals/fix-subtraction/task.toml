@@ -1,0 +1,2 @@
+prompt = "The tests fail. Find the bug and fix it, then run cargo test to check."
+check = "cargo test -q"

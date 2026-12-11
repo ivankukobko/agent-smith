@@ -17,6 +17,7 @@ rpassword.workspace = true
 dunce.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 smith-acp.workspace = true
 smith-config.workspace = true
@@ -32,10 +33,10 @@ toml.workspace = true
 toml_edit.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 smith-testkit.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
