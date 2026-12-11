@@ -363,9 +363,7 @@ fn finish(
         "cd" | "pushd" => {
             // In a pipeline, `cd` runs in a subshell and does not affect later commands.
             if !in_pipeline {
-                if followed_by_branch {
-                    *dir = None;
-                } else if argv.iter().skip(1).any(|w| w.text == "-") {
+                if followed_by_branch || argv.iter().skip(1).any(|w| w.text == "-") {
                     *dir = None;
                 } else {
                     let target = argv.iter().skip(1).find(|w| !w.text.starts_with('-'));

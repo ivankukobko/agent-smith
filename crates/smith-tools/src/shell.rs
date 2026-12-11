@@ -302,10 +302,11 @@ pub fn command_action(command: &str, start: &Path, home: Option<&Path>) -> Actio
                 if exists {
                     action.reads.extend(forms(&path));
                 }
-                if mutates && !arg.starts_with('-') {
-                    action.writes.extend(forms(&path));
-                } else if mutates
-                    && (exists || candidate.contains('/') || candidate.starts_with('.'))
+                if mutates
+                    && (!arg.starts_with('-')
+                        || exists
+                        || candidate.contains('/')
+                        || candidate.starts_with('.'))
                 {
                     action.writes.extend(forms(&path));
                 }

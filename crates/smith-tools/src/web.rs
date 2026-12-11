@@ -196,7 +196,7 @@ fn parse_url(input: &str) -> Result<url::Url, ToolError> {
     }
     match url.host() {
         None => return Err(ToolError::InvalidInput(format!("{input:?} has no host"))),
-        Some(url::Host::Domain(d)) if d.is_empty() => {
+        Some(url::Host::Domain("")) => {
             return Err(ToolError::InvalidInput(format!("{input:?} has no host")));
         }
         Some(url::Host::Ipv4(ip)) if !is_public(IpAddr::V4(ip)) && !ip.is_loopback() => {

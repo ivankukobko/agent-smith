@@ -314,7 +314,7 @@ mod tests {
             "a dangling symlink is skipped"
         );
         // Writable root equal to home splits around denied paths instead of exposing .ssh.
-        let w = writable_roots(&[home.clone()], &denied);
+        let w = writable_roots(std::slice::from_ref(&home), &denied);
         assert!(w.contains(&home.join("projects")));
         assert!(!w.iter().any(|p| p.starts_with(home.join(".ssh"))));
     }
