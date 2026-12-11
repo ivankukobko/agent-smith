@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustStore};
 
 mod acp;
+mod doctor;
 mod exec;
 mod gitdiff;
 mod models;
@@ -99,8 +100,13 @@ enum Command {
         #[command(subcommand)]
         command: Option<SandboxCommand>,
     },
-    /// Diagnose config, keys, sandbox support and MCP servers (not yet implemented).
-    Doctor,
+    /// Check what a session needs: config, model and provider keys (contacting each provider), the sandbox,
+    /// MCP server commands and the workspace. Exits 1 if anything is broken.
+    Doctor {
+        /// Don't contact the providers or local model servers.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Keep API keys in the OS keyring (macOS Keychain, Windows Credential Manager, the Secret Service on Linux),
     /// for `api_key = "keyring:NAME"` in config.
     Secret {
@@ -263,7 +269,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Audit { lines, json }) => audit(&mut out, &opts, lines, json)?,
         Some(Command::Sandbox { command }) => return sandbox(&mut out, &opts, command),
         Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
-        Some(Command::Doctor) => return not_yet("doctor", 3),
+        Some(Command::Doctor { offline }) => return doctor::doctor(&mut out, &opts, offline),
         Some(Command::Mcp { command }) => mcp(&mut out, &opts, command)?,
         Some(Command::Secret { command }) => return secret(&mut out, command),
         None => unreachable!("handled above"),
@@ -326,14 +332,6 @@ fn keyring_name(name: &str) -> Result<&str> {
         bail!("the name is empty");
     }
     Ok(name)
-}
-
-fn not_yet(what: &str, phase: u8) -> Result<ExitCode> {
-    writeln!(
-        io::stderr(),
-        "smith: {what} is not implemented yet (roadmap phase {phase}; see docs/ARCHITECTURE.md)"
-    )?;
-    Ok(ExitCode::from(2))
 }
 
 fn show_config(out: &mut impl Write, loaded: &LoadedConfig) -> Result<()> {

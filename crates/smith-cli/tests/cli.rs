@@ -79,17 +79,60 @@ fn flags_override_and_invalid_config_fails() {
 }
 
 #[test]
-fn schema_is_json_and_unimplemented_commands_exit_2() {
+fn schema_is_json_and_acp_keeps_stdout_for_the_protocol() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let o = smith(tmp.path(), tmp.path(), &["config", "schema"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).expect("json");
     assert_eq!(v["title"], "agent-smith config.toml");
-    assert_eq!(
-        smith(tmp.path(), tmp.path(), &["doctor"]).status.code(),
-        Some(2)
-    );
     // `acp` with stdin closed: a clean exit, and nothing but protocol on stdout (here: nothing).
     let o = smith(tmp.path(), tmp.path(), &["acp"]);
     assert!(o.status.success(), "{o:?}");
     assert!(o.stdout.is_empty(), "{o:?}");
+}
+
+#[test]
+fn doctor_reports_problems_and_exits_by_them() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(&work).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+
+    fs::write(
+        user.join("config.toml"),
+        "default_model = \"local/m\"\n[providers.local]\nkind = \"openai-compatible\"\n\
+         base_url = \"http://127.0.0.1:9/v1\"\n",
+    )
+    .expect("write");
+    let fine = smith(&work, &user, &["doctor", "--offline"]);
+    let out = stdout(&fine);
+    assert!(fine.status.success(), "{out}");
+    assert!(out.contains("✓ default model local/m"), "{out}");
+    assert!(out.contains("not contacted: --offline"), "{out}");
+    assert!(
+        out.contains("\nSandbox\n") && out.contains("\nWorkspace\n"),
+        "{out}"
+    );
+
+    fs::write(
+        user.join("config.toml"),
+        "default_model = \"remote/m\"\n[providers.remote]\nkind = \"anthropic\"\n\
+         api_key = \"${env:SMITH_DOCTOR_TEST_UNSET_KEY}\"\n\
+         [mcp_servers.missing]\ncommand = \"surely-not-a-real-mcp-server-6b1f\"\n",
+    )
+    .expect("write");
+    let broken = smith(&work, &user, &["doctor", "--offline"]);
+    let out = stdout(&broken);
+    assert_eq!(broken.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains(
+            "✗ remote: api_key: environment variable SMITH_DOCTOR_TEST_UNSET_KEY is not set"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("✗ missing: `surely-not-a-real-mcp-server-6b1f` isn't installed"),
+        "{out}"
+    );
+    assert!(out.contains("2 problems"), "{out}");
 }

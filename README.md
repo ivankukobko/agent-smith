@@ -42,6 +42,9 @@ archive from the [releases page](https://github.com/ivankukobko/agent-smith/rele
 `PATH`. The macOS binaries aren't notarized yet: the installer's download isn't quarantined, but one downloaded
 in a browser is, and needs `xattr -d com.apple.quarantine smith` before macOS will run it.
 
+`smith doctor` then checks the setup: config, the model and each provider's key (it contacts them; `--offline`
+doesn't), the sandbox, MCP server commands and the workspace, with what to do about each problem.
+
 From source, with Rust 1.89 or newer:
 
 ```bash

@@ -110,8 +110,8 @@ config or the trust store for later sessions (e.g. turn on `sandbox.network`, or
 Such a change takes effect only in a later session, and smith reports an untrusted or changed project config at
 startup, but nothing stops it within the container.
 
-On Windows v1 an allow rule means "run this **without asking and without a sandbox**". `smith doctor` and the
-approval UI must say that plainly. Keep Windows allowlists to read-only commands, or use the container/WSL backend.
+On Windows v1 an allow rule means "run this **without asking and without a sandbox**". `smith doctor` says so
+when allow rules exist and there is no sandbox, and the approval UI must too. Keep Windows allowlists to read-only commands, or use the container/WSL backend.
 
 ## What allow rules are not
 

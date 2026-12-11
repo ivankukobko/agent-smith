@@ -79,6 +79,16 @@ const OPENAI_URL: &str = "https://api.openai.com/v1";
 const ANTHROPIC_URL: &str = "https://api.anthropic.com";
 const GEMINI_OPENAI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 
+/// Where a provider kind's API is when `base_url` isn't set (`None`: it must be set).
+pub fn default_base_url(kind: ProviderKind) -> Option<&'static str> {
+    match kind {
+        ProviderKind::Anthropic => Some(ANTHROPIC_URL),
+        ProviderKind::Openai => Some(OPENAI_URL),
+        ProviderKind::Gemini => Some(GEMINI_OPENAI_URL),
+        ProviderKind::OpenaiCompatible => None,
+    }
+}
+
 /// Builds a provider from config. `resolve` turns secret references into values (injected for tests).
 pub fn build_provider(
     name: &str,

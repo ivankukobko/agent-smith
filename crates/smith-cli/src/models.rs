@@ -258,7 +258,7 @@ impl smith_core::ContextProbe for ServerContext {
 
 /// Whether a server's loaded model `loaded` is `model`: the same, or with an instance number (LM Studio's
 /// `name:2`) or tag (Ollama's `name:latest`) after it.
-fn same_model(loaded: &str, model: &str) -> bool {
+pub(crate) fn same_model(loaded: &str, model: &str) -> bool {
     loaded == model
         || loaded
             .strip_prefix(model)

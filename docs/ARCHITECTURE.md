@@ -47,7 +47,7 @@ Rules that hold the shape together:
 | Crate             | Responsibility                                                                     | Phase |
 |-------------------|------------------------------------------------------------------------------------|-------|
 | `smith-config`    | TOML loading, layering, validation, JSON Schema, secret refs, workspace trust      | 0 ✅  |
-| `smith-cli`       | the `smith` binary: the TUI, `config`, `trust`, `exec`, `acp`, `mcp`, `undo`; later `doctor` | 0–5 ✅ |
+| `smith-cli`       | the `smith` binary: the TUI, `config`, `trust`, `exec`, `acp`, `mcp`, `undo`, `secret`, `doctor` | 0–5 ✅ |
 | `smith-providers` | `LlmProvider` trait (streaming); Anthropic Messages, OpenAI Chat Completions (OpenAI, Gemini, Ollama, LM Studio, llama.cpp, vLLM); scripted mock | 1 ✅ |
 | `smith-core`      | agent loop, sessions, limits, stuck detection, system prompt + `AGENTS.md`          | 1 ✅ |
 | `smith-tools`     | `read_file` / `glob` / `grep` via `cap-std` (Phase 1); edit / write / shell (Phase 3) | 1 ✅, 3 |
