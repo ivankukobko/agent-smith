@@ -121,8 +121,9 @@ smith audit         # every tool call agents made here: what was decided, how it
 ```
 
 The audit log (`~/.local/state/agent-smith/audit/<workspace>.jsonl`, private to you) records each tool call's
-input, the policy's decision and reason, whether you approved it, and how it ended. File contents and other long
-strings are recorded as their length and hash. `smith audit --json` prints the raw lines.
+input, the policy's decision and reason, whether you approved it, and how it ended. File contents, the text of
+edits, long strings and values under secret-looking keys (`password`, `token`, `api_key`, `authorization`,
+`cookie`, …) are recorded as their length and hash. `smith audit --json` prints the raw lines.
 
 The agent runs commands with `shell` (bash, or `sh`; `cmd` on Windows). Commands get a minimal environment
 (`PATH`, `HOME`, locale and toolchain variables, never API keys), no stdin, `CI=1`, `PAGER=cat` and
@@ -132,7 +133,11 @@ started is stopped. Whether a command runs is decided by the policy:
 - the command line is split into its commands (`cargo test 2>&1 | tail && git status` is `cargo test`, `tail`,
   `git status`); each is checked against your `[policy.commands]` rules, and the strictest answer wins;
 - a line the parser can't see through (`$(…)`, subshells, here-documents, `sh -c`, `xargs`, `env`, `find -exec`,
-  `git -c`) always asks, even in `auto` mode;
+  `git -c`) always asks, even in `auto` mode. So does inline code (`python -c`, `node -e`, `perl -ne`, an `awk`
+  program that calls `system()`, pipes or prints to a file), setting a variable that changes what runs
+  (`export PATH=…`, `LD_PRELOAD`, `GIT_*`, `NODE_OPTIONS`), and a program that runs the command somewhere the
+  sandbox doesn't reach (`docker`, `ssh`, `osascript`). Scripts run like any other program: `python3 -m pytest`
+  and `node build.js` are decided like `npm test`;
 - files named in redirects or as arguments are checked against `read_deny` and `write_deny`, so `cat .env` or
   `echo x > .git/hooks/pre-commit` are refused outright;
 - otherwise the approval mode decides: `auto` runs commands without asking, but only where a sandbox is active.
@@ -141,6 +146,9 @@ On Linux (Landlock + seccomp; kernel 5.13+, also inside Docker) and macOS (Seatb
 sandbox: it can write only in the workspace, temp directories and build caches, can't read `~/.ssh`, `~/.aws`
 and the other `read_deny` paths, has no network, and can't see the agent's environment. macOS also keeps it out of
 `.env` files and `.git/hooks` inside the workspace; Linux can't (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
+On macOS a command also can't reach other programs' services (the keychain, the pasteboard, opening apps); with
+`network = true` it may ask the system whether a server's certificate is trusted. Neither sandbox lets commands
+write to your terminal (`/dev/tty`).
 Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
 
 ```bash
@@ -160,7 +168,10 @@ allow = [["cargo", "test"], ["cargo", "check"], ["git", "status"], ["git", "diff
 ```
 
 In an editor, "Always allow" covers the program and its subcommand for the session (`cargo test`, not all of
-`cargo`), and is not offered for lines that can't be checked or that matched an `ask` rule. Changes made by
+`cargo`), and is not offered for lines that can't be checked, that matched an `ask` rule, that write a file
+through a redirect, that run `rm`, `mv`, `cp`, `ln`, `chmod`, `tee` and the like, or whose program comes with
+options instead of a subcommand (`git --no-pager log`; simple read-only tools such as `ls -la` excepted). For
+web pages it covers the one host. Changes made by
 commands are not in checkpoints; only edits made with the edit tools can be undone.
 
 Before the first change in each prompt, the original of every file it touches is saved to a checkpoint in
@@ -280,7 +291,10 @@ deny = ["pastebin.com"]               # never; "*" turns web_fetch off
 
 A project can add `deny` entries, but its `allow` entries are ignored. Host names that point to private or
 local addresses aren't reached (`localhost` and an IP address written in the URL are, after you approve them).
-A redirect to another host isn't followed: the agent gets the new URL and fetches it as a new call.
+A redirect to another host, another port or from https to http isn't followed: the agent gets the new URL and
+fetches it as a new call. Behind a proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`), pages are fetched
+through it; host names are still resolved and checked here first, but one that only the proxy can resolve is left
+to it.
 
 **Subagents.** The agent can hand a self-contained task ("find where X is handled", a well-defined change) to
 a helper with a fresh context, through its `subagent` tool: the helper has the same tools, rules and approvals
@@ -299,7 +313,7 @@ command = "rustfmt --edition 2024 {files}"
 paths = ["*.rs"]                  # only for these files (optional)
 
 [[hooks]]
-event = "before_command"          # before an agent command; {command} is it. Failing blocks it
+event = "before_command"          # before an approved agent command; {command} is it. Failing blocks it
 command = "./scripts/allowed.sh {command}"
 
 [[hooks]]
@@ -310,13 +324,17 @@ command = "cargo test -q"
 A failing hook's output goes to the model: with the edit's result, as why the command was blocked, or as what
 to fix before finishing (`prompt_end` does that at most 3 times a prompt). When an `after_edit` hook changes a
 file, the model is told to read it again. A project's hooks run only once you trust the workspace.
+`before_command` runs once the policy (and you, if it asks) let the command through, so a refused command never
+reaches it. On Windows `{command}` and `{files}` can't carry `"`, `%`, `!` or line breaks (cmd.exe expands
+`%VAR%` even inside quotes): a command containing one is blocked by a `before_command` hook that uses
+`{command}`, and an `after_edit` hook using `{files}` is skipped for such a file name.
 
 **Compacting.** `/compact` replaces the conversation with the model's summary of it (what you asked, what was
 done, where things stand, what's next), freeing the context window for more work; `/compact the API design` says
 what to keep especially. The to-do list stays; prompts before it can't be rewound to. It also happens on its
 own before a prompt when the conversation would fill 80% of the window, for models not on your machine: a local
 model can take minutes to summarize a full window, so for those smith drops old tool output instead. Set
-`[compaction]` `auto` (`remote`, `always`, `never`) and `at_percent` in your config. Editors get `/compact` too.
+`[compaction]` `auto` (`remote`, `always`, `never`) and `at_percent` (10 to 95) in your config. Editors get `/compact` too.
 
 **Notifications.** When a prompt finishes or an approval is waiting while the terminal isn't in front, smith
 tells you: a desktop notification in iTerm2, WezTerm, Ghostty and kitty, the terminal bell elsewhere (and inside
