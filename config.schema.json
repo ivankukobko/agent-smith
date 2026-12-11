@@ -118,6 +118,13 @@
         "save": true,
         "keep": 50
       }
+    },
+    "notifications": {
+      "$ref": "#/$defs/NotificationsConfig",
+      "default": {
+        "when": "unfocused",
+        "method": "auto"
+      }
     }
   },
   "additionalProperties": false,
@@ -645,6 +652,56 @@
         }
       },
       "additionalProperties": false
+    },
+    "NotificationsConfig": {
+      "description": "Telling you, in the terminal app, that a prompt finished or an approval is waiting.",
+      "type": "object",
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/NotifyWhen",
+          "default": "unfocused"
+        },
+        "method": {
+          "$ref": "#/$defs/NotifyMethod",
+          "default": "auto"
+        }
+      },
+      "additionalProperties": false
+    },
+    "NotifyWhen": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "always",
+            "never"
+          ]
+        },
+        {
+          "description": "While the terminal isn't in front. Terminals that don't report focus get notified only after prompts\nthat ran at least 20 seconds.",
+          "type": "string",
+          "const": "unfocused"
+        }
+      ]
+    },
+    "NotifyMethod": {
+      "oneOf": [
+        {
+          "description": "A desktop notification in terminals known to show them (iTerm2, WezTerm, Ghostty, kitty), else the bell.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "A desktop notification by the OSC 9 escape sequence.",
+          "type": "string",
+          "const": "desktop"
+        },
+        {
+          "description": "The terminal bell: a sound, a badge or a bounce, as the terminal is set up.",
+          "type": "string",
+          "const": "bell"
+        }
+      ]
     }
   }
 }

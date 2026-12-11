@@ -86,6 +86,13 @@ editor_servers = true
 save = true
 keep = 50
 
+# The terminal app tells you when a prompt finishes or an approval is waiting.
+# when: "unfocused" (the terminal isn't in front), "always" or "never".
+# method: "auto" (a desktop notification where the terminal shows them, else the bell), "desktop" or "bell".
+[notifications]
+when = "unfocused"
+method = "auto"
+
 # MCP servers run sandboxed; their tools appear as "<name>__<tool>". Tool descriptions are pinned on first use;
 # `smith mcp list` shows them, `smith mcp pin <name>` accepts changes.
 [mcp_servers.filesystem-docs]

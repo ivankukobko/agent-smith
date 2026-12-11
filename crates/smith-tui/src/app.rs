@@ -249,6 +249,8 @@ pub struct App {
     pub rewind_points: Vec<smith_core::RewindPoint>,
     /// The model's to-do list in this chat, newest version.
     pub todos: Vec<smith_core::Todo>,
+    /// Tells you when prompts finish or approvals wait (the app sets it; tests leave it unset).
+    pub notifier: Option<crate::notify::Notifier>,
     /// Custom slash commands (from `.agent-smith/commands` and the user's), as last read.
     pub custom: Vec<smith_core::CustomCommand>,
     /// The problems last reported about custom command files, so each shows once.

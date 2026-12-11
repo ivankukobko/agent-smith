@@ -38,6 +38,38 @@ pub struct Config {
     pub mcp: McpConfig,
     /// Saved conversations, for `/resume` and `smith --continue`.
     pub sessions: SessionsConfig,
+    pub notifications: NotificationsConfig,
+}
+
+/// Telling you, in the terminal app, that a prompt finished or an approval is waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsConfig {
+    pub when: NotifyWhen,
+    pub method: NotifyMethod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotifyWhen {
+    /// While the terminal isn't in front. Terminals that don't report focus get notified only after prompts
+    /// that ran at least 20 seconds.
+    #[default]
+    Unfocused,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotifyMethod {
+    /// A desktop notification in terminals known to show them (iTerm2, WezTerm, Ghostty, kitty), else the bell.
+    #[default]
+    Auto,
+    /// A desktop notification by the OSC 9 escape sequence.
+    Desktop,
+    /// The terminal bell: a sound, a badge or a bounce, as the terminal is set up.
+    Bell,
 }
 
 /// Saved conversations. They hold whatever the model read, so they are private to you (0600 on Unix) and only
@@ -117,6 +149,7 @@ impl Default for Config {
             mcp_servers: BTreeMap::new(),
             mcp: McpConfig::default(),
             sessions: SessionsConfig::default(),
+            notifications: NotificationsConfig::default(),
         }
     }
 }

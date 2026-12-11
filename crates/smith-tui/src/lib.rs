@@ -4,6 +4,7 @@
 mod app;
 mod complete;
 mod markdown;
+pub mod notify;
 mod panel;
 mod picker;
 mod shell;
@@ -16,8 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, MouseButton, MouseEventKind,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, MouseButton, MouseEventKind,
 };
 use futures_util::future::{self, BoxFuture};
 use futures_util::{Stream, StreamExt};
@@ -646,6 +647,7 @@ pub struct Tui {
     runtime: tokio::runtime::Runtime,
     terminal: ratatui::DefaultTerminal,
     events: EventStream,
+    notifications: smith_config::NotificationsConfig,
 }
 
 impl std::fmt::Debug for Tui {
@@ -662,12 +664,24 @@ impl Tui {
         let terminal = ratatui::try_init()?;
         // The mouse is captured for wheel scrolling; selecting text then takes Option-drag (iTerm2), Fn-drag
         // (Terminal.app) or Shift-drag (most others).
-        let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture);
+        // Focus reports tell notifications whether the terminal is in front.
+        let _ = crossterm::execute!(
+            io::stdout(),
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            EnableFocusChange
+        );
         Ok(Self {
             runtime,
             terminal,
             events: EventStream::new(),
+            notifications: smith_config::NotificationsConfig::default(),
         })
+    }
+
+    /// When and how the chat tells you a prompt finished or an approval is waiting.
+    pub fn set_notifications(&mut self, config: smith_config::NotificationsConfig) {
+        self.notifications = config;
     }
 
     /// Runs `future` on the TUI's runtime (setup work between screens).
@@ -687,6 +701,7 @@ impl Tui {
             runtime,
             terminal,
             events,
+            ..
         } = self;
         runtime.block_on(pick_on(terminal, events, picker))
     }
@@ -709,10 +724,12 @@ impl Tui {
         app.entries.push(Entry::Notice(
             "Type a prompt and press Enter. /model switches models; /help lists the keys and commands.".into(),
         ));
+        app.notifier = Some(notify::Notifier::to_terminal(self.notifications));
         let Self {
             runtime,
             terminal,
             events,
+            ..
         } = &mut self;
         let app = runtime.block_on(run_app(terminal, events, session, approvals, models, app))?;
         drop(self);
@@ -727,7 +744,12 @@ impl Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
-        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        let _ = crossterm::execute!(
+            io::stdout(),
+            DisableFocusChange,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
         let _ = ratatui::try_restore();
     }
 }
@@ -775,6 +797,8 @@ struct Chat {
     waiting: usize,
     /// The approvals and name of the chat this one is opening, until its session arrives.
     forking: Option<(Approvals, Option<String>)>,
+    /// Since when its current prompt runs, for notifications.
+    busy_since: Option<std::time::Instant>,
     /// Its host, asked about the model's server for the side panel while prompts run.
     host: Option<Arc<dyn Host>>,
     /// Its session's settings as of the last job, to open new chats from while a prompt runs.
@@ -838,6 +862,7 @@ impl Chat {
             cancel: None,
             waiting: 0,
             forking: None,
+            busy_since: None,
             host,
             template,
         }
@@ -1118,6 +1143,7 @@ where
         asks: ask_tx,
     };
     let resume = app.resume.take();
+    let mut notifier = app.notifier.take();
     let mut chats = vec![Chat::start(
         0,
         chat_name(0, None),
@@ -1141,6 +1167,11 @@ where
     let mut tick = tokio::time::interval(PANEL_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        for chat in &mut chats {
+            if chat.app.busy {
+                chat.busy_since.get_or_insert_with(std::time::Instant::now);
+            }
+        }
         let tabs: Vec<app::Tab> = chats.iter().map(Chat::tab).collect();
         if panel.shown {
             panel.open = chats.iter().filter_map(Chat::conversation).collect();
@@ -1164,6 +1195,13 @@ where
                         chat.send(Job::Commands);
                     }
                     dispatch(chat, action)
+                }
+                Some(Ok(Event::FocusGained | Event::FocusLost)) => {
+                    let focused = matches!(event, Some(Ok(Event::FocusGained)));
+                    if let Some(notifier) = &mut notifier {
+                        notifier.focused = Some(focused);
+                    }
+                    Control::Stay
                 }
                 Some(Ok(Event::Paste(text))) => {
                     chats[active].app.paste(&text);
@@ -1206,6 +1244,19 @@ where
                 if matches!(report, Report::Finished(_) | Report::Resumed(..)) {
                     panel.recent_stale = true;
                 }
+                if let Report::Finished(result) = &report
+                    && let Some(chat) = chats.iter_mut().find(|c| c.id == id)
+                {
+                    let ran = chat.busy_since.take().map_or_else(Default::default, |t| t.elapsed());
+                    if let Some(notifier) = &notifier {
+                        let outcome = match result {
+                            Ok(r) if r.stop == smith_core::StopReason::EndTurn => "done".to_owned(),
+                            Ok(r) => format!("stopped: {}", r.stop),
+                            Err(e) => format!("failed: {e}"),
+                        };
+                        notifier.notify(&format!("smith · {}: {outcome}", chat.name), ran);
+                    }
+                }
                 if let Some(i) = chats.iter().position(|c| c.id == id)
                     && let Some(new) = on_report(&mut chats[i], report, &inbox, &mut next_id)
                 {
@@ -1242,6 +1293,13 @@ where
             Some((id, ask)) = asks.recv() => {
                 match chats.iter_mut().find(|c| c.id == id) {
                     Some(chat) if input_open => {
+                        if let Some(notifier) = &notifier {
+                            let ran = chat.busy_since.map_or_else(Default::default, |t| t.elapsed());
+                            notifier.notify(
+                                &format!("smith · {}: approve? {}", chat.name, ask.request.title),
+                                ran,
+                            );
+                        }
                         chat.asks.push_back(ask);
                         show_next(&mut chat.app, &mut chat.asks, &chat.always);
                     }

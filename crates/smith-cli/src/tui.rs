@@ -49,6 +49,7 @@ pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    tui.set_notifications(loaded.config.notifications);
     tui.message("Starting…")?;
     let (approver, approvals) = smith_tui::approvals();
     let Built {

@@ -220,6 +220,11 @@ from what the agent finds in it (or improves the one there), and **`/review`** r
 the file, commit or range you name (`/review main..HEAD`), reporting problems by severity without editing
 anything.
 
+**Notifications.** When a prompt finishes or an approval is waiting while the terminal isn't in front, smith
+tells you: a desktop notification in iTerm2, WezTerm, Ghostty and kitty, the terminal bell elsewhere (and inside
+tmux or screen). Terminals that don't report focus get one only after prompts of 20 seconds or more. Set
+`[notifications]` `when` (`unfocused`, `always`, `never`) and `method` (`auto`, `desktop`, `bell`) in your config.
+
 **The side panel** (F2 or `/panel`, in windows at least 100 columns wide) starts with the model's to-do list
 when it keeps one for multi-step work (▶ in progress, ○ to do, ✓ done; with the panel hidden, the status line
 shows "to-do 2/5 done"). The list belongs to the chat's conversation: each chat has its own, and resuming or

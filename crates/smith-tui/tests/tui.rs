@@ -1073,3 +1073,66 @@ async fn a_custom_command_sends_its_prompt() {
         app.entries
     );
 }
+
+/// With the terminal in the background, a waiting approval and a finished prompt notify; in front, nothing does.
+#[tokio::test(flavor = "multi_thread")]
+async fn notifies_when_the_terminal_is_in_the_background() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "w1",
+            "write_file",
+            json!({"path": "notes.txt", "content": "hello\n"}),
+        ),
+        Step::text("wrote it"),
+        Step::text("again"),
+    ]));
+    let mut tools = smith_tools::read_only_tools();
+    tools.push(Arc::new(smith_tools::WriteFile));
+    let session = session_with(tmp.path(), provider, approver, tools);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = sent.clone();
+    let mut app = App::new(Status::default());
+    app.notifier = Some(smith_tui::notify::Notifier::new(
+        smith_config::NotificationsConfig::default(),
+        |k| (k == "TERM_PROGRAM").then(|| "iTerm.app".to_owned()),
+        Arc::new(move |s: &str| log.lock().expect("lock").push(s.to_owned())),
+    ));
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (vec![Ok(Event::FocusLost)], 0),
+        (keys("write notes"), 0),
+        (
+            vec![Ok(Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            )))],
+            400,
+        ),
+        (vec![Ok(Event::FocusGained)], 400),
+        (keys("once more"), 0),
+        (Vec::new(), 400),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        app,
+    )
+    .await
+    .expect("run");
+    assert_eq!(
+        *sent.lock().expect("lock"),
+        [
+            "\x1b]9;smith · chat 1: approve? Write notes.txt\x07",
+            "\x1b]9;smith · chat 1: done\x07"
+        ]
+    );
+}
