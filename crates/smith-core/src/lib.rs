@@ -198,6 +198,25 @@ pub struct ApprovalRequest {
     pub preview: Option<String>,
 }
 
+/// What a local model server says about the model it has loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedContext {
+    /// The context length the model is loaded with, in tokens: the most it can see per request.
+    pub tokens: u64,
+    /// The server, for notices ("LM Studio").
+    pub server: String,
+    /// How to load the model with a larger context, when the server has a way.
+    pub reload_hint: Option<String>,
+}
+
+/// Asks a local model server how large a context it has loaded the session's model with. A server like LM
+/// Studio may load (or reload, after an idle unload) a model with another context than the config says, and
+/// cuts or refuses requests that don't fit; the session checks before each prompt and uses the server's figure.
+pub trait ContextProbe: Send + Sync + std::fmt::Debug {
+    /// `None` when the server doesn't answer or doesn't have the model loaded.
+    fn loaded_context(&self) -> BoxFuture<'static, Option<LoadedContext>>;
+}
+
 /// Decides "ask" verdicts. ACP clients and the TUI will prompt the user; `smith exec` refuses.
 pub trait Approver: Send + Sync + std::fmt::Debug {
     fn approve(&self, request: ApprovalRequest) -> BoxFuture<'static, bool>;

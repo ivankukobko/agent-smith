@@ -93,6 +93,8 @@ pub struct Session {
     /// The skills found when the current prompt started.
     skills: Arc<crate::Skills>,
     hooks: Arc<crate::Hooks>,
+    /// Asks the model's local server what context it has loaded; with the window the config set, if it did.
+    context_probe: Option<(Arc<dyn crate::ContextProbe>, Option<u64>)>,
     /// Offer the `subagent` tool (never to a subagent).
     subagents: bool,
     edit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -117,6 +119,7 @@ pub struct SessionTemplate {
     user_commands: Option<std::path::PathBuf>,
     user_skills: Option<std::path::PathBuf>,
     hooks: Arc<crate::Hooks>,
+    context_probe: Option<(Arc<dyn crate::ContextProbe>, Option<u64>)>,
     subagents: bool,
 }
 
@@ -145,6 +148,7 @@ impl SessionTemplate {
             user_skills: self.user_skills.clone(),
             skills: Arc::default(),
             hooks: self.hooks.clone(),
+            context_probe: self.context_probe.clone(),
             subagents: self.subagents,
             edit_guard: None,
             marks: Vec::new(),
@@ -192,6 +196,7 @@ impl Session {
             user_skills: None,
             skills: Arc::default(),
             hooks: Arc::default(),
+            context_probe: None,
             subagents: false,
             edit_guard: None,
             marks: Vec::new(),
@@ -222,6 +227,7 @@ impl Session {
             user_commands: self.user_commands.clone(),
             user_skills: self.user_skills.clone(),
             hooks: self.hooks.clone(),
+            context_probe: self.context_probe.clone(),
             subagents: self.subagents,
         }
     }
@@ -303,9 +309,92 @@ impl Session {
 
     /// Switches the model for the next prompts. The conversation stays: history holds no provider-specific
     /// blocks (thinking isn't kept), so any model can carry it on.
+    /// The new model's server, if local, is asked again through [`Session::set_context_probe`].
     pub fn switch_model(&mut self, provider: Arc<dyn LlmProvider>, config: SessionConfig) {
         self.provider = provider;
+        self.budget = match (&self.budget, config.context_window) {
+            (Some(b), Some(w)) => Some(b.resized(w, config.max_output_tokens)),
+            (None, Some(w)) => Some(ContextBudget::new(w, config.max_output_tokens)),
+            (_, None) => None,
+        };
         self.config = config;
+        self.context_probe = None;
+    }
+
+    /// Asks `probe` before each prompt what context the model is loaded with, and uses that as the context
+    /// window: the server's figure is what the model can actually see. `configured` is the window the config
+    /// set, which the notices compare it with.
+    pub fn set_context_probe(
+        &mut self,
+        probe: Arc<dyn crate::ContextProbe>,
+        configured: Option<u64>,
+    ) {
+        self.context_probe = Some((probe, configured));
+    }
+
+    /// See [`Session::set_context_probe`].
+    #[must_use]
+    pub fn with_context_probe(
+        mut self,
+        probe: Arc<dyn crate::ContextProbe>,
+        configured: Option<u64>,
+    ) -> Self {
+        self.set_context_probe(probe, configured);
+        self
+    }
+
+    /// Fits the window to the context the model is loaded with (see [`crate::ContextProbe`]), saying so when it
+    /// changes.
+    async fn check_loaded_context(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+        let Some((probe, configured)) = self.context_probe.clone() else {
+            return;
+        };
+        let loaded = tokio::time::timeout(Duration::from_secs(3), probe.loaded_context())
+            .await
+            .ok()
+            .flatten();
+        // Not loaded (or no answer): keep what we have; the server will load it as it did before.
+        let Some(loaded) = loaded else {
+            return;
+        };
+        // The server's figure is the real limit, larger or smaller than the config's.
+        let window = loaded.tokens;
+        let current = self.config.context_window;
+        if current == Some(window) {
+            return;
+        }
+        self.config.context_window = Some(window);
+        self.budget = Some(match &self.budget {
+            Some(b) => b.resized(window, self.config.max_output_tokens),
+            None => ContextBudget::new(window, self.config.max_output_tokens),
+        });
+        let model = &self.config.model;
+        let server = &loaded.server;
+        let message = match configured {
+            Some(c) if loaded.tokens < c => {
+                let mut m = format!(
+                    "{server} has {model} loaded with a {} token context, less than the {c} in the config, so \
+                     the conversation is kept within {}",
+                    loaded.tokens, loaded.tokens
+                );
+                if let Some(hint) = &loaded.reload_hint {
+                    m.push_str(&format!(". To use {c}: {hint}"));
+                }
+                m
+            }
+            Some(c) if loaded.tokens > c => format!(
+                "{server} has {model} loaded with a {} token context, more than the {c} in the config: using {}",
+                loaded.tokens, loaded.tokens
+            ),
+            Some(c) => {
+                format!("{server} has {model} loaded with the {c} token context the config sets")
+            }
+            None => format!(
+                "{server} has {model} loaded with a {} token context: using that as the context window",
+                loaded.tokens
+            ),
+        };
+        on_event(AgentEvent::Notice { message });
     }
 
     /// Changes the approval mode for the next tool calls, with the system prompt that describes it.
@@ -1235,6 +1324,7 @@ impl Session {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> Result<TurnReport, CoreError> {
+        self.check_loaded_context(on_event).await;
         self.compact_if_full(prompt, on_event, cancel).await;
         let skills = self.skills();
         for problem in &skills.problems {

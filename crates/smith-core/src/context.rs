@@ -63,6 +63,14 @@ impl ContextBudget {
         self.window
     }
 
+    /// The same budget for another window, keeping what was learned about bytes per token.
+    pub fn resized(&self, window: u64, max_output_tokens: u32) -> Self {
+        Self {
+            bytes_per_token: self.bytes_per_token,
+            ..Self::new(window, max_output_tokens)
+        }
+    }
+
     /// Most input tokens a request may have.
     pub fn input_budget(&self) -> u64 {
         self.input_budget

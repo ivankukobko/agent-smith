@@ -89,6 +89,11 @@ does. If even that is not enough, the prompt stops with the `context_window` lim
 `context_window` it assumes 32768 for OpenAI-compatible servers. Too high a value is the dangerous direction:
 Ollama does not reject an oversized prompt, it silently drops the start of the conversation, question included.
 
+For a server on this machine (LM Studio, Ollama, llama.cpp), agent-smith asks before each prompt what context the
+model is actually loaded with and uses that, whatever the config says, with a notice when the two differ. This
+matters because a server can reload a model with another context after an idle unload. With LM Studio the notice
+says how to load the model again with your configured size.
+
 `smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
 `3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C). With `--goal` (and optionally
 `--until "<command>"`) the prompt is a goal, worked on as `/goal` does below: `0` means it was met, `3` the

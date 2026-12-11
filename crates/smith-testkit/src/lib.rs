@@ -88,6 +88,16 @@ impl FakeServer {
     /// Serves `replies` in order, one per connection; after they run out every request gets a 500. `{{url}}` in
     /// a reply's body or header values becomes the server's own URL.
     pub async fn start(replies: Vec<Reply>) -> std::io::Result<Self> {
+        Self::serve(replies, false).await
+    }
+
+    /// A fake model API: like [`FakeServer::start`], but only POSTs (model requests) get the replies and are
+    /// recorded; anything else, such as a client asking a local server what it has loaded, gets a 404.
+    pub async fn start_model_api(replies: Vec<Reply>) -> std::io::Result<Self> {
+        Self::serve(replies, true).await
+    }
+
+    async fn serve(replies: Vec<Reply>, posts_only: bool) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -106,18 +116,33 @@ impl FakeServer {
         let recorded = requests.clone();
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let reply = replies
-                    .lock()
-                    .ok()
-                    .and_then(|mut r| r.pop_front())
-                    .unwrap_or_else(|| {
-                        Reply::status(500, "{\"error\":\"no more canned replies\"}")
-                    });
+                let next = {
+                    let replies = replies.clone();
+                    move || {
+                        replies
+                            .lock()
+                            .ok()
+                            .and_then(|mut r| r.pop_front())
+                            .unwrap_or_else(|| {
+                                Reply::status(500, "{\"error\":\"no more canned replies\"}")
+                            })
+                    }
+                };
+                // In order of connection, unless only POSTs count (then in order of POSTs read).
+                let early = (!posts_only).then(&next);
                 let recorded = recorded.clone();
                 tokio::spawn(async move {
                     let mut socket = socket;
                     let Some(req) = read_request(&mut socket).await else {
                         return;
+                    };
+                    let reply = match early {
+                        Some(reply) => reply,
+                        None if req.method != "POST" => {
+                            write_reply(socket, Reply::status(404, "")).await;
+                            return;
+                        }
+                        None => next(),
                     };
                     // Record before replying, so a test that has seen the response also sees the request.
                     if let Ok(mut r) = recorded.lock() {

@@ -55,7 +55,7 @@ impl Agent {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn acp_session_over_stdio() {
-    let server = FakeServer::start(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
+    let server = FakeServer::start_model_api(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
         .await
         .expect("server");
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -187,7 +187,7 @@ async fn acp_session_over_stdio() {
 /// MCP servers the editor passes in `session/new` start with the session (HTTP here; SSE is reported as skipped).
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_mcp_servers_start_with_the_session() {
-    let mcp = FakeServer::start(vec![
+    let mcp = FakeServer::start_model_api(vec![
         Reply::status(
             200,
             &json!({"jsonrpc": "2.0", "id": 1, "result": {

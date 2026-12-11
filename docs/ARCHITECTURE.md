@@ -256,6 +256,10 @@ Rules that hold the shape together:
   16. *(done)* Installers: `dist` builds release archives for macOS, Linux (musl) and Windows on a version tag,
       with shell and PowerShell installers, checksums and GitHub attestations ([RELEASING.md](RELEASING.md)).
       Signing, notarization and a Homebrew tap wait for the maintainer's accounts.
+  17. *(done)* Loaded context: `smith_core::ContextProbe`, implemented by the CLI for OpenAI-compatible servers
+      on loopback (the side panel's `server_status`). Before each prompt the session asks what context the
+      model is loaded with and uses it as the window (resizing the budget, keeping the bytes-per-token estimate),
+      with a notice comparing it with the configured `context_window`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, signing + notarization of releases.
 

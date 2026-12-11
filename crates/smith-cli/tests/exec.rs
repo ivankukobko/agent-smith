@@ -67,7 +67,7 @@ async fn smith(cwd: &Path, user: &Path, args: &[&str]) -> Output {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_json_runs_a_tool_and_answers() {
-    let server = FakeServer::start(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
+    let server = FakeServer::start_model_api(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
         .await
         .expect("server");
     let fx = fixture(&server.url, "");
@@ -133,7 +133,7 @@ async fn exec_json_runs_a_tool_and_answers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_text_mode_prints_answer_on_stdout_and_status_on_stderr() {
-    let server = FakeServer::start(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
+    let server = FakeServer::start_model_api(vec![Reply::sse(TOOL_CALL), Reply::sse(ANSWER)])
         .await
         .expect("server");
     let fx = fixture(&server.url, "");
@@ -154,7 +154,7 @@ async fn exec_text_mode_prints_answer_on_stdout_and_status_on_stderr() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_exit_code_3_on_limit() {
-    let server = FakeServer::start(vec![Reply::sse(TOOL_CALL)])
+    let server = FakeServer::start_model_api(vec![Reply::sse(TOOL_CALL)])
         .await
         .expect("server");
     let fx = fixture(&server.url, "[limits]\nmax_turns = 1");
@@ -175,7 +175,7 @@ async fn exec_exit_code_3_on_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_reports_provider_errors_and_missing_model() {
-    let server = FakeServer::start(vec![Reply::status(
+    let server = FakeServer::start_model_api(vec![Reply::status(
         404,
         "{\"error\":{\"message\":\"model not found\"}}",
     )])
@@ -198,7 +198,7 @@ async fn exec_reports_provider_errors_and_missing_model() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_reports_ignored_untrusted_project_settings() {
-    let server = FakeServer::start(vec![Reply::sse(ANSWER)])
+    let server = FakeServer::start_model_api(vec![Reply::sse(ANSWER)])
         .await
         .expect("server");
     let fx = fixture(&server.url, "");
@@ -225,7 +225,7 @@ async fn exec_reports_ignored_untrusted_project_settings() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_warns_when_the_workspace_is_the_home_directory() {
-    let server = FakeServer::start(vec![Reply::sse(ANSWER), Reply::sse(ANSWER)])
+    let server = FakeServer::start_model_api(vec![Reply::sse(ANSWER), Reply::sse(ANSWER)])
         .await
         .expect("server");
     let fx = fixture(&server.url, "");
@@ -284,7 +284,7 @@ async fn edits_need_approval_and_can_be_undone() {
             Reply::sse(ANSWER),
         ]
     };
-    let server = FakeServer::start([script(), script()].concat())
+    let server = FakeServer::start_model_api([script(), script()].concat())
         .await
         .expect("server");
     let fx = fixture(&server.url, "");
@@ -330,7 +330,7 @@ async fn edits_need_approval_and_can_be_undone() {
 async fn commands_run_when_a_rule_allows_them_and_are_refused_otherwise() {
     let allowed = serde_json::json!({"command": "echo hello from $0 && ls"});
     let other = serde_json::json!({"command": "touch made-it"});
-    let server = FakeServer::start(vec![
+    let server = FakeServer::start_model_api(vec![
         Reply::sse(&tool_call("c1", "shell", &allowed)),
         Reply::sse(&tool_call("c2", "shell", &other)),
         Reply::sse(ANSWER),
@@ -419,7 +419,7 @@ async fn mcp_server_tools_run_sandboxed_and_audited() {
     )
     .expect("copy the fake server");
 
-    let server = FakeServer::start(vec![
+    let server = FakeServer::start_model_api(vec![
         Reply::sse(&tool_call("m1", "fake__read", &serde_json::json!({}))),
         Reply::sse(ANSWER),
     ])
@@ -493,7 +493,7 @@ async fn remote_mcp_tools_ask_unless_the_server_is_auto_approved() {
         ]}})
         .to_string(),
     );
-    let trusted = FakeServer::start(vec![
+    let trusted = FakeServer::start_model_api(vec![
         init("trusted"),
         Reply::status(202, ""),
         tools.clone(),
@@ -507,10 +507,10 @@ async fn remote_mcp_tools_ask_unless_the_server_is_auto_approved() {
     ])
     .await
     .expect("server");
-    let asks = FakeServer::start(vec![init("asks"), Reply::status(202, ""), tools])
+    let asks = FakeServer::start_model_api(vec![init("asks"), Reply::status(202, ""), tools])
         .await
         .expect("server");
-    let model = FakeServer::start(vec![
+    let model = FakeServer::start_model_api(vec![
         Reply::sse(&tool_call("m1", "trusted__echo", &serde_json::json!({}))),
         Reply::sse(&tool_call("m2", "asks__echo", &serde_json::json!({}))),
         Reply::sse(ANSWER),
@@ -574,7 +574,7 @@ async fn remote_mcp_tools_ask_unless_the_server_is_auto_approved() {
 /// With `tool_loading = "lazy"`, MCP tools are left out of requests until `tool_search` loads them.
 #[tokio::test(flavor = "multi_thread")]
 async fn lazy_mcp_tools_load_through_tool_search() {
-    let mcp = FakeServer::start(vec![
+    let mcp = FakeServer::start_model_api(vec![
         Reply::status(
             200,
             &serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
@@ -595,7 +595,7 @@ async fn lazy_mcp_tools_load_through_tool_search() {
     ])
     .await
     .expect("server");
-    let model = FakeServer::start(vec![
+    let model = FakeServer::start_model_api(vec![
         Reply::sse(&tool_call(
             "s1",
             "tool_search",
@@ -643,7 +643,7 @@ fn answer(text: &str) -> String {
 /// `--goal --until`: the check passing meets the goal (exit 0); the model saying it's blocked ends it with 5.
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_goal_runs_until_the_check_passes_or_the_model_is_blocked() {
-    let server = FakeServer::start(vec![Reply::sse(&answer("did it"))])
+    let server = FakeServer::start_model_api(vec![Reply::sse(&answer("did it"))])
         .await
         .expect("server");
     let fx = fixture(&server.url, "");
@@ -670,7 +670,7 @@ async fn exec_goal_runs_until_the_check_passes_or_the_model_is_blocked() {
         "{lines:?}"
     );
 
-    let server = FakeServer::start(vec![Reply::sse(&answer(
+    let server = FakeServer::start_model_api(vec![Reply::sse(&answer(
         "I need the API key.\n\nGOAL: BLOCKED: needs your API key",
     ))])
     .await
@@ -689,7 +689,7 @@ async fn exec_goal_runs_until_the_check_passes_or_the_model_is_blocked() {
 /// `<config>/commands`.
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_runs_custom_commands() {
-    let server = FakeServer::start(vec![Reply::sse(ANSWER), Reply::sse(ANSWER)])
+    let server = FakeServer::start_model_api(vec![Reply::sse(ANSWER), Reply::sse(ANSWER)])
         .await
         .expect("server");
     let fx = fixture(&server.url, "");

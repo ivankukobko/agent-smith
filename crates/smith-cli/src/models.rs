@@ -223,6 +223,66 @@ async fn probe(client: &reqwest::Client, base: &str) -> Vec<(String, String, Opt
         .collect()
 }
 
+/// Asks the local server behind model `id` (`provider/model`) what context it has the model loaded with.
+#[derive(Debug)]
+pub(crate) struct ServerContext {
+    config: Config,
+    id: String,
+    configured: Option<u64>,
+}
+
+impl smith_core::ContextProbe for ServerContext {
+    fn loaded_context(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Option<smith_core::LoadedContext>> {
+        let (config, id, configured) = (self.config.clone(), self.id.clone(), self.configured);
+        Box::pin(async move {
+            let Some(Ok(server)) = server_status(&config, &id).await else {
+                return None;
+            };
+            let model = id.split_once('/').map_or(id.as_str(), |(_, m)| m);
+            let loaded = server.models.iter().find(|m| same_model(&m.id, model))?;
+            let reload_hint = (server.kind == "LM Studio").then(|| {
+                let tokens = configured.map_or_else(|| "<tokens>".to_owned(), |c| c.to_string());
+                format!("lms load {model} --context-length {tokens} -y")
+            });
+            Some(smith_core::LoadedContext {
+                tokens: loaded.context?,
+                server: server.kind,
+                reload_hint,
+            })
+        })
+    }
+}
+
+/// Whether a server's loaded model `loaded` is `model`: the same, or with an instance number (LM Studio's
+/// `name:2`) or tag (Ollama's `name:latest`) after it.
+fn same_model(loaded: &str, model: &str) -> bool {
+    loaded == model
+        || loaded
+            .strip_prefix(model)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// A [`ServerContext`] for model `id`, when its provider is an OpenAI-compatible server on this machine.
+pub(crate) fn context_probe(
+    config: &Config,
+    id: &str,
+    configured: Option<u64>,
+) -> Option<Arc<dyn smith_core::ContextProbe>> {
+    let (provider, _) = id.split_once('/')?;
+    let provider = config.providers.get(provider)?;
+    let local = provider.kind == ProviderKind::OpenaiCompatible
+        && provider.base_url.as_deref().is_some_and(is_loopback);
+    local.then(|| {
+        Arc::new(ServerContext {
+            config: config.clone(),
+            id: id.to_owned(),
+            configured,
+        }) as Arc<dyn smith_core::ContextProbe>
+    })
+}
+
 /// What the local server behind model `id` (`provider/model`) reports: `None` when that provider isn't an
 /// OpenAI-compatible server on this machine (only loopback addresses are asked).
 pub(crate) async fn server_status(config: &Config, id: &str) -> Option<Result<Server, String>> {
@@ -534,6 +594,9 @@ impl smith_tui::Host for Switcher {
                 auto_compact_at: setup.auto_compact_at,
             },
         );
+        if let Some(probe) = context_probe(&lock(&self.config), id, setup.configured_context) {
+            session.set_context_probe(probe, setup.configured_context);
+        }
         *lock(&self.model) = id.to_owned();
         Ok(())
     }
@@ -779,6 +842,41 @@ mod tests {
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn the_probe_reads_the_context_the_model_is_loaded_with() {
+        use smith_testkit::{FakeServer, Reply};
+        let loaded = serde_json::json!({"models": [
+            {"key": "gemma", "loaded_instances": [{"id": "gemma:2", "config": {"context_length": 8192}}]},
+            {"key": "qwen", "loaded_instances": [{"id": "qwen", "config": {"context_length": 32768}}]},
+        ]})
+        .to_string();
+        let lm = FakeServer::start(vec![
+            Reply::status(200, &loaded),
+            Reply::status(200, &loaded),
+        ])
+        .await
+        .expect("server");
+        let config = local(&lm.url);
+        let probe = context_probe(&config, "lm/gemma", Some(16384)).expect("local server");
+        assert_eq!(
+            probe.loaded_context().await,
+            Some(smith_core::LoadedContext {
+                tokens: 8192,
+                server: "LM Studio".into(),
+                reload_hint: Some("lms load gemma --context-length 16384 -y".into()),
+            })
+        );
+        let other = context_probe(&config, "lm/llama", None).expect("local server");
+        assert_eq!(other.loaded_context().await, None, "not loaded");
+
+        let remote = local("https://api.example.com");
+        assert!(
+            context_probe(&remote, "lm/gemma", None).is_none(),
+            "only local servers are asked"
+        );
+        assert!(same_model("qwen3:latest", "qwen3") && !same_model("qwen3-coder", "qwen3"));
     }
 
     #[tokio::test]

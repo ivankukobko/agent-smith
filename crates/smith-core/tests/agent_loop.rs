@@ -1714,3 +1714,91 @@ async fn the_model_loads_a_skill_when_a_task_matches() {
     assert!(events.iter().any(|e| matches!(e,
         AgentEvent::ToolCall { title, .. } if title == "Skill release")));
 }
+
+/// Answers each prompt's question with the next of its answers.
+#[derive(Debug)]
+struct Loaded(std::sync::Mutex<std::collections::VecDeque<Option<u64>>>);
+
+impl smith_core::ContextProbe for Loaded {
+    fn loaded_context(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Option<smith_core::LoadedContext>> {
+        let tokens = self.0.lock().expect("lock").pop_front().flatten();
+        Box::pin(async move {
+            tokens.map(|tokens| smith_core::LoadedContext {
+                tokens,
+                server: "LM Studio".into(),
+                reload_hint: Some("lms load m --context-length 6000 -y".into()),
+            })
+        })
+    }
+}
+
+/// The context a local server loaded the model with is the window, whatever the config says.
+#[tokio::test]
+async fn the_window_follows_the_context_the_server_loaded() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new(
+        ["one", "two", "three", "four", "five"].map(Step::text),
+    ));
+    let answers = [Some(4000), None, Some(8000), Some(8000), Some(6000)];
+    let probe = Loaded(std::sync::Mutex::new(answers.into()));
+    let mut s = windowed(&fx, provider).with_context_probe(Arc::new(probe), Some(6000));
+    let notices = |events: &[AgentEvent]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Notice { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let (_, events) = run(&mut s, "1").await;
+    assert_eq!(s.config().context_window, Some(4000));
+    assert_eq!(
+        notices(&events),
+        [
+            "LM Studio has m loaded with a 4000 token context, less than the 6000 in the config, so the \
+          conversation is kept within 4000. To use 6000: lms load m --context-length 6000 -y"
+        ]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Usage {
+            context_window: Some(4000),
+            ..
+        }
+    )));
+
+    let (_, events) = run(&mut s, "2").await;
+    assert_eq!(
+        s.config().context_window,
+        Some(4000),
+        "no answer: unchanged"
+    );
+    assert!(notices(&events).is_empty());
+
+    let (_, events) = run(&mut s, "3").await;
+    assert_eq!(
+        s.config().context_window,
+        Some(8000),
+        "more than the config says"
+    );
+    assert_eq!(
+        notices(&events),
+        [
+            "LM Studio has m loaded with a 8000 token context, more than the 6000 in the config: using 8000"
+        ]
+    );
+
+    let (_, events) = run(&mut s, "4").await;
+    assert!(notices(&events).is_empty(), "said once");
+
+    let (_, events) = run(&mut s, "5").await;
+    assert_eq!(s.config().context_window, Some(6000));
+    assert_eq!(
+        notices(&events),
+        ["LM Studio has m loaded with the 6000 token context the config sets"]
+    );
+}

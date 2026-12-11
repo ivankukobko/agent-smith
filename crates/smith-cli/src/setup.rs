@@ -48,11 +48,13 @@ pub(crate) fn build_session(
         provider,
         model,
         context_window,
+        configured_context,
         max_output_tokens,
         price,
         effort,
         auto_compact_at,
     } = model_setup(&config, &model_ref, None)?;
+    let context_probe = crate::models::context_probe(&config, &model_ref, configured_context);
 
     let root = smith_core::find_workspace_root(&opts.cwd);
     notices.extend(broad_workspace_warning(
@@ -146,6 +148,10 @@ pub(crate) fn build_session(
     }));
     let session = match audit {
         Some(log) => session.with_audit(log),
+        None => session,
+    };
+    let session = match context_probe {
+        Some(probe) => session.with_context_probe(probe, configured_context),
         None => session,
     };
     Ok(Built {
@@ -401,6 +407,8 @@ pub(crate) struct ModelSetup {
     /// The model as the provider knows it.
     pub model: String,
     pub context_window: u64,
+    /// The window the config sets for this model, if it does.
+    pub configured_context: Option<u64>,
     pub max_output_tokens: u32,
     pub price: Option<Price>,
     /// From the model's config; `None` leaves the model's default.
@@ -454,6 +462,7 @@ pub(crate) fn model_setup(
         provider,
         model: model.to_owned(),
         context_window,
+        configured_context: model_info.and_then(|m| m.context_window),
         max_output_tokens,
         price,
         effort: model_info.and_then(|m| m.effort),
