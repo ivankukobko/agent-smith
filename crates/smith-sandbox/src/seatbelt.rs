@@ -40,6 +40,16 @@ const ALLOWED_MACH_SERVICES: &[&str] = &[
     "com.apple.cfprefsd.agent",
 ];
 
+/// With the network on, also the certificate trust services: `curl`, `git` and anything else using the system
+/// TLS stack verify server certificates through `trustd` and the trust evaluation agent. They answer trust questions only; the keychain
+/// (SecurityServer) stays denied.
+const NETWORK_MACH_SERVICES: &[&str] = &[
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+    // Apple's curl (LibreSSL) asks it about certificates its CA file can't verify.
+    "com.apple.TrustEvaluationAgent",
+];
+
 /// The profile text for `spec`.
 pub fn profile(spec: &Spec) -> String {
     let mut p = String::from("(version 1)\n(allow default)\n");
@@ -93,8 +103,14 @@ pub fn profile(spec: &Spec) -> String {
     // Restrict Mach IPC so sandboxed commands cannot reach LaunchServices, launchd, AppleEvents,
     // pasteboard, or Keychain/SecurityServer.
     p.push_str("(deny mach-lookup)\n");
+    let network_services: &[&str] = if spec.network {
+        NETWORK_MACH_SERVICES
+    } else {
+        &[]
+    };
     let services: String = ALLOWED_MACH_SERVICES
         .iter()
+        .chain(network_services)
         .map(|s| format!(" (global-name \"{s}\")"))
         .collect();
     let _ = writeln!(p, "(allow mach-lookup{services})");
@@ -298,5 +314,14 @@ mod tests {
             ..spec
         });
         assert!(!open.contains("(deny network*)"));
+        assert!(open.contains("(global-name \"com.apple.trustd\")"));
+        assert!(
+            !p.contains("com.apple.trustd"),
+            "no trust lookups without the network"
+        );
+        assert!(
+            !open.contains("com.apple.SecurityServer"),
+            "the keychain stays closed"
+        );
     }
 }
