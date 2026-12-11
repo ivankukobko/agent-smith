@@ -58,11 +58,19 @@ enum Command {
     },
     /// Run one task non-interactively and exit. Reads the prompt from stdin if none is given.
     ///
-    /// Exit codes: 0 finished, 1 error, 3 limit reached, 4 stuck, 130 cancelled.
+    /// Exit codes: 0 finished (with --goal: met), 1 error, 3 limit reached, 4 stuck (with --goal: no progress),
+    /// 5 the goal is blocked on you, 130 cancelled.
     Exec {
         /// Print JSON lines (one event per line, then a final `result`) instead of text.
         #[arg(long)]
         json: bool,
+        /// Treat the prompt as a goal: keep prompting the model until it's met (see /goal in the TUI).
+        #[arg(long)]
+        goal: bool,
+        /// With --goal: the goal is met when this command succeeds (exit code 0). Runs in the sandbox after each
+        /// round.
+        #[arg(long, value_name = "COMMAND", requires = "goal")]
+        until: Option<String>,
         prompt: Vec<String>,
     },
     /// Serve the Agent Client Protocol (v1) on stdio, for editors such as Zed and Neovim.
@@ -172,7 +180,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
     );
     // These two own stdout (the answer, or ACP frames), so they run before it's locked below.
     match cli.command {
-        Some(Command::Exec { json, prompt }) => return exec::run(&opts, prompt, json),
+        Some(Command::Exec {
+            json,
+            goal,
+            until,
+            prompt,
+        }) => {
+            let goal = goal.then_some(until);
+            return exec::run(&opts, prompt, json, goal);
+        }
         Some(Command::Acp) => return acp::run(&opts),
         None => {
             let resume = match (cli.continue_latest, cli.resume) {

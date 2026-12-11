@@ -50,6 +50,8 @@ max_duration_secs = 3600
 tool_timeout_secs = 300
 max_tool_output_bytes = 65536
 stuck_repeat_threshold = 3
+# Prompts one /goal may take (each with the limits above per prompt).
+max_goal_rounds = 20
 
 [sandbox]
 mode = "os"        # os | container | none

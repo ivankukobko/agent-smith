@@ -233,6 +233,16 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, todos: bool) {
     if app.scroll > 0 {
         add(Span::raw(format!("↑{} lines (PageDown)", app.scroll)).dark_gray());
     }
+    if let Some(goal) = app.goal.as_ref().filter(|g| g.active) {
+        let state = match goal.state {
+            smith_core::GoalState::Checking => " · checking",
+            _ => "",
+        };
+        add(Span::styled(
+            format!("goal {}/{}{state}", goal.round, goal.max_rounds),
+            Style::new().fg(Color::Cyan),
+        ));
+    }
     if todos
         && app
             .todos

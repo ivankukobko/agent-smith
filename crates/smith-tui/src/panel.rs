@@ -516,10 +516,12 @@ pub fn lines(
 
     // The to-do list first, when there is one: what the agent is doing. Then the chats, to switch to; saved
     // conversations fill what room is left.
-    let mut top: Vec<(Line<'static>, Option<Target>)> = todo_lines(&app.todos, width, heading)
-        .into_iter()
-        .map(|line| (line, None))
-        .collect();
+    let mut top: Vec<(Line<'static>, Option<Target>)> =
+        goal_lines(app.goal.as_ref(), width, heading)
+            .into_iter()
+            .chain(todo_lines(&app.todos, width, heading))
+            .map(|line| (line, None))
+            .collect();
     top.push((heading("Chats"), None));
     for (i, tab) in app.tabs.iter().enumerate() {
         let mark = if tab.asking {
@@ -579,6 +581,64 @@ pub fn lines(
     lines.extend(out);
     let (out, targets) = (lines, targets);
     (out, targets)
+}
+
+/// The "Goal" section: the round, the goal (two lines at most) and where it stands. Empty without a goal.
+fn goal_lines(
+    goal: Option<&crate::app::GoalView>,
+    width: usize,
+    heading: impl Fn(&str) -> Line<'static>,
+) -> Vec<Line<'static>> {
+    let Some(goal) = goal else {
+        return Vec::new();
+    };
+    let mut out = vec![heading(&format!(
+        "Goal · round {} of {}",
+        goal.round, goal.max_rounds
+    ))];
+    let wrapped = wrap_words(&printable(&goal.text), width);
+    let more = wrapped.len() > 2;
+    for (i, line) in wrapped.into_iter().take(2).enumerate() {
+        out.push(Line::from(if i == 1 && more {
+            truncate(&format!("{line} …"), width)
+        } else {
+            line
+        }));
+    }
+    let style = match goal.state {
+        smith_core::GoalState::Met => Style::new().fg(Color::Green),
+        smith_core::GoalState::Blocked { .. } | smith_core::GoalState::Stopped { .. } => {
+            Style::new().fg(Color::Yellow)
+        }
+        _ => Style::new().fg(Color::DarkGray),
+    };
+    let state = if goal.active || !matches!(goal.state, smith_core::GoalState::NotYet { .. }) {
+        crate::app::goal_state(&goal.state)
+    } else {
+        "stopped".to_owned()
+    };
+    out.push(Line::from(Span::styled(truncate(&state, width), style)));
+    out.push(Line::default());
+    out
+}
+
+/// `text` in lines of at most `width` characters, broken at spaces.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(truncate(&std::mem::take(&mut line), width));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(truncate(&line, width));
+    }
+    lines
 }
 
 /// At most this many to-do rows; finished items fold into one line first.

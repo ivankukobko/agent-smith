@@ -130,13 +130,22 @@ async fn acp_session_over_stdio() {
             .collect();
         assert_eq!(
             kinds,
-            ["tool_call", "tool_call_update", "agent_message_chunk"],
+            [
+                "available_commands_update",
+                "tool_call",
+                "tool_call_update",
+                "agent_message_chunk"
+            ],
             "{updates:#?}"
         );
-        assert_eq!(updates[0]["title"], "Read README.md");
-        assert_eq!(updates[0]["kind"], "read");
-        assert_eq!(updates[1]["status"], "completed");
-        assert_eq!(updates[2]["content"]["text"], "The answer is 42.");
+        assert_eq!(
+            updates[0]["availableCommands"][0]["name"], "goal",
+            "/goal is offered to the editor"
+        );
+        assert_eq!(updates[1]["title"], "Read README.md");
+        assert_eq!(updates[1]["kind"], "read");
+        assert_eq!(updates[2]["status"], "completed");
+        assert_eq!(updates[3]["content"]["text"], "The answer is 42.");
 
         // Closing stdin ends the agent cleanly.
         drop(agent.stdin);

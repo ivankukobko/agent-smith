@@ -7,12 +7,25 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use smith_config::LoadOptions;
-use smith_core::{AgentEvent, CancellationToken, DenyApprovals, StopReason, TurnReport};
+use smith_core::{
+    AgentEvent, CancellationToken, DenyApprovals, Goal, GoalOutcome, GoalState, StopReason,
+    TurnReport,
+};
 
 use crate::setup::{Built, build_session};
 
-pub(crate) fn run(opts: &LoadOptions, prompt: Vec<String>, json: bool) -> Result<ExitCode> {
+/// `goal`: run the prompt as a goal, with its `--until` command if any.
+pub(crate) fn run(
+    opts: &LoadOptions,
+    prompt: Vec<String>,
+    json: bool,
+    goal: Option<Option<String>>,
+) -> Result<ExitCode> {
     let prompt = read_prompt(prompt)?;
+    let goal = goal.map(|check| Goal {
+        text: prompt.trim().to_owned(),
+        check,
+    });
     let Built {
         mut session,
         model,
@@ -49,15 +62,31 @@ pub(crate) fn run(opts: &LoadOptions, prompt: Vec<String>, json: bool) -> Result
                     on_ctrl_c.cancel();
                 }
             });
-            session.run(&prompt, &mut on_event, &cancel).await
+            match &goal {
+                Some(goal) => session
+                    .run_goal(goal, &mut on_event, &cancel)
+                    .await
+                    .map(|r| (r.last, Some((r.outcome, r.rounds)))),
+                None => session
+                    .run(&prompt, &mut on_event, &cancel)
+                    .await
+                    .map(|r| (r, None)),
+            }
         })?
     };
-    printer.finish(&report)?;
-    Ok(ExitCode::from(match report.stop {
+    let (report, goal) = report;
+    printer.finish(&report, goal.as_ref())?;
+    let stop_code = |stop: &StopReason| match stop {
         StopReason::EndTurn => 0,
         StopReason::LimitReached { .. } => 3,
         StopReason::Stuck { .. } => 4,
         StopReason::Cancelled => 130,
+    };
+    Ok(ExitCode::from(match goal {
+        None => stop_code(&report.stop),
+        Some((GoalOutcome::Met, _)) => 0,
+        Some((GoalOutcome::Blocked(_), _)) => 5,
+        Some((GoalOutcome::Stopped(stop), _)) => stop_code(&stop),
     }))
 }
 
@@ -126,6 +155,19 @@ impl Printer {
                 self.status(&format!("  ✗ {first}"));
             }
             AgentEvent::Notice { message } => self.status(&format!("! {message}")),
+            AgentEvent::Goal {
+                round,
+                max_rounds,
+                state,
+                ..
+            } => match state {
+                GoalState::Working => self.status(&format!("goal: round {round} of {max_rounds}")),
+                GoalState::Checking => {}
+                GoalState::NotYet { why } => self.status(&format!("goal not met yet: {why}")),
+                GoalState::Met => self.status("goal met"),
+                GoalState::Blocked { why } => self.status(&format!("goal blocked: {why}")),
+                GoalState::Stopped { why } => self.status(&format!("goal stopped: {why}")),
+            },
             AgentEvent::Todos { items } => {
                 self.status(&format!("to-do: {}", smith_core::todo_progress(items)));
             }
@@ -140,10 +182,19 @@ impl Printer {
         }
     }
 
-    fn finish(&mut self, report: &TurnReport) -> Result<()> {
+    /// `goal`: how the goal ended and after how many rounds, in goal mode.
+    fn finish(&mut self, report: &TurnReport, goal: Option<&(GoalOutcome, u64)>) -> Result<()> {
         if self.json {
             let mut v = serde_json::to_value(report)?;
             v["type"] = json!("result");
+            if let Some((outcome, rounds)) = goal {
+                let (state, why) = match outcome {
+                    GoalOutcome::Met => ("met", None),
+                    GoalOutcome::Blocked(why) => ("blocked", Some(why.clone())),
+                    GoalOutcome::Stopped(stop) => ("stopped", Some(stop.to_string())),
+                };
+                v["goal"] = json!({"outcome": state, "rounds": rounds, "why": why});
+            }
             self.line(&v);
             return Ok(());
         }

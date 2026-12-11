@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 mod context;
+mod goal;
 mod prompt;
 mod rewind;
 mod session;
@@ -20,6 +21,7 @@ mod store;
 mod stuck;
 mod tool_search;
 
+pub use goal::{BLOCKED_MARK, DONE_MARK, Goal, GoalOutcome, GoalReport, GoalState, STALL_ROUNDS};
 pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
 pub use rewind::{PromptMark, RewindPoint, Rewound};
 pub use session::{Price, Session, SessionConfig, SessionTemplate};
@@ -97,6 +99,13 @@ pub enum AgentEvent {
     Notice {
         message: String,
     },
+    /// Goal mode (`Session::run_goal`): where the goal stands, at each step.
+    Goal {
+        goal: String,
+        round: u64,
+        max_rounds: u64,
+        state: GoalState,
+    },
     /// The model changed its to-do list (`todo_write`): the whole list, which replaces the previous one.
     Todos {
         items: Vec<Todo>,
@@ -154,6 +163,9 @@ pub struct TurnReport {
 pub enum CoreError {
     #[error(transparent)]
     Provider(#[from] smith_providers::ProviderError),
+    /// A goal that can't run as asked.
+    #[error("{0}")]
+    Goal(String),
 }
 
 /// A request to approve one tool call.

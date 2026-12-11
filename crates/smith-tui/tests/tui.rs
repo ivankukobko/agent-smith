@@ -959,3 +959,55 @@ async fn the_to_do_list_shows_in_the_status_line_and_the_panel() {
     assert!(shown.contains("▶ fix the parser"), "{shown}");
     assert!(!shown.contains("to-do 1/2"), "not twice: {shown}");
 }
+
+/// `/goal` runs rounds until the model says it's done; the panel shows the goal and where it stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_runs_rounds_until_done() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::text("started"),
+        Step::text("finished it\n\nGOAL: DONE"),
+    ]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let mut terminal = Terminal::new(TestBackend::new(130, 24)).expect("terminal");
+    let f2 = || -> io::Result<Event> {
+        Ok(Event::Key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)))
+    };
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (vec![f2()], 0),
+        (keys("/goal tidy the readme"), 100),
+        (Vec::new(), 500),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        App::new(Status {
+            mode: smith_tui::Mode::Approval(ApprovalMode::AutoEdit),
+            ..Status::default()
+        }),
+    )
+    .await
+    .expect("run");
+    assert_eq!(provider.requests().len(), 2, "two rounds");
+    assert!(
+        app.entries
+            .iter()
+            .any(|e| matches!(e, Entry::Notice(n) if n == "goal met in 2 rounds")),
+        "{:#?}",
+        app.entries
+    );
+    let shown = screen(&terminal);
+    assert!(
+        shown.contains("Goal · round 2 of 20") && shown.contains("tidy the readme"),
+        "{shown}"
+    );
+    assert!(!app.busy);
+}

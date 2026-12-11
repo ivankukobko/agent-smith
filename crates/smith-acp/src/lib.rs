@@ -300,6 +300,17 @@ impl Shared {
             notices: self.notices.load(Ordering::Relaxed),
             terminals: None,
         };
+        updates.send(acp::SessionUpdate::AvailableCommandsUpdate(
+            acp::AvailableCommandsUpdate::new(vec![
+                acp::AvailableCommand::new(
+                    "goal",
+                    "Keep working until the goal is met: --until \"<command>\" passes, the to-do list is done, and the agent says so",
+                )
+                .input(acp::AvailableCommandInput::Unstructured(
+                    acp::UnstructuredCommandInput::new("what to achieve [--until \"<command>\"]"),
+                )),
+            ]),
+        ));
         for notice in &notices {
             updates.notice(notice);
         }
@@ -391,10 +402,22 @@ async fn run_prompt(
         notices,
         terminals: Some(&slot.terminals),
     };
-    let report = session
-        .run(text, &mut |event| updates.event(event), cancel)
-        .await
-        .map_err(|e| error(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
+    // `/goal <text> [--until "<command>"]` runs goal mode (advertised as a command at session start).
+    let goal = match text.trim_start().strip_prefix("/goal") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+            Some(smith_core::Goal::parse(rest).map_err(|e| error(ErrorCode::INVALID_PARAMS, e))?)
+        }
+        _ => None,
+    };
+    let mut on_event = |event| updates.event(event);
+    let report = match &goal {
+        Some(goal) => session
+            .run_goal(goal, &mut on_event, cancel)
+            .await
+            .map(|r| r.last),
+        None => session.run(text, &mut on_event, cancel).await,
+    }
+    .map_err(|e| error(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
     match &report.stop {
         StopReason::EndTurn | StopReason::Cancelled => {}
         StopReason::LimitReached { limit } => {
@@ -505,6 +528,30 @@ impl Updates<'_> {
                     })
                     .collect(),
             )),
+            AgentEvent::Goal {
+                round,
+                max_rounds,
+                state,
+                ..
+            } => {
+                use smith_core::GoalState;
+                match state {
+                    GoalState::Working | GoalState::Checking => {}
+                    GoalState::NotYet { why } => self.notice(&format!(
+                        "goal not met after round {round} of {max_rounds} ({why}); going on"
+                    )),
+                    GoalState::Met => self.notice(&format!("goal met in {round} round(s)")),
+                    GoalState::Blocked { why } => {
+                        self.stop_message(&format!(
+                            "The agent can't meet the goal without you: {why}"
+                        ));
+                    }
+                    GoalState::Stopped { why } => {
+                        self.stop_message(&format!("Goal stopped: {why}."));
+                    }
+                }
+                return;
+            }
             AgentEvent::TurnStarted { .. } | AgentEvent::Usage { .. } => return,
         };
         self.send(update);

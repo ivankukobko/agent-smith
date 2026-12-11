@@ -161,6 +161,8 @@ pub enum Action {
     Resume(String),
     /// Set how hard the model thinks; `None` goes back to the model's default.
     SetEffort(Option<smith_config::Effort>),
+    /// Work towards a goal over as many prompts as it takes.
+    Goal(smith_core::Goal),
     /// List the prompts to rewind to.
     RewindPoints,
     /// Go back to before prompt `index`: the conversation, the files, or both.
@@ -203,6 +205,17 @@ pub struct Status {
     pub effort: Option<smith_config::Effort>,
 }
 
+/// A goal, as the status line and the panel show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalView {
+    pub text: String,
+    pub round: u64,
+    pub max_rounds: u64,
+    pub state: smith_core::GoalState,
+    /// Its rounds are still running.
+    pub active: bool,
+}
+
 /// A chat, as the tab bar shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tab {
@@ -236,6 +249,8 @@ pub struct App {
     pub rewind_points: Vec<smith_core::RewindPoint>,
     /// The model's to-do list in this chat, newest version.
     pub todos: Vec<smith_core::Todo>,
+    /// The latest `/goal` in this chat, while it runs and after.
+    pub goal: Option<GoalView>,
     /// A saved conversation to resume as the app starts.
     pub resume: Option<String>,
     /// All the chats, for the tab bar (shown with more than one), and which one this is.
@@ -265,7 +280,7 @@ quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Op
 earlier prompts\n\
 Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
 in your shell and shows the model its output\n\
-/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /new (or /clear) starts \
+/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /goal <goal> [--until \"<command>\"] keeps working until it's met · /new (or /clear) starts \
 a new conversation · /resume picks up a saved one\n\
 Ctrl+N opens another chat on this workspace · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
 · /help · /quit";
@@ -726,6 +741,7 @@ impl App {
                     Action::Clear
                 }
                 "rewind" => Action::RewindPoints,
+                "goal" => return self.goal_command(arg, text.clone()),
                 "effort" if arg.is_empty() => {
                     self.open_effort();
                     Action::None
@@ -929,6 +945,69 @@ impl App {
     }
 
     /// Offers the saved conversations to resume.
+    /// `/goal`: alone, where the goal stands; `stop`, stops it; otherwise starts one. `typed` is the whole line.
+    fn goal_command(&mut self, arg: &str, typed: String) -> Action {
+        let running = self.goal.as_ref().is_some_and(|g| g.active);
+        match arg {
+            "" => {
+                let note = match &self.goal {
+                    Some(g) => format!(
+                        "goal: {}\nround {} of {}, {}{}",
+                        g.text,
+                        g.round,
+                        g.max_rounds,
+                        goal_state(&g.state),
+                        if g.active { "" } else { " (ended)" }
+                    ),
+                    None => "/goal <what to achieve> [--until \"<command>\"] keeps the agent working until \
+                             it's done: the command passes (exit code 0), its to-do list is finished, and \
+                             without a command, it says so. /goal stop (or Esc) stops it."
+                        .into(),
+                };
+                self.entries.push(Entry::Notice(note));
+                Action::None
+            }
+            "stop" if running => Action::Cancel,
+            "stop" => {
+                self.entries
+                    .push(Entry::Notice("no goal is running".into()));
+                Action::None
+            }
+            _ if self.busy => {
+                self.entries.push(Entry::Notice(
+                    "a prompt is running: start the goal when it ends (or press Esc)".into(),
+                ));
+                Action::None
+            }
+            _ if self.status.mode == Mode::Plan => {
+                self.entries.push(Entry::Notice(
+                    "plan mode only reads and plans; Shift+Tab to another mode to work on a goal"
+                        .into(),
+                ));
+                Action::None
+            }
+            _ => match smith_core::Goal::parse(arg) {
+                Ok(goal) => {
+                    if self.status.mode == Mode::Approval(smith_config::ApprovalMode::Ask) {
+                        self.entries.push(Entry::Notice(
+                            "ask mode: each edit and command still waits for you; Shift+Tab to auto-edit \
+                             or auto to let the goal run on its own"
+                                .into(),
+                        ));
+                    }
+                    self.history.push(typed.clone());
+                    self.history_pos = None;
+                    self.start_prompt(typed);
+                    Action::Goal(goal)
+                }
+                Err(e) => {
+                    self.entries.push(Entry::Error(e));
+                    Action::None
+                }
+            },
+        }
+    }
+
     /// Offers the effort levels, the current one selected.
     fn open_effort(&mut self) {
         use smith_config::Effort;
@@ -1181,6 +1260,42 @@ impl App {
             }
             AgentEvent::Notice { message } => self.entries.push(Entry::Notice(message)),
             AgentEvent::Todos { items } => self.todos = items,
+            AgentEvent::Goal {
+                goal,
+                round,
+                max_rounds,
+                state,
+            } => {
+                use smith_core::GoalState;
+                let note = match &state {
+                    GoalState::Working | GoalState::Checking => None,
+                    GoalState::NotYet { why } => Some(format!(
+                        "goal not met after round {round} of {max_rounds} ({why}); going on"
+                    )),
+                    GoalState::Met => Some(format!(
+                        "goal met in {round} {}",
+                        if round == 1 { "round" } else { "rounds" }
+                    )),
+                    GoalState::Blocked { why } => {
+                        Some(format!("the agent can't meet the goal without you: {why}"))
+                    }
+                    GoalState::Stopped { why } => Some(format!("goal stopped: {why}")),
+                };
+                if let Some(note) = note {
+                    self.entries.push(Entry::Notice(note));
+                }
+                let active = matches!(
+                    state,
+                    GoalState::Working | GoalState::Checking | GoalState::NotYet { .. }
+                );
+                self.goal = Some(GoalView {
+                    text: goal,
+                    round,
+                    max_rounds,
+                    state,
+                    active,
+                });
+            }
         }
     }
 
@@ -1211,6 +1326,9 @@ impl App {
 
     pub fn finished(&mut self, result: Result<TurnReport, String>) {
         self.busy = false;
+        if let Some(goal) = &mut self.goal {
+            goal.active = false;
+        }
         self.pending = None;
         let ended_well = matches!(&result, Ok(r) if r.stop == StopReason::EndTurn);
         match result {
@@ -1270,6 +1388,19 @@ fn rewind_choices(files: usize) -> Vec<(&'static str, &'static str, bool, bool)>
                 true,
             ),
         ]
+    }
+}
+
+/// A goal's state in a few words.
+pub(crate) fn goal_state(state: &smith_core::GoalState) -> String {
+    use smith_core::GoalState;
+    match state {
+        GoalState::Working => "working".into(),
+        GoalState::Checking => "running the check".into(),
+        GoalState::NotYet { why } => format!("not met yet: {why}"),
+        GoalState::Met => "met".into(),
+        GoalState::Blocked { why } => format!("blocked: {why}"),
+        GoalState::Stopped { why } => format!("stopped: {why}"),
     }
 }
 
@@ -1394,6 +1525,54 @@ mod tests {
         typed(&mut app, "!pwd");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.input, "!pwd");
+    }
+
+    #[test]
+    fn goal_starts_reports_and_stops() {
+        let mut app = App::default();
+        app.status.mode = Mode::Approval(smith_config::ApprovalMode::AutoEdit);
+        let run = |app: &mut App, line: &str| {
+            typed(app, line);
+            app.handle_key(key(KeyCode::Esc));
+            app.handle_key(key(KeyCode::Enter))
+        };
+        let Action::Goal(goal) = run(&mut app, "/goal fix it --until \"cargo test\"") else {
+            panic!("a goal: {:#?}", app.entries)
+        };
+        assert_eq!(goal.check.as_deref(), Some("cargo test"));
+        assert!(app.busy);
+        assert!(
+            matches!(app.entries.last(), Some(Entry::User(u)) if u.starts_with("/goal fix it"))
+        );
+        app.on_event(AgentEvent::Goal {
+            goal: "fix it".into(),
+            round: 1,
+            max_rounds: 20,
+            state: smith_core::GoalState::NotYet {
+                why: "`cargo test` failed".into(),
+            },
+        });
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice(n)) if n.contains("round 1 of 20"))
+        );
+        assert_eq!(run(&mut app, "/goal stop"), Action::Cancel);
+        assert_eq!(run(&mut app, "/goal again"), Action::None, "busy");
+        app.finished(Ok(TurnReport {
+            stop: StopReason::Cancelled,
+            text: String::new(),
+            turns: 1,
+            tool_calls: 0,
+            usage: smith_core::Usage::default(),
+            cost_usd: None,
+            duration_ms: 0,
+        }));
+        assert!(!app.goal.as_ref().expect("goal").active);
+        assert_eq!(run(&mut app, "/goal stop"), Action::None);
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(n)) if n == "no goal is running"));
+        assert_eq!(run(&mut app, "/goal x --until"), Action::None);
+        assert!(matches!(app.entries.last(), Some(Entry::Error(_))));
+        app.status.mode = Mode::Plan;
+        assert_eq!(run(&mut app, "/goal x"), Action::None, "not in plan mode");
     }
 
     #[test]

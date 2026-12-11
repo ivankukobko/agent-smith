@@ -290,6 +290,9 @@ pub struct Limits {
     pub max_tool_output_bytes: u64,
     /// Identical tool calls in a row before the stuck detector intervenes.
     pub stuck_repeat_threshold: u64,
+    /// Prompts ("rounds") one `/goal` may take before it stops. Each round has the per-prompt limits; the
+    /// session's token and cost limits cover them all.
+    pub max_goal_rounds: u64,
 }
 
 impl Default for Limits {
@@ -303,6 +306,7 @@ impl Default for Limits {
             tool_timeout_secs: 300,
             max_tool_output_bytes: 64 * 1024,
             stuck_repeat_threshold: 3,
+            max_goal_rounds: 20,
         }
     }
 }
@@ -338,6 +342,7 @@ impl Limits {
                     &mut self.stuck_repeat_threshold,
                     other.stuck_repeat_threshold,
                 ),
+                "max_goal_rounds" => lower(&mut self.max_goal_rounds, other.max_goal_rounds),
                 _ => false,
             };
             if !applied {

@@ -64,7 +64,9 @@ does. If even that is not enough, the prompt stops with the `context_window` lim
 Ollama does not reject an oversized prompt, it silently drops the start of the conversation, question included.
 
 `smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
-`3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C).
+`3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C). With `--goal` (and optionally
+`--until "<command>"`) the prompt is a goal, worked on as `/goal` does below: `0` means it was met, `3` the
+rounds ran out, `4` no progress, `5` the agent needs you.
 Tools that would need approval are refused in `exec` (there is nobody to ask).
 
 The agent works in one folder, the *workspace*, and can't reach outside it. It is found from where you start
@@ -177,8 +179,20 @@ work. `/diff` shows the workspace's uncommitted changes (`git diff` against `HEA
 untracked files); `/undo` reverts the files the last prompt changed; `/rewind` goes back to before an
 earlier prompt (pick it, then whether the conversation, the files the agent changed since, or both go back;
 the prompt returns to the input to edit and send again); `/new` (or `/clear`) starts a new conversation;
-`/resume` picks up a saved one; `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
+`/resume` picks up a saved one; `/goal` keeps the agent working until a goal is met (below); `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
+
+**Goal mode.** `/goal <what to achieve> [--until "<command>"]` keeps prompting the agent until the goal is met,
+for work a model tends to stop halfway through. After each round smith checks: the `--until` command must
+succeed (exit code 0), the agent's to-do list must be finished, and without a command the agent must end with
+`GOAL: DONE`. If not, the next round's prompt says why (the command's failing output, the open items). It
+stops when the goal is met, when the agent ends with `GOAL: BLOCKED: <why>` (it needs you), after 3 rounds
+with no progress (no successful edit or command, the same check result, the same to-do list), after
+`limits.max_goal_rounds` (20), on any other limit, or on Esc / `/goal stop`. The `--until` command runs in the
+sandbox like the agent's commands, without asking (you typed it), and is written to the audit log. Each round
+is a prompt, so `/rewind` works (the first one brings `/goal …` back), and in ask mode each edit and command
+still waits for you: use auto-edit or auto to let it run. `/goal` alone shows where it stands; the status line
+shows the round and the side panel the goal. Editors get it as a `/goal` command over ACP.
 
 **The side panel** (F2 or `/panel`, in windows at least 100 columns wide) starts with the model's to-do list
 when it keeps one for multi-step work (▶ in progress, ○ to do, ✓ done; with the panel hidden, the status line

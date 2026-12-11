@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::context::{ContextBudget, request_bytes};
+use crate::goal::{Claim, Goal, GoalOutcome, GoalReport, GoalState, check_passed, claim, tail};
 use crate::stuck::{StuckDetector, Verdict};
 use crate::{AgentEvent, ApprovalRequest, Approver, CoreError, StopReason, TurnReport};
 
@@ -247,6 +248,274 @@ impl Session {
 
     pub fn approval(&self) -> ApprovalMode {
         self.policy.approval()
+    }
+
+    /// Works towards `goal` over as many prompts ("rounds") as it takes (see [`crate::Goal`]). After each
+    /// round the goal is checked: the `--until` command must pass, no to-do item may be left open, and without
+    /// a command the model must say it's done. If it isn't met, the next round's prompt says why. It stops
+    /// when the goal is met, the model says it's blocked, a round stops early (cancel, a limit, stuck),
+    /// [`crate::STALL_ROUNDS`] rounds pass without progress, or after `max_goal_rounds`.
+    pub async fn run_goal(
+        &mut self,
+        goal: &Goal,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<GoalReport, CoreError> {
+        if goal.check.is_some() && self.find_tool("shell").is_none() {
+            return Err(CoreError::Goal(
+                "--until needs the shell tool, which this session doesn't have".into(),
+            ));
+        }
+        let max_rounds = self.config.limits.max_goal_rounds.max(1);
+        // Tools whose successful calls count as progress: everything that acts, not reads.
+        let acting: Vec<String> = self
+            .tools
+            .iter()
+            .chain(&self.deferred)
+            .filter(|t| t.kind() != ToolKind::Read)
+            .map(|t| t.name().to_owned())
+            .collect();
+        let mut prompt = goal.first_prompt();
+        let mut last_todos = self.todos();
+        let mut last_check: Option<String> = None;
+        let mut stalled = 0;
+        let mut round = 0;
+        loop {
+            round += 1;
+            let update = |state| AgentEvent::Goal {
+                goal: goal.text.clone(),
+                round,
+                max_rounds,
+                state,
+            };
+            on_event(update(GoalState::Working));
+            self.label_next_prompt(&if round == 1 {
+                goal.command()
+            } else {
+                format!("(goal, round {round}) {}", goal.text)
+            });
+            let mut progressed = false;
+            let mut report = {
+                let mut watch = |e: AgentEvent| {
+                    if let AgentEvent::ToolResult {
+                        name,
+                        is_error: false,
+                        ..
+                    } = &e
+                        && acting.contains(name)
+                    {
+                        progressed = true;
+                    }
+                    on_event(e);
+                };
+                self.run(&prompt, &mut watch, cancel).await?
+            };
+            let stop = |report: TurnReport, outcome: GoalOutcome, why: String| {
+                (
+                    update(match &outcome {
+                        GoalOutcome::Met => GoalState::Met,
+                        GoalOutcome::Blocked(why) => GoalState::Blocked { why: why.clone() },
+                        GoalOutcome::Stopped(_) => GoalState::Stopped { why },
+                    }),
+                    GoalReport {
+                        outcome,
+                        rounds: round,
+                        last: report,
+                    },
+                )
+            };
+            // The round stopped early (cancel, a limit, stuck): frontends report that from `last.stop`.
+            if report.stop != StopReason::EndTurn {
+                let (_, done) = stop(
+                    report.clone(),
+                    GoalOutcome::Stopped(report.stop),
+                    String::new(),
+                );
+                return Ok(done);
+            }
+            let claimed = claim(&report.text);
+            if let Claim::Blocked(why) = claimed {
+                let (event, done) = stop(report, GoalOutcome::Blocked(why), String::new());
+                on_event(event);
+                return Ok(done);
+            }
+            let mut reasons = Vec::new();
+            let mut short = Vec::new();
+            let mut check_output = None;
+            if let Some(command) = &goal.check {
+                on_event(update(GoalState::Checking));
+                let Some((output, passed)) = self.run_check(command, round, on_event, cancel).await
+                else {
+                    report.stop = StopReason::Cancelled;
+                    let (_, done) = stop(
+                        report,
+                        GoalOutcome::Stopped(StopReason::Cancelled),
+                        String::new(),
+                    );
+                    return Ok(done);
+                };
+                if !passed {
+                    reasons.push(format!(
+                        "`{command}` failed:
+```
+{}
+```",
+                        tail(&output, 40)
+                    ));
+                    short.push(format!("`{command}` failed"));
+                }
+                check_output = Some(without_digits(&output));
+            }
+            let todos = self.todos();
+            let open: Vec<&str> = todos
+                .iter()
+                .filter(|t| t.status != smith_tools::TodoStatus::Completed)
+                .map(|t| t.content.as_str())
+                .collect();
+            if !open.is_empty() {
+                reasons.push(format!(
+                    "these to-do items aren't completed: {}",
+                    open.join("; ")
+                ));
+                short.push(format!(
+                    "{} to-do {} open",
+                    open.len(),
+                    if open.len() == 1 { "item" } else { "items" }
+                ));
+            }
+            if goal.check.is_none() && claimed != Claim::Done {
+                reasons.push(format!(
+                    "your answer didn't end with \"{}\"",
+                    crate::DONE_MARK
+                ));
+                short.push("no \"done\" from the model".into());
+            }
+            if reasons.is_empty() {
+                let (event, done) = stop(report, GoalOutcome::Met, String::new());
+                on_event(event);
+                return Ok(done);
+            }
+            progressed |=
+                todos != last_todos || (check_output.is_some() && check_output != last_check);
+            stalled = if progressed { 0 } else { stalled + 1 };
+            last_todos = todos;
+            last_check = check_output;
+            let ended = if stalled >= crate::STALL_ROUNDS {
+                Some(StopReason::Stuck {
+                    detail: format!(
+                        "no progress toward the goal in {} rounds",
+                        crate::STALL_ROUNDS
+                    ),
+                })
+            } else if round >= max_rounds {
+                Some(StopReason::LimitReached {
+                    limit: "max_goal_rounds".into(),
+                })
+            } else {
+                None
+            };
+            if let Some(reason) = ended {
+                let why = format!("{reason}; still: {}", short.join(", "));
+                let (event, done) = stop(report, GoalOutcome::Stopped(reason), why);
+                on_event(event);
+                return Ok(done);
+            }
+            on_event(update(GoalState::NotYet {
+                why: short.join(", "),
+            }));
+            prompt = goal.next_prompt(round + 1, max_rounds, &reasons.join("\n"));
+        }
+    }
+
+    /// Runs a goal's `--until` command with the shell tool, in its sandbox, without asking: the user gave it.
+    /// The output and whether it passed; `None` when cancelled.
+    async fn run_check(
+        &mut self,
+        command: &str,
+        round: u64,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Option<(String, bool)> {
+        let tool = self.find_tool("shell")?.clone();
+        let id = format!("goal-check-{round}");
+        let input = serde_json::json!({ "command": command });
+        on_event(AgentEvent::ToolCall {
+            id: id.clone(),
+            name: "shell".into(),
+            input: input.clone(),
+            title: format!("goal check: {command}"),
+            activity: smith_tools::Activity::Execute,
+            locations: Vec::new(),
+            preview: None,
+        });
+        if let Some(audit) = &self.audit {
+            let event = AuditEvent::Decision {
+                input: input.clone(),
+                decision: "allow".into(),
+                reason: "the goal's --until command, given by the user".into(),
+                approved: None,
+            };
+            if let Err(e) = audit.record(&id, "shell", event) {
+                let output = format!(
+                    "not run: cannot write the audit log {}: {e}",
+                    audit.path().display()
+                );
+                on_event(AgentEvent::ToolResult {
+                    id,
+                    name: "shell".into(),
+                    is_error: true,
+                    output: output.clone(),
+                });
+                return Some((output, false));
+            }
+        }
+        // Like any command: one chat changes the workspace at a time.
+        let lock = self.edit_lock.clone();
+        let _guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            guard = lock.lock_owned() => guard,
+        };
+        let timeout = Duration::from_secs(self.config.limits.tool_timeout_secs);
+        let started = Instant::now();
+        let ran = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            ran = tokio::time::timeout(
+                timeout,
+                smith_tools::CALL_ID.scope(id.clone(), tool.call(self.workspace.clone(), input)),
+            ) => ran,
+        };
+        let cap = usize::try_from(self.config.limits.max_tool_output_bytes).unwrap_or(usize::MAX);
+        let (output, passed) = match ran {
+            Err(_) => (format!("timed out after {}s", timeout.as_secs()), false),
+            Ok(Ok(output)) => {
+                let passed = check_passed(&output);
+                (truncate_middle(output, cap), passed)
+            }
+            Ok(Err(e)) => (e.to_string(), false),
+        };
+        if let Some(audit) = &self.audit {
+            let event = AuditEvent::Result {
+                ok: passed,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                output_bytes: output.len(),
+                error: (!passed).then(|| smith_tools::error_head(&output)),
+            };
+            if let Err(e) = audit.record(&id, "shell", event) {
+                eprintln!(
+                    "smith: cannot write the audit log {}: {e}",
+                    audit.path().display()
+                );
+            }
+        }
+        on_event(AgentEvent::ToolResult {
+            id,
+            name: "shell".into(),
+            is_error: !passed,
+            output: clip_chars(&output, EVENT_OUTPUT_CHARS),
+        });
+        Some((output, passed))
     }
 
     /// The model's to-do list: from its latest `todo_write` call in this conversation, so it follows resuming
@@ -1044,6 +1313,11 @@ struct CallBounds {
     /// `tool_timeout_secs`.
     timeout: Duration,
     output_cap: usize,
+}
+
+/// `s` without digits: check outputs compared across rounds, ignoring timings and counts that change anyway.
+fn without_digits(s: &str) -> String {
+    s.chars().filter(|c| !c.is_ascii_digit()).collect()
 }
 
 /// Keeps the head and tail of an oversized tool output, marking what was cut.

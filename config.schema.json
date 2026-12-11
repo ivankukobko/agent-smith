@@ -47,7 +47,8 @@
         "max_duration_secs": 3600,
         "tool_timeout_secs": 300,
         "max_tool_output_bytes": 65536,
-        "stuck_repeat_threshold": 3
+        "stuck_repeat_threshold": 3,
+        "max_goal_rounds": 20
       }
     },
     "sandbox": {
@@ -336,6 +337,13 @@
           "format": "uint64",
           "minimum": 0,
           "default": 3
+        },
+        "max_goal_rounds": {
+          "description": "Prompts (\"rounds\") one `/goal` may take before it stops. Each round has the per-prompt limits; the\nsession's token and cost limits cover them all.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 20
         }
       },
       "additionalProperties": false

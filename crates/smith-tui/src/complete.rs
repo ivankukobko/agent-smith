@@ -32,6 +32,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "list modes · /mode plan|read-only|ask|auto-edit|auto",
     ),
     (
+        "goal",
+        "keep working until done · /goal <goal> [--until \"<command>\"] · /goal stop",
+    ),
+    (
         "effort",
         "how hard the model thinks · /effort off|low|medium|high|default",
     ),

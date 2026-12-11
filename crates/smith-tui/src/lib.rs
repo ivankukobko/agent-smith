@@ -279,6 +279,7 @@ pub fn approvals() -> (Arc<dyn Approver>, Approvals) {
 #[derive(Debug)]
 enum Job {
     Prompt(String, CancellationToken),
+    Goal(smith_core::Goal, CancellationToken),
     Undo,
     Clear,
     ListModels,
@@ -354,7 +355,7 @@ async fn worker(
     let mut save_failed = false;
     let mut shells = 0u32;
     while let Some(job) = jobs.recv().await {
-        let prompt = matches!(job, Job::Prompt(..) | Job::Shell(..));
+        let prompt = matches!(job, Job::Prompt(..) | Job::Shell(..) | Job::Goal(..));
         match job {
             Job::Prompt(prompt, cancel) => {
                 let (sent, attached) = attach_mentions(&session, &prompt);
@@ -372,6 +373,25 @@ async fn worker(
                 };
                 let result = session.run(&prompt, &mut on_event, &cancel).await;
                 let _ = out.send(Report::Finished(result.map_err(|e| e.to_string())));
+                if let Some(host) = &models
+                    && let Err(e) = host.save_session(&session)
+                    && !save_failed
+                {
+                    save_failed = true;
+                    let _ = out.send(Report::Failed(format!(
+                        "couldn't save the conversation: {e}"
+                    )));
+                }
+            }
+            Job::Goal(goal, cancel) => {
+                let events = out.clone();
+                let mut on_event = move |e: AgentEvent| {
+                    let _ = events.send(Report::Event(e));
+                };
+                let result = session.run_goal(&goal, &mut on_event, &cancel).await;
+                let _ = out.send(Report::Finished(
+                    result.map(|r| r.last).map_err(|e| e.to_string()),
+                ));
                 if let Some(host) = &models
                     && let Err(e) = host.save_session(&session)
                     && !save_failed
@@ -795,7 +815,9 @@ impl Chat {
 
     fn send(&mut self, job: Job) {
         match &job {
-            Job::Prompt(_, token) | Job::Shell(_, token) => self.cancel = Some(token.clone()),
+            Job::Prompt(_, token) | Job::Shell(_, token) | Job::Goal(_, token) => {
+                self.cancel = Some(token.clone());
+            }
             _ => self.waiting += 1,
         }
         let _ = self.jobs.send(job);
@@ -896,6 +918,7 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
     match action {
         app::Action::None => {}
         app::Action::Submit(prompt) => chat.prompt(prompt),
+        app::Action::Goal(goal) => chat.send(Job::Goal(goal, CancellationToken::new())),
         app::Action::Cancel => {
             if let Some(token) = &chat.cancel {
                 token.cancel();

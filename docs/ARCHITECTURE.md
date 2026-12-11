@@ -208,7 +208,13 @@ Rules that hold the shape together:
      list; the list is the latest call in the conversation (`Session::todos`), so resume, rewind and new chats
      need no other state. The session emits `AgentEvent::Todos` after a successful call: the TUI shows it in
      the side panel, ACP sends a `plan` update, `smith exec` a status line.
-  10. Next: custom commands from `.agent-smith/commands/*.md`.
+  10. *(done)* Goal mode. `Session::run_goal` runs prompts ("rounds") until the goal is met: the `--until`
+      command passes (run with the `shell` tool, in its sandbox, without approval, audited), no to-do item is
+      open, and without a command the model ends with `GOAL: DONE`. Otherwise the next round's prompt gives the
+      reasons. It stops on `GOAL: BLOCKED`, `STALL_ROUNDS` rounds without progress, `max_goal_rounds`, or a
+      round that stops early. `AgentEvent::Goal` reports each step; the TUI (`/goal`), `smith exec --goal
+      [--until]` and ACP (`/goal`, advertised as an available command) share it.
+  11. Next: custom commands from `.agent-smith/commands/*.md`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

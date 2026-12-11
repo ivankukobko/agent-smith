@@ -632,3 +632,55 @@ async fn lazy_mcp_tools_load_through_tool_search() {
     );
     assert!(offered(1).contains(&"tracker__create_issue".to_owned()));
 }
+
+fn answer(text: &str) -> String {
+    format!(
+        "data: {}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n\n",
+        serde_json::json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})
+    )
+}
+
+/// `--goal --until`: the check passing meets the goal (exit 0); the model saying it's blocked ends it with 5.
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_goal_runs_until_the_check_passes_or_the_model_is_blocked() {
+    let server = FakeServer::start(vec![Reply::sse(&answer("did it"))])
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    let out = smith(
+        &fx.work,
+        &fx.user,
+        &[
+            "exec", "--json", "--goal", "--until", "exit 0", "make", "it", "pass",
+        ],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let last = lines.last().expect("result");
+    assert_eq!(last["goal"]["outcome"], "met", "{last}");
+    assert_eq!(last["goal"]["rounds"], 1);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["type"] == "tool_call" && l["title"] == "goal check: exit 0"),
+        "{lines:?}"
+    );
+
+    let server = FakeServer::start(vec![Reply::sse(&answer(
+        "I need the API key.\n\nGOAL: BLOCKED: needs your API key",
+    ))])
+    .await
+    .expect("server");
+    let fx = fixture(&server.url, "");
+    let out = smith(&fx.work, &fx.user, &["exec", "--goal", "ship", "it"]).await;
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("goal blocked: needs your API key"),
+        "{stderr}"
+    );
+}
