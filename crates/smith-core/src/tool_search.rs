@@ -71,6 +71,7 @@ fn search(catalog: &[(String, String)], query: &str, limit: usize) -> Vec<usize>
             .iter()
             .enumerate()
             .filter(|(_, (name, _))| wanted.contains(&name.as_str()))
+            .take(limit)
             .map(|(i, _)| i)
             .collect();
     }

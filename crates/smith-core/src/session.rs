@@ -102,6 +102,12 @@ pub struct Session {
     marks: Vec<PromptMark>,
     /// What the next prompt is called in `marks` and its checkpoint, when that isn't the prompt itself.
     next_label: Option<String>,
+    /// Prefix prepended to external tool call ids (events, approvals, audit, editor terminals) for subagents.
+    call_id_prefix: String,
+    /// Upper bound on prompt deadline inherited from a parent session (used by subagents).
+    deadline_override: Option<Instant>,
+    /// Last reported context token count (kept intact while a subagent reports its own usage).
+    last_context_tokens: u64,
 }
 
 /// A session's settings without its conversation: makes new sibling sessions (see [`Session::sibling`]).
@@ -110,7 +116,6 @@ pub struct SessionTemplate {
     provider: Arc<dyn LlmProvider>,
     tools: Vec<Arc<dyn Tool>>,
     deferred: Vec<Arc<dyn Tool>>,
-    loaded: crate::tool_search::Loaded,
     workspace: Arc<Workspace>,
     policy: Arc<Policy>,
     config: SessionConfig,
@@ -126,11 +131,24 @@ pub struct SessionTemplate {
 impl SessionTemplate {
     /// A new, empty session with these settings, asking `approver`.
     pub fn session(&self, approver: Arc<dyn Approver>) -> std::io::Result<Session> {
+        let loaded: crate::tool_search::Loaded = Arc::default();
+        let mut tools: Vec<Arc<dyn Tool>> = self
+            .tools
+            .iter()
+            .filter(|t| t.name() != crate::tool_search::NAME)
+            .cloned()
+            .collect();
+        if !self.deferred.is_empty() {
+            tools.push(Arc::new(crate::tool_search::ToolSearch::new(
+                &self.deferred,
+                loaded.clone(),
+            )));
+        }
         Ok(Session {
             provider: self.provider.clone(),
-            tools: self.tools.clone(),
+            tools,
             deferred: self.deferred.clone(),
-            loaded: self.loaded.clone(),
+            loaded,
             workspace: Arc::new(self.workspace.sibling()?),
             policy: self.policy.clone(),
             approver,
@@ -153,6 +171,9 @@ impl SessionTemplate {
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
+            call_id_prefix: String::new(),
+            deadline_override: None,
+            last_context_tokens: 0,
         })
     }
 }
@@ -201,6 +222,9 @@ impl Session {
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
+            call_id_prefix: String::new(),
+            deadline_override: None,
+            last_context_tokens: 0,
         }
     }
 
@@ -218,7 +242,6 @@ impl Session {
             provider: self.provider.clone(),
             tools: self.tools.clone(),
             deferred: self.deferred.clone(),
-            loaded: self.loaded.clone(),
             workspace: self.workspace.clone(),
             policy: self.policy.clone(),
             config: self.config.clone(),
@@ -285,10 +308,19 @@ impl Session {
         if tools.is_empty() {
             return self;
         }
-        let search = crate::tool_search::ToolSearch::new(&tools, self.loaded.clone());
-        self.tools.push(Arc::new(search));
         self.deferred.extend(tools);
+        self.tools.retain(|t| t.name() != crate::tool_search::NAME);
+        let search = crate::tool_search::ToolSearch::new(&self.deferred, self.loaded.clone());
+        self.tools.push(Arc::new(search));
         self
+    }
+
+    fn scoped_id(&self, id: &str) -> String {
+        if self.call_id_prefix.is_empty() {
+            id.to_owned()
+        } else {
+            format!("{}{id}", self.call_id_prefix)
+        }
     }
 
     /// A tool by name: a regular one, or a deferred one (loaded or not).
@@ -466,9 +498,11 @@ impl Session {
                     if let AgentEvent::ToolResult {
                         name,
                         is_error: false,
+                        output,
                         ..
                     } = &e
                         && acting.contains(name)
+                        && (name != "shell" || check_passed(output))
                     {
                         progressed = true;
                     }
@@ -561,8 +595,8 @@ impl Session {
                 on_event(event);
                 return Ok(done);
             }
-            progressed |=
-                todos != last_todos || (check_output.is_some() && check_output != last_check);
+            progressed |= todos != last_todos
+                || (last_check.is_some() && check_output.is_some() && check_output != last_check);
             stalled = if progressed { 0 } else { stalled + 1 };
             last_todos = todos;
             last_check = check_output;
@@ -626,6 +660,7 @@ impl Session {
         cancel: &CancellationToken,
     ) -> Option<(String, bool)> {
         let tool = self.find_tool("shell")?.clone();
+        let id = self.scoped_id(&id);
         let input = serde_json::json!({ "command": command });
         on_event(AgentEvent::ToolCall {
             id: id.clone(),
@@ -660,23 +695,45 @@ impl Session {
         // Like any command: one chat changes the workspace at a time (inside a prompt it may hold the lock already).
         let _guard = if self.edit_guard.is_none() {
             let lock = self.edit_lock.clone();
-            Some(tokio::select! {
+            match tokio::select! {
                 biased;
-                () = cancel.cancelled() => return None,
-                guard = lock.lock_owned() => guard,
-            })
+                () = cancel.cancelled() => None,
+                guard = lock.lock_owned() => Some(guard),
+            } {
+                Some(guard) => Some(guard),
+                None => {
+                    on_event(AgentEvent::ToolResult {
+                        id,
+                        name: "shell".into(),
+                        is_error: true,
+                        output: "cancelled by the user".into(),
+                    });
+                    return None;
+                }
+            }
         } else {
             None
         };
         let timeout = Duration::from_secs(self.config.limits.tool_timeout_secs);
         let started = Instant::now();
-        let ran = tokio::select! {
+        let ran = match tokio::select! {
             biased;
-            () = cancel.cancelled() => return None,
+            () = cancel.cancelled() => None,
             ran = tokio::time::timeout(
                 timeout,
                 smith_tools::CALL_ID.scope(id.clone(), tool.call(self.workspace.clone(), input)),
-            ) => ran,
+            ) => Some(ran),
+        } {
+            Some(ran) => ran,
+            None => {
+                on_event(AgentEvent::ToolResult {
+                    id,
+                    name: "shell".into(),
+                    is_error: true,
+                    output: "cancelled by the user".into(),
+                });
+                return None;
+            }
         };
         let cap = usize::try_from(self.config.limits.max_tool_output_bytes).unwrap_or(usize::MAX);
         let (output, passed) = match ran {
@@ -854,13 +911,20 @@ impl Session {
         &self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
-    ) -> Option<String> {
+    ) -> PromptEndOutcome {
         for hook in &self.hooks.prompt_end {
-            let (output, passed) = self
+            let Some((output, passed)) = self
                 .run_hook("prompt_end", &hook.command, on_event, cancel)
-                .await?;
+                .await
+            else {
+                return if cancel.is_cancelled() {
+                    PromptEndOutcome::Cancelled
+                } else {
+                    PromptEndOutcome::Done
+                };
+            };
             if !passed {
-                return Some(format!(
+                return PromptEndOutcome::Retry(format!(
                     "The user's prompt_end hook `{}` failed, so the work isn't done yet. Fix what it reports, \
                      then finish:\n{}",
                     hook.command,
@@ -868,7 +932,7 @@ impl Session {
                 ));
             }
         }
-        None
+        PromptEndOutcome::Done
     }
 
     /// Replaces the conversation with the model's summary of it, to free the context window; `focus` says
@@ -1004,6 +1068,7 @@ impl Session {
             self,
             request_bytes(&self.config.system_prompt, &tools, &self.messages),
         );
+        self.last_context_tokens = after_tokens;
         on_event(AgentEvent::Usage {
             usage: self.usage,
             cost_usd: self.cost_usd(),
@@ -1223,6 +1288,7 @@ impl Session {
         &'a mut self,
         id: &'a str,
         input: &'a Value,
+        deadline: Instant,
         on_event: &'a mut (dyn FnMut(AgentEvent) + Send),
         cancel: &'a CancellationToken,
     ) -> futures_util::future::BoxFuture<'a, (String, bool)> {
@@ -1236,6 +1302,13 @@ impl Session {
                 Err(e) => return (format!("couldn't start the subagent: {e}"), true),
             };
             sub.subagents = false;
+            sub.call_id_prefix = format!("{}{id}/", self.call_id_prefix);
+            sub.deadline_override = Some(deadline);
+            if !sub.hooks.prompt_end.is_empty() {
+                let mut hooks = (*sub.hooks).clone();
+                hooks.prompt_end.clear();
+                sub.hooks = Arc::new(hooks);
+            }
             sub.config
                 .system_prompt
                 .push_str(crate::subagent::SUBAGENT_NOTE);
@@ -1243,7 +1316,7 @@ impl Session {
             sub.tool_calls = self.tool_calls;
             // The subagent takes the workspace lock itself when it changes something.
             self.edit_guard = None;
-            let prefix = format!("{id}/");
+            let parent_context_tokens = self.last_context_tokens;
             let mut forward = |event: AgentEvent| match event {
                 AgentEvent::ToolCall {
                     id,
@@ -1254,7 +1327,7 @@ impl Session {
                     locations,
                     preview,
                 } => on_event(AgentEvent::ToolCall {
-                    id: format!("{prefix}{id}"),
+                    id,
                     name,
                     input,
                     title: format!("{description} › {title}"),
@@ -1262,21 +1335,23 @@ impl Session {
                     locations,
                     preview,
                 }),
-                AgentEvent::ToolResult {
-                    id,
-                    name,
-                    is_error,
-                    output,
-                } => on_event(AgentEvent::ToolResult {
-                    id: format!("{prefix}{id}"),
-                    name,
-                    is_error,
-                    output,
-                }),
+                result @ AgentEvent::ToolResult { .. } => on_event(result),
                 AgentEvent::Notice { message } => on_event(AgentEvent::Notice {
                     message: format!("subagent ({description}): {message}"),
                 }),
-                usage @ AgentEvent::Usage { .. } => on_event(usage),
+                AgentEvent::Usage {
+                    usage,
+                    cost_usd,
+                    context_window,
+                    speed,
+                    ..
+                } => on_event(AgentEvent::Usage {
+                    usage,
+                    cost_usd,
+                    context_tokens: parent_context_tokens,
+                    context_window,
+                    speed,
+                }),
                 // Its text, thinking and to-do list stay its own.
                 _ => {}
             };
@@ -1290,6 +1365,11 @@ impl Session {
                 .collect();
             if let Some(mark) = self.marks.last_mut() {
                 mark.checkpoints.extend(checkpoints);
+                // Start a fresh parent checkpoint so any subsequent parent edits record *after*
+                // the subagent's checkpoints in chronological order for rewind.
+                if let Some(next_cp) = self.workspace.begin_checkpoint(&mark.text) {
+                    mark.checkpoints.push(next_cp);
+                }
             }
             match result {
                 Ok(report) => {
@@ -1362,9 +1442,23 @@ impl Session {
         }
         self.skills = Arc::new(skills);
         let started = Instant::now();
-        let deadline = started
+        if cancel.is_cancelled() {
+            return Ok(TurnReport {
+                stop: StopReason::Cancelled,
+                text: String::new(),
+                turns: 0,
+                tool_calls: 0,
+                usage: self.usage,
+                cost_usd: self.cost_usd(),
+                duration_ms: 0,
+            });
+        }
+        let own_deadline = started
             .checked_add(Duration::from_secs(self.config.limits.max_duration_secs))
             .unwrap_or_else(|| started + Duration::from_secs(10 * 365 * 24 * 3600));
+        let deadline = self
+            .deadline_override
+            .map_or(own_deadline, |d| d.min(own_deadline));
         // The prompt may be merged into a trailing user message (tool results or a note from an interrupted
         // prompt), so roles keep alternating; remember both lengths to undo it exactly.
         let rollback = (
@@ -1406,11 +1500,21 @@ impl Session {
             if !self.deferred.is_empty() {
                 tool_defs = self.tool_defs();
             }
+            // Snapshot messages before turn-1 context trimming so a failed or unfit first request restores
+            // the original history intact instead of leaving trimmed messages behind.
+            let pre_turn1_messages = if turns == 0 && self.budget.is_some() {
+                Some(self.messages.clone())
+            } else {
+                None
+            };
             let request_size = match self.fit_context(&tool_defs, on_event) {
                 Ok(size) => size,
                 Err(stop) => {
                     // Nothing was sent for this prompt: take it back, so the session stays usable.
                     if turns == 0 {
+                        if let Some(orig) = pre_turn1_messages {
+                            self.messages = orig;
+                        }
                         self.take_back_prompt(rollback);
                     }
                     break stop;
@@ -1455,6 +1559,9 @@ impl Session {
                     Ok(Some(Err(e))) => {
                         // Leave history as it was before a failed first request, so the prompt can be retried.
                         if turns == 1 {
+                            if let Some(orig) = pre_turn1_messages {
+                                self.messages = orig;
+                            }
                             self.take_back_prompt(rollback);
                         }
                         return Err(e.into());
@@ -1493,6 +1600,7 @@ impl Session {
                 budget.observe(request_size, step_usage.input_tokens);
             }
             self.usage.add(step_usage);
+            self.last_context_tokens = step_usage.input_tokens;
             on_event(AgentEvent::Usage {
                 usage: self.usage,
                 cost_usd: self.cost_usd(),
@@ -1589,10 +1697,16 @@ impl Session {
                                 crate::MAX_PROMPT_END_RETRIES
                             ),
                         });
-                    } else if let Some(feedback) = self.prompt_end_hooks(on_event, cancel).await {
-                        prompt_end_retries += 1;
-                        self.push_user_text(&feedback);
-                        continue;
+                    } else {
+                        match self.prompt_end_hooks(on_event, cancel).await {
+                            PromptEndOutcome::Done => {}
+                            PromptEndOutcome::Retry(feedback) => {
+                                prompt_end_retries += 1;
+                                self.push_user_text(&feedback);
+                                continue;
+                            }
+                            PromptEndOutcome::Cancelled => break StopReason::Cancelled,
+                        }
                     }
                 }
                 break StopReason::EndTurn;
@@ -1619,13 +1733,21 @@ impl Session {
                 } else {
                     self.tool_calls += 1;
                     calls_this_prompt += 1;
+                    let event_id = self.scoped_id(&id);
                     let summary = self.summarize(&name, &input);
                     let preview = match self.find_tool(&name) {
-                        Some(tool) => tool.preview(self.workspace.clone(), input.clone()).await,
+                        Some(tool) => tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => None,
+                            p = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                tool.preview(self.workspace.clone(), input.clone()),
+                            ) => p.ok().flatten(),
+                        },
                         None => None,
                     };
                     on_event(AgentEvent::ToolCall {
-                        id: id.clone(),
+                        id: event_id.clone(),
                         name: name.clone(),
                         input: input.clone(),
                         title: summary.title.clone(),
@@ -1656,7 +1778,13 @@ impl Session {
                         };
                     }
                     let subagent = if name == crate::SUBAGENT_TOOL && self.subagents {
-                        Some(self.run_subagent(&id, &input, on_event, cancel).await)
+                        let done = self
+                            .run_subagent(&id, &input, deadline, on_event, cancel)
+                            .await;
+                        if cancel.is_cancelled() {
+                            stop_after = Some(StopReason::Cancelled);
+                        }
+                        Some(done)
                     } else if name == crate::SKILL_TOOL
                         && self.find_tool(&name).is_none()
                         && !self.skills.skills.is_empty()
@@ -1682,7 +1810,7 @@ impl Session {
                         None => tokio::select! {
                             biased;
                             () = cancel.cancelled() => None,
-                            r = self.execute(&id, &name, &summary.title, input.clone(), preview, bounds, on_event, cancel) => Some(r),
+                            r = self.execute(&event_id, &name, &summary.title, input.clone(), preview, bounds, on_event, cancel) => Some(r),
                         },
                     };
                     let executed = match executed {
@@ -1702,7 +1830,7 @@ impl Session {
                         stop_after = Some(StopReason::Cancelled);
                         let output = "cancelled by the user".to_owned();
                         on_event(AgentEvent::ToolResult {
-                            id: id.clone(),
+                            id: event_id,
                             name: name.clone(),
                             is_error: true,
                             output: output.clone(),
@@ -1737,7 +1865,7 @@ impl Session {
                         }
                     }
                     on_event(AgentEvent::ToolResult {
-                        id: id.clone(),
+                        id: event_id,
                         name: name.clone(),
                         is_error,
                         output: clip_chars(&output, EVENT_OUTPUT_CHARS),
@@ -1850,13 +1978,16 @@ impl Session {
         }
         let (trimmed, bytes) = budget.make_room(&mut self.messages, bytes);
         let after = budget.tokens(bytes);
-        if trimmed.results + trimmed.texts + trimmed.images > 0 {
+        if trimmed.results + trimmed.inputs + trimmed.texts + trimmed.images > 0 {
             let mut what = Vec::new();
             if trimmed.images > 0 {
                 what.push(format!("removed {} old image(s)", trimmed.images));
             }
             if trimmed.results > 0 {
                 what.push(format!("elided {} old tool result(s)", trimmed.results));
+            }
+            if trimmed.inputs > 0 {
+                what.push(format!("elided {} old tool input(s)", trimmed.inputs));
             }
             if trimmed.texts > 0 {
                 what.push(format!("shortened {} old message(s)", trimmed.texts));
@@ -1935,6 +2066,14 @@ impl Session {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> (String, bool) {
+        if self.deferred.iter().any(|t| t.name() == name)
+            && !crate::tool_search::is_loaded(&self.loaded, name)
+        {
+            return (
+                format!("tool {name:?} is not loaded yet; load it with tool_search first"),
+                true,
+            );
+        }
         let Some(tool) = self.find_tool(name) else {
             let names: Vec<_> = self.tools.iter().map(|t| t.name()).collect();
             return (
@@ -2035,6 +2174,12 @@ impl Session {
         }
         (output, is_error)
     }
+}
+
+enum PromptEndOutcome {
+    Done,
+    Retry(String),
+    Cancelled,
 }
 
 /// How long one tool call may run and how much of its output is kept.

@@ -7,6 +7,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -72,13 +73,16 @@ impl SessionStore {
         &self.dir
     }
 
-    /// A new conversation id: the time it started, plus a few bits so two started at once don't collide.
+    /// A new conversation id: the time it started, plus a salt and counter so two started at once don't collide.
     pub fn new_id() -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let salt = (now.subsec_nanos() ^ std::process::id().rotate_left(16)) & 0xffff;
-        format!("{}-{salt:04x}", now.as_secs())
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let salt =
+            (now.subsec_nanos() ^ std::process::id().rotate_left(16) ^ (seq as u32)) & 0xffff;
+        format!("{}-{salt:04x}-{seq:x}", now.as_secs())
     }
 
     /// Saves the conversation `id` (created at `created`) with `messages`, then drops the oldest beyond `keep`.
@@ -91,6 +95,7 @@ impl SessionStore {
         messages: &[Message],
         marks: &[crate::PromptMark],
     ) -> io::Result<()> {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
         let path = self.path(id)?;
         if messages.is_empty() {
             return Ok(());
@@ -108,13 +113,22 @@ impl SessionStore {
         };
         let json = serde_json::to_vec(&saved).map_err(io::Error::other)?;
         self.make_dir()?;
-        let tmp = self.dir.join(format!(".{id}.tmp"));
-        {
-            let mut file = private_file(&tmp)?;
+        let tmp = self.dir.join(format!(
+            ".{id}.{}.{}.tmp",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = (|| -> io::Result<()> {
+            let mut file = private_new_file(&tmp)?;
             file.write_all(&json)?;
             file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &path)
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(&tmp, &path)?;
         self.prune(id);
         Ok(())
     }
@@ -189,12 +203,27 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Removes the oldest conversations beyond `keep`, never `current`.
+    /// Removes the oldest conversations beyond `keep`, never `current`, using file metadata and
+    /// filenames rather than deserializing every session file on disk.
     fn prune(&self, current: &str) {
-        for old in self.list().into_iter().skip(self.keep) {
-            if old.id != current
-                && let Ok(path) = self.path(&old.id)
-            {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut files: Vec<(SystemTime, String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let id = name.strip_suffix(".json")?.to_owned();
+                let modified = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                Some((modified, id, e.path()))
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, id, path) in files.into_iter().skip(self.keep) {
+            if id != current {
                 let _ = fs::remove_file(path);
             }
         }
@@ -235,9 +264,9 @@ fn title_of(messages: &[Message]) -> String {
     title
 }
 
-fn private_file(path: &Path) -> io::Result<fs::File> {
+fn private_new_file(path: &Path) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

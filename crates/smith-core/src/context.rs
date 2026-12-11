@@ -41,6 +41,7 @@ pub(crate) struct ContextBudget {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Trimmed {
     pub results: usize,
+    pub inputs: usize,
     pub texts: usize,
     pub images: usize,
 }
@@ -133,6 +134,33 @@ impl ContextBudget {
                 size = size.saturating_sub(content.len()) + note.len();
                 *content = note;
                 trimmed.results += 1;
+            }
+        }
+
+        for block in older.iter_mut().flat_map(|m| m.content.iter_mut()) {
+            if size <= target {
+                return (trimmed, size);
+            }
+            if let ContentBlock::ToolUse { input, .. } = block
+                && let serde_json::Value::Object(map) = input
+            {
+                let mut changed = false;
+                for val in map.values_mut() {
+                    if let serde_json::Value::String(s) = val
+                        && s.len() >= MIN_ELIDED_RESULT_BYTES
+                    {
+                        let old_len = s.len();
+                        let note = format!(
+                            "[agent-smith: tool input elided to fit the context window ({old_len} bytes).]"
+                        );
+                        size = size.saturating_sub(old_len) + note.len();
+                        *s = note;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    trimmed.inputs += 1;
+                }
             }
         }
 
@@ -265,6 +293,7 @@ mod tests {
             trimmed,
             Trimmed {
                 results: 1,
+                inputs: 0,
                 texts: 0,
                 images: 0
             }
