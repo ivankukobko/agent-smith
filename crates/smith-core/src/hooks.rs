@@ -85,11 +85,23 @@ impl Hook {
     /// Single-pass expansion of `{files}` and `{command}`, each safely quoted for the platform shell.
     /// Returns `Err` on Windows if a substituted value contains characters `cmd.exe` cannot quote safely.
     pub(crate) fn expand(&self, files: &[&String], command: &str) -> Result<String, String> {
-        let mut quoted_files = Vec::with_capacity(files.len());
-        for f in files {
-            quoted_files.push(quote(f)?);
-        }
-        let files_joined = quoted_files.join(" ");
+        self.expand_for(files, command, cfg!(windows))
+    }
+
+    fn expand_for(
+        &self,
+        files: &[&String],
+        command: &str,
+        windows: bool,
+    ) -> Result<String, String> {
+        // Only what the template uses is quoted: a name cmd.exe can't quote mustn't stop a hook without `{files}`.
+        let files_joined = if self.command.contains("{files}") {
+            let quoted: Result<Vec<String>, String> =
+                files.iter().map(|f| quote_for(f, windows)).collect();
+            quoted?.join(" ")
+        } else {
+            String::new()
+        };
         let mut out = String::with_capacity(self.command.len());
         let mut rest = self.command.as_str();
         while !rest.is_empty() {
@@ -108,7 +120,7 @@ impl Hook {
                 }
                 (_, Some(ci)) => {
                     out.push_str(&rest[..ci]);
-                    out.push_str(&quote(command)?);
+                    out.push_str(&quote_for(command, windows)?);
                     rest = &rest[ci + "{command}".len()..];
                 }
                 (None, None) => {
@@ -123,13 +135,22 @@ impl Hook {
 
 /// `text` as one shell word: single quotes on Unix; on Windows `cmd.exe`, rejects characters that break out
 /// of double-quoted strings (`"`, `%`, `!`, `\r`, `\n`).
-pub(crate) fn quote(text: &str) -> Result<String, String> {
-    if cfg!(windows) {
-        if text.contains(['"', '%', '!', '\r', '\n']) {
-            return Err(
-                "value contains characters (\", %, !, or newline) that cannot be safely quoted for cmd.exe"
-                    .into(),
-            );
+fn quote_for(text: &str, windows: bool) -> Result<String, String> {
+    if windows {
+        // Inside double quotes cmd.exe still expands `%VAR%` (and `!VAR!` with delayed expansion on), and a `"`
+        // ends the quoting: no escaping makes these safe, so the hook can't be given such a value.
+        if let Some(c) = text
+            .chars()
+            .find(|c| matches!(c, '"' | '%' | '!' | '\r' | '\n'))
+        {
+            let shown = match c {
+                '\r' | '\n' => "a line break".to_owned(),
+                c => format!("`{c}`"),
+            };
+            return Err(format!(
+                "cmd.exe can't be given a value with {shown} safely, so the hook couldn't check it \
+                 (on Windows, `{{command}}` and `{{files}}` can't carry `\"`, `%`, `!` or line breaks)"
+            ));
         }
         Ok(format!("\"{text}\""))
     } else {
@@ -139,6 +160,41 @@ pub(crate) fn quote(text: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn windows_quoting_refuses_only_what_the_template_uses() {
+        let hook = |command: &str| Hook {
+            command: command.into(),
+            paths: None,
+        };
+        let odd = "100%.rs".to_owned();
+        assert_eq!(
+            hook("cargo fmt").expand_for(&[&odd], "", true).as_deref(),
+            Ok("cargo fmt")
+        );
+        let err = hook("fmt {files}")
+            .expand_for(&[&odd], "", true)
+            .expect_err("% can't be quoted");
+        assert!(err.contains("`%`"), "{err}");
+        assert_eq!(
+            hook("check {command}")
+                .expand_for(&[], "cargo test", true)
+                .as_deref(),
+            Ok("check \"cargo test\"")
+        );
+        assert!(
+            hook("check {command}")
+                .expand_for(&[], "git commit -m \"x\"", true)
+                .is_err()
+        );
+        assert_eq!(
+            hook("check {command}")
+                .expand_for(&[], "git commit -m \"x\"", false)
+                .as_deref(),
+            Ok("check 'git commit -m \"x\"'")
+        );
+    }
+
     use super::*;
 
     #[test]
