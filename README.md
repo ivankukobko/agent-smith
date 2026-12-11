@@ -220,6 +220,13 @@ from what the agent finds in it (or improves the one there), and **`/review`** r
 the file, commit or range you name (`/review main..HEAD`), reporting problems by severity without editing
 anything.
 
+**Compacting.** `/compact` replaces the conversation with the model's summary of it (what you asked, what was
+done, where things stand, what's next), freeing the context window for more work; `/compact the API design` says
+what to keep especially. The to-do list stays; prompts before it can't be rewound to. It also happens on its
+own before a prompt when the conversation would fill 80% of the window, for models not on your machine: a local
+model can take minutes to summarize a full window, so for those smith drops old tool output instead. Set
+`[compaction]` `auto` (`remote`, `always`, `never`) and `at_percent` in your config. Editors get `/compact` too.
+
 **Notifications.** When a prompt finishes or an approval is waiting while the terminal isn't in front, smith
 tells you: a desktop notification in iTerm2, WezTerm, Ghostty and kitty, the terminal bell elsewhere (and inside
 tmux or screen). Terminals that don't report focus get one only after prompts of 20 seconds or more. Set

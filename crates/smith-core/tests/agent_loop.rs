@@ -60,6 +60,7 @@ fn session_with(
         context_window: None,
         price,
         effort: None,
+        auto_compact_at: None,
     };
     Session::new(
         provider,
@@ -823,6 +824,7 @@ fn windowed(fx: &Fx, provider: Arc<ScriptedProvider>) -> Session {
         context_window: Some(6000),
         price: None,
         effort: None,
+        auto_compact_at: None,
     };
     Session::new(
         provider,
@@ -1389,4 +1391,121 @@ async fn a_goal_stops_without_progress_or_after_its_rounds() {
             limit: "max_goal_rounds".into()
         })
     );
+}
+
+/// `/compact` replaces the conversation with the model's summary, keeping the to-do list; earlier prompts can't
+/// be rewound to. Failing leaves the conversation as it was.
+#[tokio::test]
+async fn compaction_replaces_the_conversation_with_a_summary() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "1",
+            "todo_write",
+            json!({"todos": [{"content": "fix the parser", "status": "in_progress"}]}),
+        ),
+        Step::text("started"),
+        Step::text(""),
+        Step::text("The user wants the parser fixed; a.rs was read."),
+        Step::text("carrying on"),
+    ]));
+    let mut s = session_with(
+        &fx,
+        provider.clone(),
+        Limits::default(),
+        vec![Arc::new(smith_tools::TodoWrite)],
+        Arc::new(DenyApprovals),
+        None,
+    );
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    let mut on_event = |e| events.push(e);
+    assert!(
+        s.compact("", &mut on_event, &cancel).await.is_err(),
+        "nothing yet"
+    );
+    run(&mut s, "fix the parser").await;
+    let before = s.messages().to_vec();
+    let failed = s.compact("", &mut on_event, &cancel).await;
+    assert!(failed.is_err_and(|e| e.to_string().contains("no summary")));
+    assert_eq!(s.messages(), before, "unchanged after a failure");
+
+    let done = s
+        .compact("the parser bug", &mut on_event, &cancel)
+        .await
+        .expect("compact");
+    assert_eq!(
+        done.summary,
+        "The user wants the parser fixed; a.rs was read."
+    );
+    assert!(!done.automatic, "{done:?}");
+    let asked = provider.requests()[3].clone();
+    assert!(asked.system.starts_with("You summarize a conversation"));
+    assert!(asked.tools.is_empty());
+    assert_eq!(asked.messages.len(), 1);
+    assert!(
+        matches!(&asked.messages[0].content[0], ContentBlock::Text { text }
+            if text.starts_with("<conversation>\nUser: fix the parser\n\nAgent called todo_write")
+                && text.ends_with("Keep especially: the parser bug")),
+        "{asked:?}"
+    );
+    assert_eq!(
+        s.messages().len(),
+        3,
+        "summary, the to-do call and its result"
+    );
+    assert!(
+        matches!(&s.messages()[0].content[0], ContentBlock::Text { text } if text.contains("compacted") && text.ends_with("a.rs was read."))
+    );
+    assert_eq!(s.todos()[0].content, "fix the parser");
+    assert!(s.prompt_marks().is_empty());
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Usage { .. })));
+
+    let (report, _) = run(&mut s, "go on").await;
+    assert_eq!(report.text, "carrying on");
+    let sent = &provider.requests()[4].messages;
+    assert_eq!(
+        sent.len(),
+        3,
+        "the next prompt joins the to-do result: {sent:?}"
+    );
+}
+
+/// With `auto_compact_at`, a prompt that would fill that much of the window compacts the conversation first.
+#[tokio::test]
+async fn a_full_conversation_compacts_before_the_next_prompt() {
+    let fx = fixture(ApprovalMode::Ask);
+    write_lines(&fx, "long.txt", 300);
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("1", "read_file", json!({"path": "long.txt"})),
+        Step::text("read it"),
+        Step::text("summary: long.txt was read"),
+        Step::text("next answer"),
+    ]));
+    let mut s = windowed(&fx, provider.clone());
+    s.switch_model(
+        provider.clone(),
+        SessionConfig {
+            auto_compact_at: Some(10),
+            ..s.config().clone()
+        },
+    );
+    run(&mut s, "read long.txt").await;
+    let (report, events) = run(&mut s, "and then?").await;
+    assert_eq!(report.text, "next answer");
+    let notices: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Notice { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(notices[0].contains("compacting it first"), "{notices:?}");
+    assert!(
+        notices[1].starts_with("compacted the conversation"),
+        "{notices:?}"
+    );
+    let sent = &provider.requests()[3].messages;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].content.len(), 2, "the summary, then the prompt");
 }

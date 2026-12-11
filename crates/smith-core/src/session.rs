@@ -51,6 +51,9 @@ pub struct SessionConfig {
     pub price: Option<Price>,
     /// How hard the model thinks; `None` leaves the model's default.
     pub effort: Option<smith_config::Effort>,
+    /// Compact the conversation before a prompt when it fills this percentage of the context window; `None`:
+    /// only on [`Session::compact`].
+    pub auto_compact_at: Option<u8>,
 }
 
 /// Sent once per prompt when the model stops without answering or calling a tool.
@@ -561,6 +564,194 @@ impl Session {
         &self.config
     }
 
+    /// Replaces the conversation with the model's summary of it, to free the context window; `focus` says
+    /// what to keep especially. The to-do list stays. Earlier prompts can't be rewound to afterwards. On
+    /// failure or cancellation the conversation is unchanged.
+    pub async fn compact(
+        &mut self,
+        focus: &str,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<crate::Compacted, CoreError> {
+        self.compact_now(focus, false, on_event, cancel).await
+    }
+
+    async fn compact_now(
+        &mut self,
+        focus: &str,
+        automatic: bool,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<crate::Compacted, CoreError> {
+        if self.messages.is_empty() {
+            return Err(CoreError::Compact("there's nothing to compact yet".into()));
+        }
+        let tools = self.tool_defs();
+        let system = self.config.system_prompt.clone();
+        let tokens =
+            |s: &Self, bytes: usize| s.budget.as_ref().map_or(bytes as u64, |b| b.tokens(bytes));
+        let before_tokens = tokens(self, request_bytes(&system, &tools, &self.messages));
+        // The conversation goes as a transcript in one message, with the instructions as the system prompt:
+        // small models otherwise tend to summarize the instructions (the last message) instead.
+        let mut transcript = crate::compact::transcript(&self.messages);
+        let request_text = |t: &str| crate::compact::request_text(t, focus);
+        let system = crate::compact::COMPACT_SYSTEM.to_owned();
+        let mut bytes = system.len() + request_text(&transcript).len();
+        if let Some(budget) = &self.budget {
+            let available = budget.input_budget();
+            // Leave out the start until it fits; the latest part matters most for going on.
+            while budget.tokens(bytes) > available {
+                let keep = transcript.len() * 4 / 5;
+                if keep < 1000 {
+                    return Err(CoreError::Compact(
+                        "the context window is too small to summarize the conversation; start a new chat \
+                         with /new"
+                            .into(),
+                    ));
+                }
+                transcript = crate::compact::latest_part(&transcript, keep);
+                bytes = system.len() + request_text(&transcript).len();
+            }
+        }
+        let request = ChatRequest {
+            model: self.config.model.clone(),
+            system,
+            messages: vec![Message::user_text(request_text(&transcript))],
+            tools: Vec::new(),
+            max_output_tokens: self.config.max_output_tokens,
+            effort: self.config.effort,
+        };
+        let mut stream = self.provider.stream(request);
+        let mut summary = String::new();
+        let mut usage = Usage::default();
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(CoreError::Compact("cancelled; the conversation is unchanged".into()));
+                }
+                next = stream.next() => next,
+            };
+            match next {
+                None => break,
+                Some(Err(e)) => return Err(e.into()),
+                Some(Ok(StreamEvent::TextDelta(delta))) => summary.push_str(&delta),
+                Some(Ok(StreamEvent::Usage(u))) => usage.add(u),
+                Some(Ok(_)) => {}
+            }
+        }
+        drop(stream);
+        if let Some(budget) = &mut self.budget {
+            budget.observe(bytes, usage.input_tokens);
+        }
+        self.usage.add(usage);
+        let summary = summary.trim().to_owned();
+        if summary.is_empty() {
+            return Err(CoreError::Compact(
+                "the model returned no summary; the conversation is unchanged".into(),
+            ));
+        }
+
+        let mut compacted = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("{}\n\n{summary}", crate::compact::SUMMARY_HEADER),
+            }],
+        }];
+        // The to-do list lives in the model's latest `todo_write` call: keep that call and its result.
+        let latest_todos = self
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, name, .. } if name == smith_tools::TODO_TOOL => {
+                    Some((id.clone(), block.clone()))
+                }
+                _ => None,
+            })
+            .next_back();
+        if let Some((id, call)) = latest_todos {
+            let result = self
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .find(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if *tool_use_id == id))
+                .cloned()
+                .unwrap_or(ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: "ok".into(),
+                    is_error: false,
+                });
+            compacted.push(Message {
+                role: Role::Assistant,
+                content: vec![call],
+            });
+            compacted.push(Message {
+                role: Role::User,
+                content: vec![result],
+            });
+        }
+        self.messages = compacted;
+        self.marks.clear();
+        let after_tokens = tokens(
+            self,
+            request_bytes(&self.config.system_prompt, &tools, &self.messages),
+        );
+        on_event(AgentEvent::Usage {
+            usage: self.usage,
+            cost_usd: self.cost_usd(),
+            context_tokens: after_tokens,
+            context_window: self.config.context_window,
+            speed: None,
+        });
+        Ok(crate::Compacted {
+            summary,
+            before_tokens,
+            after_tokens,
+            automatic,
+        })
+    }
+
+    /// Compacts before a prompt when the conversation, with `prompt`, fills `auto_compact_at` percent of the
+    /// window. Failing is only reported: old tool output gets elided instead.
+    async fn compact_if_full(
+        &mut self,
+        prompt: &str,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) {
+        let (Some(at), Some(budget)) = (self.config.auto_compact_at, &self.budget) else {
+            return;
+        };
+        if self.messages.is_empty() {
+            return;
+        }
+        let bytes = request_bytes(
+            &self.config.system_prompt,
+            &self.tool_defs(),
+            &self.messages,
+        ) + prompt.len();
+        let used = budget.tokens(bytes);
+        let available = budget.input_budget().max(1);
+        if used * 100 < available * u64::from(at) {
+            return;
+        }
+        on_event(AgentEvent::Notice {
+            message: format!(
+                "the conversation fills ~{}% of the context window; compacting it first…",
+                used * 100 / available
+            ),
+        });
+        let message = match self.compact_now("", true, on_event, cancel).await {
+            Ok(done) => format!(
+                "compacted the conversation: ~{} → ~{} tokens (earlier prompts can't be rewound to)",
+                done.before_tokens, done.after_tokens
+            ),
+            Err(e) => format!("couldn't compact the conversation ({e}); going on without"),
+        };
+        on_event(AgentEvent::Notice { message });
+    }
+
     /// Starts a new conversation: the history goes, the totals (usage, tool calls) and loaded tools stay.
     pub fn clear(&mut self) {
         self.messages.clear();
@@ -735,6 +926,7 @@ impl Session {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> Result<TurnReport, CoreError> {
+        self.compact_if_full(prompt, on_event, cancel).await;
         let started = Instant::now();
         let deadline = started
             .checked_add(Duration::from_secs(self.config.limits.max_duration_secs))

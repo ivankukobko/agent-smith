@@ -36,6 +36,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "keep working until done · /goal <goal> [--until \"<command>\"] · /goal stop",
     ),
     (
+        "compact",
+        "summarize the conversation to free context · /compact [what to keep]",
+    ),
+    (
         "effort",
         "how hard the model thinks · /effort off|low|medium|high|default",
     ),

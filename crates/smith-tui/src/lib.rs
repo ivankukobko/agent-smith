@@ -281,6 +281,8 @@ pub fn approvals() -> (Arc<dyn Approver>, Approvals) {
 enum Job {
     Prompt(String, CancellationToken),
     Goal(smith_core::Goal, CancellationToken),
+    /// `/compact`: what to keep especially.
+    Compact(String, CancellationToken),
     /// Read the custom commands again (done after every job; this one does nothing else).
     Commands,
     Undo,
@@ -336,6 +338,7 @@ enum Report {
     RewindPoints(Vec<smith_core::RewindPoint>),
     Todos(Vec<smith_core::Todo>),
     Commands(smith_core::Commands),
+    Compacted(Result<smith_core::Compacted, String>),
     /// The conversation now (when it went back), whether files went back, and what happened.
     Rewound(Result<(Option<Vec<Entry>>, bool, smith_core::Rewound), String>),
     /// A `!command` finished.
@@ -360,7 +363,10 @@ async fn worker(
     let mut shells = 0u32;
     let _ = out.send(Report::Commands(session.custom_commands()));
     while let Some(job) = jobs.recv().await {
-        let prompt = matches!(job, Job::Prompt(..) | Job::Shell(..) | Job::Goal(..));
+        let prompt = matches!(
+            job,
+            Job::Prompt(..) | Job::Shell(..) | Job::Goal(..) | Job::Compact(..)
+        );
         match job {
             Job::Prompt(prompt, cancel) => {
                 // A custom command: its template, filled in; rewinding brings back what was typed.
@@ -421,6 +427,25 @@ async fn worker(
                     result.map(|r| r.last).map_err(|e| e.to_string()),
                 ));
                 if let Some(host) = &models
+                    && let Err(e) = host.save_session(&session)
+                    && !save_failed
+                {
+                    save_failed = true;
+                    let _ = out.send(Report::Failed(format!(
+                        "couldn't save the conversation: {e}"
+                    )));
+                }
+            }
+            Job::Compact(focus, cancel) => {
+                let events = out.clone();
+                let mut on_event = move |e: AgentEvent| {
+                    let _ = events.send(Report::Event(e));
+                };
+                let result = session.compact(&focus, &mut on_event, &cancel).await;
+                let ok = result.is_ok();
+                let _ = out.send(Report::Compacted(result.map_err(|e| e.to_string())));
+                if ok
+                    && let Some(host) = &models
                     && let Err(e) = host.save_session(&session)
                     && !save_failed
                 {
@@ -870,7 +895,10 @@ impl Chat {
 
     fn send(&mut self, job: Job) {
         match &job {
-            Job::Prompt(_, token) | Job::Shell(_, token) | Job::Goal(_, token) => {
+            Job::Prompt(_, token)
+            | Job::Shell(_, token)
+            | Job::Goal(_, token)
+            | Job::Compact(_, token) => {
                 self.cancel = Some(token.clone());
             }
             _ => self.waiting += 1,
@@ -974,6 +1002,7 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::None => {}
         app::Action::Submit(prompt) => chat.prompt(prompt),
         app::Action::Goal(goal) => chat.send(Job::Goal(goal, CancellationToken::new())),
+        app::Action::Compact(focus) => chat.send(Job::Compact(focus, CancellationToken::new())),
         app::Action::Cancel => {
             if let Some(token) = &chat.cancel {
                 token.cancel();
@@ -1080,6 +1109,13 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
         Report::RewindPoints(points) => app.open_rewind(points),
         Report::Todos(items) => app.todos = items,
         Report::Commands(commands) => app.set_commands(commands),
+        Report::Compacted(result) => {
+            app.compacted(result);
+            chat.cancel = None;
+            if let Some(next) = chat.app.next_queued() {
+                chat.prompt(next);
+            }
+        }
         Report::Rewound(Ok((entries, files, rewound))) => app.rewound(entries, files, &rewound),
         Report::Rewound(Err(e)) => app.entries.push(Entry::Error(format!("can't rewind: {e}"))),
         Report::Resumed(entries, note) => {

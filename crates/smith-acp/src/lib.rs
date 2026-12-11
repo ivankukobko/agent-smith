@@ -309,13 +309,20 @@ impl Shared {
                 .input(acp::AvailableCommandInput::Unstructured(
                     acp::UnstructuredCommandInput::new("what to achieve [--until \"<command>\"]"),
                 )),
+                acp::AvailableCommand::new(
+                    "compact",
+                    "Replace the conversation with a summary of it, to free the context window",
+                )
+                .input(acp::AvailableCommandInput::Unstructured(
+                    acp::UnstructuredCommandInput::new("[what to keep especially]"),
+                )),
         ];
         // The custom commands of this workspace and the user's (`/goal` is built in).
         commands.extend(
             custom
                 .commands
                 .iter()
-                .filter(|c| c.name != "goal")
+                .filter(|c| c.name != "goal" && c.name != "compact")
                 .map(|c| {
                     let command = acp::AvailableCommand::new(&c.name, &c.description);
                     match &c.argument_hint {
@@ -448,6 +455,27 @@ async fn run_prompt(
         _ => None,
     };
     let mut on_event = |event| updates.event(event);
+    // `/compact [what to keep]`: the conversation replaced by its summary.
+    if expanded.is_none()
+        && let Some(focus) = text
+            .trim_start()
+            .strip_prefix("/compact")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
+        let message = match session.compact(focus, &mut on_event, cancel).await {
+            Ok(done) => format!(
+                "Compacted the conversation (~{} → ~{} tokens). What the model now has:\n\n{}",
+                done.before_tokens, done.after_tokens, done.summary
+            ),
+            Err(e) => format!("Couldn't compact: {e}"),
+        };
+        updates.stop_message(&message);
+        return Ok(acp::PromptResponse::new(if cancel.is_cancelled() {
+            acp::StopReason::Cancelled
+        } else {
+            acp::StopReason::EndTurn
+        }));
+    }
     let report = match &goal {
         Some(goal) => session
             .run_goal(goal, &mut on_event, cancel)

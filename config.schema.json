@@ -125,6 +125,13 @@
         "when": "unfocused",
         "method": "auto"
       }
+    },
+    "compaction": {
+      "$ref": "#/$defs/CompactionConfig",
+      "default": {
+        "auto": "remote",
+        "at_percent": 80
+      }
     }
   },
   "additionalProperties": false,
@@ -701,6 +708,34 @@
           "type": "string",
           "const": "bell"
         }
+      ]
+    },
+    "CompactionConfig": {
+      "description": "Replacing the conversation with a summary when it fills the context window (`/compact` does it on demand).",
+      "type": "object",
+      "properties": {
+        "auto": {
+          "description": "`remote`: automatically for models not on this machine (a local model can take minutes to summarize a\nfull window, so for those old tool output is elided instead); `always`; `never`.",
+          "$ref": "#/$defs/AutoCompact",
+          "default": "remote"
+        },
+        "at_percent": {
+          "description": "Compact before a prompt when the conversation fills this much of the context window, in percent.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 10,
+          "maximum": 95,
+          "default": 80
+        }
+      },
+      "additionalProperties": false
+    },
+    "AutoCompact": {
+      "type": "string",
+      "enum": [
+        "remote",
+        "always",
+        "never"
       ]
     }
   }

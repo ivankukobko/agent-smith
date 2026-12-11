@@ -51,6 +51,7 @@ pub(crate) fn build_session(
         max_output_tokens,
         price,
         effort,
+        auto_compact_at,
     } = model_setup(&config, &model_ref, None)?;
 
     let root = smith_core::find_workspace_root(&opts.cwd);
@@ -132,6 +133,7 @@ pub(crate) fn build_session(
             context_window: Some(context_window),
             price,
             effort,
+            auto_compact_at,
         },
     )
     .with_deferred_tools(deferred)
@@ -397,6 +399,8 @@ pub(crate) struct ModelSetup {
     pub price: Option<Price>,
     /// From the model's config; `None` leaves the model's default.
     pub effort: Option<smith_config::Effort>,
+    /// When to compact the conversation on its own, in percent of the context window.
+    pub auto_compact_at: Option<u8>,
 }
 
 /// Builds the provider for `model_ref`. `discovered_context` is what a local server reported, used when the
@@ -447,7 +451,26 @@ pub(crate) fn model_setup(
         max_output_tokens,
         price,
         effort: model_info.and_then(|m| m.effort),
+        auto_compact_at: auto_compact_at(&config.compaction, provider_cfg),
     })
+}
+
+/// When a model's conversations compact on their own: `[compaction]`, where `remote` means a server not on a
+/// loopback address.
+fn auto_compact_at(
+    compaction: &smith_config::CompactionConfig,
+    provider: &smith_config::ProviderConfig,
+) -> Option<u8> {
+    let local = provider
+        .base_url
+        .as_deref()
+        .is_some_and(crate::models::is_loopback);
+    let on = match compaction.auto {
+        smith_config::AutoCompact::Always => true,
+        smith_config::AutoCompact::Never => false,
+        smith_config::AutoCompact::Remote => !local,
+    };
+    on.then_some(compaction.at_percent.clamp(10, 95))
 }
 
 fn ignored_notice(loaded: &smith_config::LoadedConfig) -> Option<String> {

@@ -86,6 +86,12 @@ editor_servers = true
 save = true
 keep = 50
 
+# Replacing the conversation with a summary near the end of the context window (/compact does it any time).
+# auto: "remote" (models not on this machine; local ones elide old tool output instead), "always", "never".
+[compaction]
+auto = "remote"
+at_percent = 80
+
 # The terminal app tells you when a prompt finishes or an approval is waiting.
 # when: "unfocused" (the terminal isn't in front), "always" or "never".
 # method: "auto" (a desktop notification where the terminal shows them, else the bell), "desktop" or "bell".

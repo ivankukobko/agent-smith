@@ -159,6 +159,7 @@ async fn acp_session_over_stdio() {
             offered,
             [
                 ("goal", "what to achieve [--until \"<command>\"]"),
+                ("compact", "[what to keep especially]"),
                 ("explain", "<file>"),
                 ("init", "[what to focus on]"),
                 ("review", "[file, commit or range]"),

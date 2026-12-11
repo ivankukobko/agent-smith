@@ -39,6 +39,37 @@ pub struct Config {
     /// Saved conversations, for `/resume` and `smith --continue`.
     pub sessions: SessionsConfig,
     pub notifications: NotificationsConfig,
+    pub compaction: CompactionConfig,
+}
+
+/// Replacing the conversation with a summary when it fills the context window (`/compact` does it on demand).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionConfig {
+    /// `remote`: automatically for models not on this machine (a local model can take minutes to summarize a
+    /// full window, so for those old tool output is elided instead); `always`; `never`.
+    pub auto: AutoCompact,
+    /// Compact before a prompt when the conversation fills this much of the context window, in percent.
+    #[schemars(range(min = 10, max = 95))]
+    pub at_percent: u8,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            auto: AutoCompact::Remote,
+            at_percent: 80,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoCompact {
+    #[default]
+    Remote,
+    Always,
+    Never,
 }
 
 /// Telling you, in the terminal app, that a prompt finished or an approval is waiting.
@@ -150,6 +181,7 @@ impl Default for Config {
             mcp: McpConfig::default(),
             sessions: SessionsConfig::default(),
             notifications: NotificationsConfig::default(),
+            compaction: CompactionConfig::default(),
         }
     }
 }

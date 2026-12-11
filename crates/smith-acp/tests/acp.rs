@@ -88,6 +88,7 @@ impl SessionFactory for Factory {
                 context_window: None,
                 price: None,
                 effort: None,
+                auto_compact_at: None,
             },
         )
         .into())

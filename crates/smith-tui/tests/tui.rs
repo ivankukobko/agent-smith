@@ -52,6 +52,7 @@ fn session_with(
             context_window: None,
             price: None,
             effort: None,
+            auto_compact_at: None,
         },
     )
 }
@@ -827,6 +828,7 @@ async fn rewind_takes_back_the_conversation_and_the_files() {
             context_window: None,
             price: None,
             effort: None,
+            auto_compact_at: None,
         },
     );
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
@@ -1135,4 +1137,57 @@ async fn notifies_when_the_terminal_is_in_the_background() {
             "\x1b]9;smith · chat 1: done\x07"
         ]
     );
+}
+
+/// `/compact` summarizes the conversation; the next prompt goes out with only the summary before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_replaces_the_conversation_with_its_summary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::text("first answer"),
+        Step::text("We talked about the first question."),
+        Step::text("second answer"),
+    ]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (keys("first question"), 300),
+        (keys("/compact"), 300),
+        (keys("second question"), 300),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        let mut events = events;
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        events.push(Ok(Event::FocusGained));
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert!(
+        app.entries.iter().any(|e| matches!(e, Entry::Notice(n)
+            if n.starts_with("compacted the conversation") && n.ends_with("We talked about the first question."))),
+        "{:#?}",
+        app.entries
+    );
+    let last = &provider.requests()[2];
+    assert_eq!(last.messages.len(), 1, "{:?}", last.messages);
+    let texts: Vec<&str> = last.messages[0]
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts[0].ends_with("We talked about the first question."));
+    assert_eq!(texts[1], "second question");
 }

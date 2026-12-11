@@ -163,6 +163,8 @@ pub enum Action {
     SetEffort(Option<smith_config::Effort>),
     /// Work towards a goal over as many prompts as it takes.
     Goal(smith_core::Goal),
+    /// `/compact`: what to keep especially.
+    Compact(String),
     /// List the prompts to rewind to.
     RewindPoints,
     /// Go back to before prompt `index`: the conversation, the files, or both.
@@ -288,7 +290,7 @@ quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Op
 earlier prompts\n\
 Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
 in your shell and shows the model its output\n\
-/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /goal <goal> [--until \"<command>\"] keeps working until it's met · /new (or /clear) starts \
+/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /goal <goal> [--until \"<command>\"] keeps working until it's met · /compact [what to keep] replaces the conversation with a summary · /new (or /clear) starts \
 a new conversation · /resume picks up a saved one\n\
 Ctrl+N opens another chat on this workspace · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
 · /help · /quit";
@@ -776,6 +778,20 @@ impl App {
                 }
                 "rewind" => Action::RewindPoints,
                 "goal" => return self.goal_command(arg, text.clone()),
+                "compact" if self.busy => {
+                    self.entries.push(Entry::Notice(
+                        "wait for the prompt to finish, or press Esc".into(),
+                    ));
+                    Action::None
+                }
+                "compact" => {
+                    self.busy = true;
+                    self.scroll = 0;
+                    self.entries.push(Entry::Notice(
+                        "summarizing the conversation… (Esc cancels)".into(),
+                    ));
+                    Action::Compact(arg.to_owned())
+                }
                 "effort" if arg.is_empty() => {
                     self.open_effort();
                     Action::None
@@ -1397,6 +1413,19 @@ impl App {
         self.entries.push(Entry::Notice(
             "the queued prompts are back in the input".into(),
         ));
+    }
+
+    /// `/compact` is done: the model now sees only the summary.
+    pub fn compacted(&mut self, result: Result<smith_core::Compacted, String>) {
+        self.busy = false;
+        match result {
+            Ok(done) => self.entries.push(Entry::Notice(format!(
+                "compacted the conversation (~{} → ~{} tokens); earlier prompts can't be rewound to. What the model \
+                 now has:\n{}",
+                done.before_tokens, done.after_tokens, done.summary
+            ))),
+            Err(e) => self.entries.push(Entry::Error(format!("couldn't compact: {e}"))),
+        }
     }
 
     pub fn finished(&mut self, result: Result<TurnReport, String>) {

@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 mod commands;
+mod compact;
 mod context;
 mod goal;
 mod prompt;
@@ -23,6 +24,7 @@ mod stuck;
 mod tool_search;
 
 pub use commands::{CommandSource, Commands, CustomCommand, PROJECT_COMMANDS_DIR, load_commands};
+pub use compact::Compacted;
 pub use goal::{BLOCKED_MARK, DONE_MARK, Goal, GoalOutcome, GoalReport, GoalState, STALL_ROUNDS};
 pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
 pub use rewind::{PromptMark, RewindPoint, Rewound};
@@ -168,6 +170,9 @@ pub enum CoreError {
     /// A goal that can't run as asked.
     #[error("{0}")]
     Goal(String),
+    /// Compaction that couldn't be done (nothing to compact, no summary).
+    #[error("{0}")]
+    Compact(String),
 }
 
 /// A request to approve one tool call.

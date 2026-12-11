@@ -341,7 +341,7 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Option<Value> {
     serde_json::from_str(&response.text().await.ok()?).ok()
 }
 
-fn is_loopback(url: &str) -> bool {
+pub(crate) fn is_loopback(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let host = if let Some(v6) = rest.strip_prefix('[') {
         v6.split(']').next().unwrap_or_default()
@@ -531,6 +531,7 @@ impl smith_tui::Host for Switcher {
                 context_window: Some(setup.context_window),
                 price: setup.price,
                 effort: setup.effort,
+                auto_compact_at: setup.auto_compact_at,
             },
         );
         *lock(&self.model) = id.to_owned();

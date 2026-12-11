@@ -91,8 +91,13 @@ Rules that hold the shape together:
   and defeat the prompt cache; if it still won't fit, the prompt stops with `context_window` (a prompt that never
   got sent is taken back). Measured on Ollama: it reports full prompt sizes even on cache hits, accepts prompts
   over its window without error, and processes ~120 prompt tokens a second on a 9B model, which is why trimming
-  is mechanical rather than a summarizing model call. Later: summarizing compaction for hosted models, asking
-  Ollama for the window (`/api/ps`) instead of configuring it, and showing context use in frontends.
+  is mechanical rather than a summarizing model call. *(done)* Summarizing compaction
+  (`Session::compact`, `/compact` in the TUI and over ACP): the conversation goes to the model as one transcript
+  message, with the instructions as the system prompt and no tools (small models otherwise summarize the
+  instructions), its oldest part cut if it won't fit; the summary replaces the history, the latest `todo_write`
+  call and result are kept, and prompt marks are dropped. `[compaction] auto` runs it before a prompt that would
+  fill `at_percent` of the window: by default for models not on a loopback address. Later: asking Ollama for the
+  window (`/api/ps`) instead of configuring it.
 - **Phase 3 — acting safely:** edit/write/shell inside the Linux and macOS sandboxes, network off by default, env scrubbing,
   checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals + Job objects.
   Slices:
