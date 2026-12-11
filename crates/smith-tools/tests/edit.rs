@@ -321,7 +321,8 @@ async fn previews_are_unified_diffs_of_the_change() {
             json!({"path": "src/main.rs", "old_string": "\"hi\"", "new_string": "\"bye\""}),
         )
         .await;
-    let edit = edit.expect("edit preview");
+    let preview = edit.expect("edit preview");
+    let edit = &preview.diff;
     assert!(
         edit.starts_with("--- a/src/main.rs\n+++ b/src/main.rs\n"),
         "{edit}"
@@ -330,13 +331,24 @@ async fn previews_are_unified_diffs_of_the_change() {
         edit.contains("-    println!(\"hi\");\n+    println!(\"bye\");\n"),
         "{edit}"
     );
+    // The whole file before and after, for editors that draw the diff themselves.
+    let change = preview.change.expect("file change");
+    assert!(
+        change.path.is_absolute() && change.path.ends_with("src/main.rs"),
+        "{change:?}"
+    );
+    assert!(change.old.as_deref().is_some_and(|o| o.contains("\"hi\"")));
+    assert!(change.new.contains("\"bye\"") && !change.new.contains("\"hi\""));
     let created = WriteFile
         .preview(
             fx.ws.clone(),
             json!({"path": "new.txt", "content": "one\n"}),
         )
         .await;
-    assert!(created.is_some_and(|d| d.contains("+one")));
+    let created = created.expect("write preview");
+    assert!(created.diff.contains("+one"));
+    let change = created.change.expect("file change");
+    assert_eq!((change.old, change.new.as_str()), (None, "one\n"));
     // Nothing to preview when the edit wouldn't apply, or the input is malformed; the file is untouched.
     assert_eq!(
         EditFile

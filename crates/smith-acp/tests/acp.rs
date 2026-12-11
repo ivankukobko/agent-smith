@@ -14,7 +14,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use smith_acp::{ClientIo, NewSession, SessionFactory};
 use smith_config::{ApprovalMode, Config, Limits};
-use smith_core::{Session, SessionConfig};
+use smith_core::{Session, SessionConfig, SessionStore};
 use smith_policy::{Policy, ToolKind};
 use smith_providers::mock::{ScriptedProvider, Step};
 use smith_providers::{ContentBlock, Role};
@@ -51,6 +51,8 @@ struct Factory {
     fail: bool,
     /// The real tools (edits, shell; the policy acts as if commands were sandboxed) with the client's editor.
     real_tools: bool,
+    /// Saves conversations under this state directory.
+    state: Option<PathBuf>,
 }
 
 impl SessionFactory for Factory {
@@ -64,6 +66,10 @@ impl SessionFactory for Factory {
         };
         let policy = Policy::new(&config, None)?.with_sandbox(self.real_tools);
         let mut workspace = Workspace::open(cwd, policy.paths().clone())?;
+        let store = self
+            .state
+            .as_ref()
+            .map(|state| SessionStore::new(state, workspace.root(), 10));
         let tools = if self.real_tools {
             if let Some(editor) = client.editor {
                 workspace = workspace.with_editor(editor);
@@ -74,7 +80,7 @@ impl SessionFactory for Factory {
             tools.push(Arc::new(Note));
             tools
         };
-        Ok(Session::new(
+        let session = Session::new(
             self.provider.clone(),
             tools,
             Arc::new(workspace),
@@ -85,13 +91,25 @@ impl SessionFactory for Factory {
                 system_prompt: "sys".into(),
                 limits: Limits::default(),
                 max_output_tokens: 1000,
-                context_window: None,
+                context_window: Some(32_000),
                 price: None,
                 effort: None,
                 auto_compact_at: None,
             },
-        )
-        .into())
+        );
+        Ok(NewSession {
+            store,
+            model: "fake/m".into(),
+            ..session.into()
+        })
+    }
+
+    fn state_dir(&self) -> Option<PathBuf> {
+        self.state.clone()
+    }
+
+    fn workspace_root(&self, cwd: &Path) -> PathBuf {
+        dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned())
     }
 }
 
@@ -219,6 +237,7 @@ async fn a_prompt_streams_tool_calls_and_the_answer() {
         approval: ApprovalMode::Ask,
         fail: false,
         real_tools: false,
+        state: None,
     };
     let root2 = root.clone();
     let seen = with_client(factory, &[], async move |cx| {
@@ -313,6 +332,7 @@ async fn permission_requests_go_to_the_client() {
         approval: ApprovalMode::Ask,
         fail: false,
         real_tools: false,
+        state: None,
     };
     let seen = with_client(factory, &["reject_once", "allow_always"], async move |cx| {
         initialize(&cx).await?;
@@ -392,6 +412,7 @@ async fn cancel_stops_a_running_prompt_and_the_session_continues() {
         approval: ApprovalMode::Ask,
         fail: false,
         real_tools: false,
+        state: None,
     };
     let seen = with_client(factory, &[], async move |cx| {
         initialize(&cx).await?;
@@ -435,6 +456,7 @@ async fn a_prompt_right_after_cancel_queues_behind_it() {
         approval: ApprovalMode::Ask,
         fail: false,
         real_tools: false,
+        state: None,
     };
     let seen = with_client(factory, &[], async move |cx| {
         initialize(&cx).await?;
@@ -469,6 +491,7 @@ async fn bad_requests_get_errors() {
         approval: ApprovalMode::Ask,
         fail: false,
         real_tools: false,
+        state: None,
     };
     with_client(ok, &[], async move |cx| {
         initialize(&cx).await?;
@@ -500,6 +523,7 @@ async fn bad_requests_get_errors() {
         approval: ApprovalMode::Ask,
         fail: true,
         real_tools: false,
+        state: None,
     };
     with_client(failing, &[], async move |cx| {
         initialize(&cx).await?;
@@ -664,7 +688,6 @@ where
     seen
 }
 
-#[cfg(unix)]
 fn tool_output(updates: &[acp::SessionUpdate], call: &str) -> Vec<acp::ToolCallContent> {
     updates
         .iter()
@@ -680,7 +703,6 @@ fn tool_output(updates: &[acp::SessionUpdate], call: &str) -> Vec<acp::ToolCallC
         .expect("a final update")
 }
 
-#[cfg(unix)]
 fn content_text(content: &[acp::ToolCallContent]) -> String {
     content
         .iter()
@@ -719,6 +741,7 @@ async fn files_and_commands_go_through_an_editor_client() {
         approval: ApprovalMode::Auto,
         fail: false,
         real_tools: true,
+        state: None,
     };
     let root2 = root.clone();
     let caps = acp::ClientCapabilities::new()
@@ -806,6 +829,7 @@ async fn without_editor_capabilities_files_stay_on_disk() {
         approval: ApprovalMode::Auto,
         fail: false,
         real_tools: true,
+        state: None,
     };
     let root2 = root.clone();
     let seen = with_editor_client(factory, Vec::new(), async move |cx| {
@@ -820,5 +844,227 @@ async fn without_editor_capabilities_files_stay_on_disk() {
     assert_eq!(
         fs::read_to_string(root.join("README.md")).expect("read"),
         "The answer is 43.\n"
+    );
+    // The edit shows as a diff of the whole file, with the call and again with its result.
+    let expected = acp::Diff::new(root.join("README.md"), "The answer is 43.\n")
+        .old_text("The answer is 42.\n".to_owned());
+    let call = seen
+        .updates
+        .iter()
+        .find_map(|u| match u {
+            acp::SessionUpdate::ToolCall(t) if t.tool_call_id.0.as_ref() == "e1" => Some(t),
+            _ => None,
+        })
+        .expect("the edit's call");
+    assert_eq!(
+        call.content,
+        vec![acp::ToolCallContent::Diff(expected.clone())]
+    );
+    let result = tool_output(&seen.updates, "e1");
+    assert_eq!(
+        result[0],
+        acp::ToolCallContent::Diff(expected),
+        "{result:?}"
+    );
+    assert!(
+        content_text(&result).contains("Edited README.md"),
+        "{result:?}"
+    );
+    // The read has no diff.
+    assert!(
+        !tool_output(&seen.updates, "r1")
+            .iter()
+            .any(|c| matches!(c, acp::ToolCallContent::Diff(_)))
+    );
+    // How full the context is, after each model request.
+    let usage: Vec<_> = seen
+        .updates
+        .iter()
+        .filter_map(|u| match u {
+            acp::SessionUpdate::UsageUpdate(u) => Some((u.used, u.size)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage.len(), 3, "{usage:?}");
+    assert!(
+        usage.iter().all(|&(used, size)| used > 0 && size == 32_000),
+        "{usage:?}"
+    );
+}
+
+fn user_text(updates: &[acp::SessionUpdate]) -> String {
+    updates
+        .iter()
+        .filter_map(|u| match u {
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk {
+                content: acp::ContentBlock::Text(t),
+                ..
+            }) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn titles(updates: &[acp::SessionUpdate]) -> Vec<String> {
+    updates
+        .iter()
+        .filter_map(|u| match u {
+            acp::SessionUpdate::SessionInfoUpdate(i) => match &i.title {
+                agent_client_protocol::schema::MaybeUndefined::Value(t) => Some(t.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn conversations_are_saved_listed_loaded_and_deleted() {
+    let (_tmp, root) = workspace();
+    let state = tempfile::tempdir().expect("state");
+    let factory = |steps: Vec<Step>| Factory {
+        provider: Arc::new(ScriptedProvider::new(steps)),
+        approval: ApprovalMode::Ask,
+        fail: false,
+        real_tools: false,
+        state: Some(state.path().to_owned()),
+    };
+
+    // First editor run: a conversation, saved after the prompt, with a title.
+    let root2 = root.clone();
+    let saved_id: Shared<Option<acp::SessionId>> = Arc::default();
+    let saved_id2 = saved_id.clone();
+    let first = with_client(
+        factory(vec![
+            Step::tool("c1", "read_file", json!({"path": "README.md"})),
+            Step::text("It is 42."),
+        ]),
+        &[],
+        async move |cx| {
+            let init = initialize(&cx).await?;
+            let caps = &init.agent_capabilities;
+            assert!(caps.load_session);
+            let sessions = &caps.session_capabilities;
+            assert!(sessions.list.is_some() && sessions.delete.is_some());
+            assert!(sessions.resume.is_some() && sessions.close.is_some());
+            let id = new_session(&cx, &root2).await?;
+            cx.send_request(prompt(&id, "remember   the\nanswer"))
+                .block_task()
+                .await?;
+            *lock(&saved_id2) = Some(id);
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(titles(&lock(&first).updates), vec!["remember the answer"]);
+    let id = lock(&saved_id).clone().expect("an id");
+
+    // Second editor run (a new agent process): list, load with a replay, go on, resume, close, delete.
+    let provider = Arc::new(ScriptedProvider::new([Step::text("Still 42.")]));
+    let second = Factory {
+        provider: provider.clone(),
+        ..factory(Vec::new())
+    };
+    let root2 = root.clone();
+    let id2 = id.clone();
+    let seen = with_client(second, &[], async move |cx| {
+        initialize(&cx).await?;
+        let list = |cwd: Option<PathBuf>| {
+            let mut request = acp::ListSessionsRequest::new();
+            request.cwd = cwd;
+            cx.send_request(request).block_task()
+        };
+        let here = list(Some(root2.clone())).await?;
+        assert_eq!(here.sessions.len(), 1, "{here:?}");
+        let info = &here.sessions[0];
+        assert_eq!(info.session_id, id2);
+        assert_eq!(info.cwd, root2);
+        assert_eq!(info.title.as_deref(), Some("remember the answer"));
+        let when = info.updated_at.clone().expect("updated_at");
+        assert!(
+            when.len() == 20 && when.ends_with('Z') && when.as_bytes()[10] == b'T',
+            "{when}"
+        );
+        assert_eq!(list(None).await?.sessions.len(), 1);
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        assert!(
+            list(Some(elsewhere.path().to_owned()))
+                .await?
+                .sessions
+                .is_empty()
+        );
+
+        cx.send_request(acp::LoadSessionRequest::new(id2.clone(), &root2))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&id2, "and now?"))
+            .block_task()
+            .await?;
+
+        cx.send_request(acp::ResumeSessionRequest::new(id2.clone(), &root2))
+            .block_task()
+            .await?;
+        cx.send_request(acp::CloseSessionRequest::new(id2.clone()))
+            .block_task()
+            .await?;
+        let gone = cx.send_request(prompt(&id2, "hello?")).block_task().await;
+        assert!(gone.is_err(), "a closed session takes no prompts");
+
+        let missing = cx
+            .send_request(acp::LoadSessionRequest::new(
+                acp::SessionId::new("1-nope"),
+                &root2,
+            ))
+            .block_task()
+            .await
+            .expect_err("no such conversation");
+        assert!(
+            missing.message.contains("no saved conversation 1-nope"),
+            "{missing:?}"
+        );
+
+        cx.send_request(acp::DeleteSessionRequest::new(id2.clone()))
+            .block_task()
+            .await?;
+        assert!(list(None).await?.sessions.is_empty());
+        let again = cx
+            .send_request(acp::DeleteSessionRequest::new(id2.clone()))
+            .block_task()
+            .await;
+        assert!(again.is_err(), "nothing left to delete");
+        Ok(())
+    })
+    .await;
+
+    let seen = lock(&seen);
+    // The load replayed the conversation: the prompt, the tool call and its result, and the answer.
+    assert!(
+        user_text(&seen.updates).starts_with("remember   the\nanswer"),
+        "{:?}",
+        seen.updates
+    );
+    let call = seen
+        .updates
+        .iter()
+        .find_map(|u| match u {
+            acp::SessionUpdate::ToolCall(t) => Some(t),
+            _ => None,
+        })
+        .expect("the replayed call");
+    assert_eq!(call.title, "Read README.md");
+    assert_eq!(call.kind, acp::ToolKind::Read);
+    assert!(content_text(&tool_output(&seen.updates, "c1")).contains("The answer is 42."));
+    assert!(
+        message_text(&seen.updates).starts_with("It is 42."),
+        "{}",
+        message_text(&seen.updates)
+    );
+    assert!(titles(&seen.updates).contains(&"remember the answer".to_owned()));
+    // The model got the loaded history with the new prompt.
+    let request = &provider.requests()[0];
+    assert_eq!(request.messages[0].text(), "remember   the\nanswer");
+    assert_eq!(
+        request.messages.last().map(|m| m.text()),
+        Some("and now?".to_owned())
     );
 }

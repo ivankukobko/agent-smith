@@ -53,7 +53,18 @@ impl SessionFactory for CliFactory {
         Ok(NewSession {
             session: built.session,
             notices: built.notices,
+            store: built.models.sessions.clone(),
+            model: built.model,
         })
+    }
+
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        crate::setup::state_dir()
+    }
+
+    fn workspace_root(&self, cwd: &Path) -> std::path::PathBuf {
+        let root = smith_core::find_workspace_root(cwd);
+        dunce::canonicalize(&root).unwrap_or(root)
     }
 }
 

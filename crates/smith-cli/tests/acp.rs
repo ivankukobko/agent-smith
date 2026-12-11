@@ -86,6 +86,8 @@ async fn acp_session_over_stdio() {
             // The process cwd is irrelevant: each session names its own directory.
             .current_dir(tmp.path())
             .env("AGENT_SMITH_CONFIG_DIR", &user)
+            // Saved chats go here, not into the real state directory.
+            .env("AGENT_SMITH_STATE_DIR", user.join("state"))
             .env_remove("AGENT_SMITH_MODEL")
             .env_remove("AGENT_SMITH_APPROVAL")
             .stdin(Stdio::piped())
@@ -140,10 +142,17 @@ async fn acp_session_over_stdio() {
                 "available_commands_update",
                 "tool_call",
                 "tool_call_update",
-                "agent_message_chunk"
+                "agent_message_chunk",
+                // Saved after the prompt, with its title.
+                "session_info_update"
             ],
             "{updates:#?}"
         );
+        assert_eq!(updates[4]["title"], "what is the answer?", "{updates:#?}");
+        let saved = std::fs::read_dir(user.join("state/sessions"))
+            .expect("sessions dir")
+            .count();
+        assert_eq!(saved, 1, "one workspace with a saved chat");
         let offered: Vec<(&str, &str)> = updates[0]["availableCommands"]
             .as_array()
             .expect("commands")

@@ -406,7 +406,7 @@ prompt's changes, from whichever chat made them.
 
 **Saved conversations.** Each conversation is saved after every prompt, under the state directory
 (`~/.local/state/agent-smith/sessions/`, one folder per workspace). `/resume` lists this workspace's, newest
-first; `smith --continue` (`-c`) starts with the latest and `smith --resume <id>` with a given one. Resuming
+first (editor chats over ACP too); `smith --continue` (`-c`) starts with the latest and `smith --resume <id>` with a given one. Resuming
 brings back the messages, not the files: they stay as they are now. The files hold whatever the model read, so
 they are readable only by you (0600) and only the newest 50 per workspace are kept; `[sessions] save = false`
 turns saving off and `keep` changes the number.
@@ -466,16 +466,22 @@ require("codecompanion").setup({
 })
 ```
 
-What works today: streamed answers and thinking, tool calls with titles, kinds and file locations, permission
-requests (allow once / always allow for the session / reject), `session/cancel` (a prompt sent right after a cancel
-waits for it), and limit/stuck stop reasons shown to the user.
+What works today: streamed answers and thinking, tool calls with titles, kinds and file locations, edits as diffs
+(the editor draws them from the whole file before and after), how full the context is (and the cost, for priced
+models) for the editor's meter, permission requests (allow once / always allow for the session / reject),
+`session/cancel` (a prompt sent right after a cancel waits for it), images and attached files, and limit/stuck
+stop reasons shown to the user.
+
+Chats are saved as in the terminal UI (below), titled by their first prompt: the editor's history lists them
+(`session/list`), reopens one with its messages shown again (`session/load`) or without (`session/resume`), and
+deletes it (`session/delete`). The terminal UI's `/resume` finds editor chats too, and the other way round.
 
 When the editor offers them, files go through it: `read_file`, `edit_file` and `write_file` see and change the
 editor's buffers, unsaved changes included, instead of the file behind its back. Paths are still checked by
 smith first. Commands run in the editor's terminal and show there live, still inside the sandbox and with the
 same clean environment (smith starts them as `env -i … <sandbox> bash -c …`).
 
-Not yet: MCP servers passed by the editor are ignored (with a notice), no `session/load`, no images.
+Not yet: switching the model or approval mode from the editor (`session/set_config_option`, `session/set_mode`).
 
 ## MCP servers
 

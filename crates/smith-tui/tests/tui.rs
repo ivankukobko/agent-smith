@@ -207,6 +207,7 @@ impl smith_tui::Host for FakeModels {
     fn saved_sessions(&self) -> Vec<smith_core::SessionInfo> {
         vec![smith_core::SessionInfo {
             id: "1-a".into(),
+            workspace: std::path::PathBuf::from("/w"),
             title: "where is the answer".into(),
             model: "fake/m".into(),
             updated: smith_core::unix_now() - 120,

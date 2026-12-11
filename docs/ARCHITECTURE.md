@@ -192,7 +192,8 @@ Rules that hold the shape together:
      (`<state>/sessions/<workspace key>/<id>.json`, rewritten atomically after each prompt, 0600, newest
      `sessions.keep` kept). `Host::{save_session, saved_sessions, resume_session, new_session}`; resuming
      calls `Session::restore` and rebuilds the transcript from the messages. `/resume`, `/new`, `--continue`,
-     `--resume <id>`. ACP `session/load` can use the same store later.
+     `--resume <id>`. ACP sessions use the same store, ids and all: `session/list`, `session/load` (replays the
+     messages as updates), `session/resume`, `session/close`, `session/delete`.
   6. *(done)* Several chats. `Session::sibling` makes another session on the workspace (same provider, tools,
      policy, audit log, checkpoints; its own conversation and `Workspace::sibling` read-tracking). Siblings
      share an edit lock: a prompt takes it before its first Edit / Execute / External call and holds it to the

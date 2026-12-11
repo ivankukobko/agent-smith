@@ -617,6 +617,7 @@ async fn worker(
                     activity: smith_core::Activity::Execute,
                     locations: Vec::new(),
                     preview: None,
+                    change: None,
                 });
                 let ran = shell::run(&command, session.workspace().root(), &cancel).await;
                 session.add_context(&ran.note_for_model(&command));

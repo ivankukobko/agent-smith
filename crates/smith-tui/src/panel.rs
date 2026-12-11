@@ -921,6 +921,7 @@ mod tests {
     fn saved(id: &str, title: &str, updated: u64) -> SessionInfo {
         SessionInfo {
             id: id.into(),
+            workspace: std::path::PathBuf::from("/w"),
             title: title.into(),
             model: "m".into(),
             updated,

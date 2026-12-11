@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub use smith_tools::{Activity, Todo, TodoStatus, todo_progress};
+pub use smith_tools::{Activity, FileChange, Todo, TodoStatus, todo_progress};
 pub use tokio_util::sync::CancellationToken;
 
 use futures_util::future::BoxFuture;
@@ -36,7 +36,7 @@ pub use session::{Price, Session, SessionConfig, SessionTemplate};
 pub use skills::{PROJECT_SKILLS_DIR, SKILL_TOOL, Skill, Skills, load_skills};
 pub use smith_providers::Usage;
 pub use store::{
-    SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, unix_now,
+    SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, title_of, unix_now,
 };
 pub use subagent::SUBAGENT_TOOL;
 
@@ -90,6 +90,9 @@ pub enum AgentEvent {
         locations: Vec<PathBuf>,
         /// What the call will change (a unified diff for edits), worked out before it runs.
         preview: Option<String>,
+        /// For edits, the whole file before and after (not in the JSON events: it can be large).
+        #[serde(skip)]
+        change: Option<FileChange>,
     },
     ToolResult {
         id: String,

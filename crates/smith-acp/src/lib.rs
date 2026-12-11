@@ -15,14 +15,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, ErrorCode, Stdio};
 use futures_util::future::BoxFuture;
 use smith_core::{
-    Activity, AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, StopReason,
+    Activity, AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, SessionStore,
+    StopReason,
 };
 use smith_tools::{Editor, TerminalCommand, TerminalOutput};
 
@@ -34,6 +35,17 @@ pub use prompt::{prompt_images, prompt_parts, prompt_text};
 pub trait SessionFactory: Send + Sync + 'static {
     /// A session working in `cwd` (an absolute path from the client), talking to the client through `client`.
     fn create(&self, cwd: &Path, client: ClientIo) -> anyhow::Result<NewSession>;
+
+    /// The state directory saved conversations are under, for `session/list` and `session/delete`; `None`
+    /// when there is none.
+    fn state_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// The workspace root a session in `cwd` works in, as saved conversations record it.
+    fn workspace_root(&self, cwd: &Path) -> PathBuf {
+        cwd.to_owned()
+    }
 }
 
 /// What the client does for a session.
@@ -108,6 +120,11 @@ pub struct NewSession {
     pub session: Session,
     /// Sent to the client as notices right after the session is created.
     pub notices: Vec<String>,
+    /// Where the conversation is saved after each prompt, and loaded from by `session/load`; `None` when
+    /// saving is off.
+    pub store: Option<SessionStore>,
+    /// The model, as `provider/model`, recorded with the saved conversation.
+    pub model: String,
 }
 
 impl From<Session> for NewSession {
@@ -115,6 +132,8 @@ impl From<Session> for NewSession {
         Self {
             session,
             notices: Vec::new(),
+            store: None,
+            model: String::new(),
         }
     }
 }
@@ -127,12 +146,7 @@ pub async fn serve_stdio(factory: Arc<dyn SessionFactory>) -> Result<(), Error> 
 /// The ACP agent, ready to connect to any transport (stdio in production, an in-memory client in tests).
 pub fn agent(factory: Arc<dyn SessionFactory>) -> impl ConnectTo<Client> {
     let shared = Arc::new(Shared::new(factory));
-    let (s1, s2, s3, s4) = (
-        shared.clone(),
-        shared.clone(),
-        shared.clone(),
-        shared.clone(),
-    );
+    let [s1, s2, s3, s4, s5, s6, s7, s8, s9] = std::array::from_fn(|_| shared.clone());
     Agent
         .v1()
         .name("agent-smith")
@@ -163,7 +177,94 @@ pub fn agent(factory: Arc<dyn SessionFactory>) -> impl ConnectTo<Client> {
             },
             agent_client_protocol::on_receive_notification!(),
         )
+        .on_receive_request(
+            async move |req: acp::LoadSessionRequest,
+                        responder: Responder<acp::LoadSessionResponse>,
+                        cx: ConnectionTo<Client>| {
+                s5.open(
+                    req.session_id,
+                    req.cwd,
+                    &req.mcp_servers,
+                    Open::Load(responder),
+                    &cx,
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::ResumeSessionRequest,
+                        responder: Responder<acp::ResumeSessionResponse>,
+                        cx: ConnectionTo<Client>| {
+                s6.open(
+                    req.session_id,
+                    req.cwd,
+                    &req.mcp_servers,
+                    Open::Resume(responder),
+                    &cx,
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::ListSessionsRequest,
+                        responder: Responder<acp::ListSessionsResponse>,
+                        cx: ConnectionTo<Client>| {
+                s7.list_sessions(req, responder, &cx)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::CloseSessionRequest,
+                        responder: Responder<acp::CloseSessionResponse>,
+                        _cx: ConnectionTo<Client>| {
+                s8.close(&req.session_id);
+                responder.respond(acp::CloseSessionResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::DeleteSessionRequest,
+                        responder: Responder<acp::DeleteSessionResponse>,
+                        _cx: ConnectionTo<Client>| {
+                s9.delete_session(&req.session_id, responder)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
 }
+
+/// How a session is being opened, with the reply to send once it is.
+enum Open {
+    New(Responder<acp::NewSessionResponse>),
+    /// A saved conversation, replayed to the client first.
+    Load(Responder<acp::LoadSessionResponse>),
+    /// A saved conversation, without the replay.
+    Resume(Responder<acp::ResumeSessionResponse>),
+}
+
+impl Open {
+    fn saved(&self) -> bool {
+        !matches!(self, Open::New(_))
+    }
+
+    fn fail(self, e: Error) -> Result<(), Error> {
+        match self {
+            Open::New(r) => r.respond_with_error(e),
+            Open::Load(r) => r.respond_with_error(e),
+            Open::Resume(r) => r.respond_with_error(e),
+        }
+    }
+
+    fn succeed(self, id: &acp::SessionId) -> Result<(), Error> {
+        match self {
+            Open::New(r) => r.respond(acp::NewSessionResponse::new(id.clone())),
+            Open::Load(r) => r.respond(acp::LoadSessionResponse::new()),
+            Open::Resume(r) => r.respond(acp::ResumeSessionResponse::new()),
+        }
+    }
+}
+
+/// Saved conversations listed per `session/list` page.
+const LIST_PAGE: usize = 100;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -176,9 +277,6 @@ fn error(code: ErrorCode, message: impl Into<String>) -> Error {
 struct Shared {
     factory: Arc<dyn SessionFactory>,
     sessions: Mutex<HashMap<Arc<str>, Arc<Slot>>>,
-    /// Session ids are `<process start>-<n>`, so ids from an earlier agent process never collide.
-    id_prefix: String,
-    next_id: AtomicU64,
     /// The client advertised `session.notices`, so `Notice` updates may be sent.
     notices: AtomicBool,
     /// What the client said it can do, from `initialize`.
@@ -192,20 +290,26 @@ struct Slot {
     prompts: AtomicU64,
     /// Tool calls whose command ran in a client terminal, by call id.
     terminals: Terminals,
+    /// Edits in flight, by call id: their diff is shown again with the result.
+    diffs: Diffs,
+    /// Where the conversation is saved (its file is named by the session id), what with, and since when.
+    store: Option<SessionStore>,
+    model: String,
+    created: u64,
+    /// The title last sent to the client.
+    title: Mutex<String>,
+    /// Closed or deleted: a prompt still finishing doesn't save it again.
+    closed: AtomicBool,
 }
 
 type Terminals = Arc<Mutex<HashMap<String, acp::TerminalId>>>;
+type Diffs = Arc<Mutex<HashMap<String, acp::Diff>>>;
 
 impl Shared {
     fn new(factory: Arc<dyn SessionFactory>) -> Self {
-        let started = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
         Self {
             factory,
             sessions: Mutex::new(HashMap::new()),
-            id_prefix: format!("{started:x}"),
-            next_id: AtomicU64::new(1),
             notices: AtomicBool::new(false),
             capabilities: Mutex::new(acp::ClientCapabilities::new()),
         }
@@ -233,7 +337,15 @@ impl Shared {
                     .embedded_context(true)
                     .image(true),
             )
-            .mcp_capabilities(acp::McpCapabilities::new().http(true));
+            .mcp_capabilities(acp::McpCapabilities::new().http(true))
+            .load_session(true)
+            .session_capabilities(
+                acp::SessionCapabilities::new()
+                    .list(acp::SessionListCapabilities::new())
+                    .delete(acp::SessionDeleteCapabilities::new())
+                    .resume(acp::SessionResumeCapabilities::new())
+                    .close(acp::SessionCloseCapabilities::new()),
+            );
         responder.respond(
             // We speak v1 only. The spec: echo the client's version if supported, else answer with ours and
             // let the client decide whether to go on.
@@ -252,14 +364,30 @@ impl Shared {
         responder: Responder<acp::NewSessionResponse>,
         cx: &ConnectionTo<Client>,
     ) -> Result<(), Error> {
-        if !req.cwd.is_absolute() {
-            return responder.respond_with_error(error(
+        // The id names the saved file too, so `session/list` and the terminal UI's `/resume` find it.
+        let id = acp::SessionId::new(SessionStore::new_id());
+        self.open(id, req.cwd, &req.mcp_servers, Open::New(responder), cx)
+    }
+
+    /// Starts session `id` in `cwd`: new, or a saved conversation picked up again.
+    fn open(
+        self: &Arc<Self>,
+        id: acp::SessionId,
+        cwd: PathBuf,
+        mcp_servers: &[acp::McpServer],
+        open: Open,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        if !cwd.is_absolute() {
+            return open.fail(error(
                 ErrorCode::INVALID_PARAMS,
-                format!("cwd must be an absolute path, got {}", req.cwd.display()),
+                format!("cwd must be an absolute path, got {}", cwd.display()),
             ));
         }
-        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let id = acp::SessionId::new(format!("{}-{n}", self.id_prefix));
+        if open.saved() {
+            // Opened again: the old one stops, the saved conversation takes over.
+            self.close(&id);
+        }
         let approver = Arc::new(ClientApprover {
             cx: cx.clone(),
             session_id: id.clone(),
@@ -273,7 +401,7 @@ impl Shared {
             terminals.clone(),
         )
         .map(|e| Arc::new(e) as Arc<dyn Editor>);
-        let (mcp_servers, skipped) = editor_mcp_servers(&req.mcp_servers);
+        let (mcp_servers, skipped) = editor_mcp_servers(mcp_servers);
         let client = ClientIo {
             approver,
             editor,
@@ -281,26 +409,65 @@ impl Shared {
         };
         let shared = Arc::clone(self);
         let factory = Arc::clone(&self.factory);
-        let cwd = req.cwd;
         let cx = cx.clone();
         // Run session/MCP startup off the JSON-RPC dispatch loop so other sessions and `session/cancel`
         // keep flowing while servers start.
         cx.clone().spawn(async move {
             let cwd_for_create = cwd.clone();
-            let created = tokio::task::spawn_blocking(move || factory.create(&cwd_for_create, client))
-                .await
-                .map_err(|e| anyhow::anyhow!("session startup task failed: {e}"))
-                .and_then(|r| r);
-            let NewSession { session, notices } = match created {
+            let saved_id = open.saved().then(|| id.0.to_string());
+            let created = tokio::task::spawn_blocking(move || {
+                let mut created = factory.create(&cwd_for_create, client)?;
+                // A saved conversation: its messages replace the new session's (empty) history.
+                let saved = match saved_id {
+                    None => None,
+                    Some(saved_id) => {
+                        let store = created.store.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "saving conversations is off ([sessions] save = false) or there is no state directory"
+                            )
+                        })?;
+                        let saved = store.load(&saved_id).map_err(|e| {
+                            anyhow::anyhow!("no saved conversation {saved_id} for this workspace ({e})")
+                        })?;
+                        created.session.restore(saved.messages, saved.marks);
+                        Some((saved.created, saved.title))
+                    }
+                };
+                anyhow::Ok((created, saved))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("session startup task failed: {e}"))
+            .and_then(|r| r);
+            let (
+                NewSession {
+                    session,
+                    notices,
+                    store,
+                    model,
+                },
+                saved,
+            ) = match created {
                 Ok(created) => created,
                 Err(e) => {
-                    return responder.respond_with_error(error(
+                    return open.fail(error(
                         ErrorCode::INTERNAL_ERROR,
                         format!("cannot start a session in {}: {e:#}", cwd.display()),
                     ));
                 }
             };
+            let updates = Updates {
+                cx: &cx,
+                session_id: &id,
+                notices: shared.notices.load(Ordering::Relaxed),
+                terminals: None,
+                diffs: None,
+            };
+            // `session/load` replays the conversation before answering.
+            if matches!(open, Open::Load(_)) {
+                replay(&session, &updates);
+            }
             let custom = session.custom_commands();
+            let (created, title) = saved.unwrap_or_else(|| (smith_core::unix_now(), String::new()));
             lock(&shared.sessions).insert(
                 id.0.clone(),
                 Arc::new(Slot {
@@ -308,15 +475,20 @@ impl Shared {
                     running: Mutex::new(None),
                     prompts: AtomicU64::new(0),
                     terminals,
+                    diffs: Diffs::default(),
+                    store,
+                    model,
+                    created,
+                    title: Mutex::new(title.clone()),
+                    closed: AtomicBool::new(false),
                 }),
             );
-            responder.respond(acp::NewSessionResponse::new(id.clone()))?;
-            let updates = Updates {
-                cx: &cx,
-                session_id: &id,
-                notices: shared.notices.load(Ordering::Relaxed),
-                terminals: None,
-            };
+            open.succeed(&id)?;
+            if !title.is_empty() {
+                updates.send(acp::SessionUpdate::SessionInfoUpdate(
+                    acp::SessionInfoUpdate::new().title(title),
+                ));
+            }
             let mut commands = vec![
                 acp::AvailableCommand::new(
                     "goal",
@@ -363,6 +535,101 @@ impl Shared {
             }
             Ok(())
         })
+    }
+
+    /// Stops session `id`, if it's open: a running prompt is cancelled and nothing is saved after.
+    fn close(&self, id: &acp::SessionId) {
+        if let Some(slot) = lock(&self.sessions).remove(&id.0) {
+            slot.closed.store(true, Ordering::Relaxed);
+            if let Some((_, token)) = lock(&slot.running).as_ref() {
+                token.cancel();
+            }
+        }
+    }
+
+    fn delete_session(
+        &self,
+        id: &acp::SessionId,
+        responder: Responder<acp::DeleteSessionResponse>,
+    ) -> Result<(), Error> {
+        let was_open = self.slot(id).is_some();
+        self.close(id);
+        let deleted = match self.factory.state_dir() {
+            Some(state) => SessionStore::delete_everywhere(&state, &id.0),
+            None => Ok(false),
+        };
+        match deleted {
+            Ok(true) => responder.respond(acp::DeleteSessionResponse::new()),
+            Ok(false) if was_open => responder.respond(acp::DeleteSessionResponse::new()),
+            Ok(false) => responder.respond_with_error(error(
+                ErrorCode::INVALID_PARAMS,
+                format!("no saved session {}", id.0),
+            )),
+            Err(e) => responder.respond_with_error(error(
+                ErrorCode::INTERNAL_ERROR,
+                format!("cannot delete session {}: {e}", id.0),
+            )),
+        }
+    }
+
+    fn list_sessions(
+        self: &Arc<Self>,
+        req: acp::ListSessionsRequest,
+        responder: Responder<acp::ListSessionsResponse>,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        let shared = Arc::clone(self);
+        // Reading every saved file is file I/O: off the dispatch loop.
+        cx.spawn(async move {
+            let listed = tokio::task::spawn_blocking(move || {
+                shared.saved_sessions(req.cwd.as_deref(), req.cursor.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| Err(error(ErrorCode::INTERNAL_ERROR, e.to_string())));
+            responder.respond_with_result(listed)
+        })
+    }
+
+    /// A page of saved conversations, newest first: of the workspace `cwd` is in, or of all of them.
+    fn saved_sessions(
+        &self,
+        cwd: Option<&Path>,
+        cursor: Option<&str>,
+    ) -> Result<acp::ListSessionsResponse, Error> {
+        if let Some(cwd) = cwd
+            && !cwd.is_absolute()
+        {
+            return Err(error(
+                ErrorCode::INVALID_PARAMS,
+                format!("cwd must be an absolute path, got {}", cwd.display()),
+            ));
+        }
+        let start = match cursor {
+            None => 0,
+            Some(c) => c
+                .parse::<usize>()
+                .map_err(|_| error(ErrorCode::INVALID_PARAMS, format!("bad cursor {c:?}")))?,
+        };
+        let Some(state) = self.factory.state_dir() else {
+            return Ok(acp::ListSessionsResponse::new(Vec::new()));
+        };
+        let root = cwd.map(|c| self.factory.workspace_root(c));
+        let all: Vec<_> = SessionStore::list_everywhere(&state)
+            .into_iter()
+            .filter(|s| root.as_ref().is_none_or(|r| &s.workspace == r))
+            .collect();
+        let page = all
+            .iter()
+            .skip(start)
+            .take(LIST_PAGE)
+            .map(|s| {
+                acp::SessionInfo::new(s.id.clone(), s.workspace.clone())
+                    .title((!s.title.is_empty()).then(|| s.title.clone()))
+                    .updated_at(iso8601(s.updated))
+            })
+            .collect();
+        let next = (start + LIST_PAGE < all.len()).then(|| (start + LIST_PAGE).to_string());
+        Ok(acp::ListSessionsResponse::new(page).next_cursor(next))
     }
 
     fn prompt(
@@ -414,6 +681,14 @@ impl Shared {
                     std::future::pending::<()>().await;
                 } => unreachable!("never completes"),
             };
+            let updates = Updates {
+                cx: &cx,
+                session_id: &req.session_id,
+                notices,
+                terminals: None,
+                diffs: None,
+            };
+            save(&slot, &req.session_id, &updates).await;
             {
                 let mut running = lock(&slot.running);
                 if running.as_ref().is_some_and(|(n, _)| *n == number) {
@@ -433,6 +708,124 @@ impl Shared {
     }
 }
 
+/// Saves the conversation after a prompt and tells the client its title and when it was last active.
+async fn save(slot: &Slot, session_id: &acp::SessionId, updates: &Updates<'_>) {
+    let Some(store) = &slot.store else {
+        return;
+    };
+    let session = slot.session.lock().await;
+    if slot.closed.load(Ordering::Relaxed) || session.messages().is_empty() {
+        return;
+    }
+    if let Err(e) = store.save(
+        &session_id.0,
+        slot.created,
+        &slot.model,
+        session.messages(),
+        session.prompt_marks(),
+    ) {
+        updates.notice(&format!(
+            "couldn't save the conversation in {}: {e}",
+            store.dir().display()
+        ));
+        return;
+    }
+    let mut info = acp::SessionInfoUpdate::new().updated_at(iso8601(smith_core::unix_now()));
+    let title = smith_core::title_of(session.messages());
+    {
+        let mut sent = lock(&slot.title);
+        if !title.is_empty() && *sent != title {
+            info = info.title(title.clone());
+            *sent = title;
+        }
+    }
+    updates.send(acp::SessionUpdate::SessionInfoUpdate(info));
+}
+
+/// Sends a loaded conversation to the client as it would have streamed: prompts, answers, tool calls and
+/// their results (without diffs: what the files were then isn't kept).
+fn replay(session: &Session, updates: &Updates<'_>) {
+    use smith_providers::{ContentBlock, Role};
+    for message in session.messages() {
+        for block in &message.content {
+            let update = match (&message.role, block) {
+                (Role::User, ContentBlock::Text { text }) => acp::SessionUpdate::UserMessageChunk(
+                    acp::ContentChunk::new(text_block(text.clone())),
+                ),
+                (Role::User, ContentBlock::Image { media_type, data }) => {
+                    acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Image(acp::ImageContent::new(
+                            data.clone(),
+                            media_type.clone(),
+                        )),
+                    ))
+                }
+                (_, ContentBlock::Text { text }) => acp::SessionUpdate::AgentMessageChunk(
+                    acp::ContentChunk::new(text_block(text.clone())),
+                ),
+                (_, ContentBlock::ToolUse { id, name, input }) => {
+                    let (title, activity, locations) = session.describe_call(name, input);
+                    acp::SessionUpdate::ToolCall(
+                        acp::ToolCall::new(id.clone(), title)
+                            .kind(tool_kind(activity))
+                            .status(acp::ToolCallStatus::Completed)
+                            .raw_input(input.clone())
+                            .locations(
+                                locations
+                                    .into_iter()
+                                    .map(acp::ToolCallLocation::new)
+                                    .collect(),
+                            ),
+                    )
+                }
+                (
+                    _,
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    },
+                ) => acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    tool_use_id.clone(),
+                    acp::ToolCallUpdateFields::new()
+                        .status(if *is_error {
+                            acp::ToolCallStatus::Failed
+                        } else {
+                            acp::ToolCallStatus::Completed
+                        })
+                        .content(vec![acp::ToolCallContent::Content(acp::Content::new(
+                            text_block(fenced(content)),
+                        ))]),
+                )),
+                _ => continue,
+            };
+            updates.send(update);
+        }
+    }
+}
+
+/// Unix seconds as an ISO 8601 UTC timestamp, `2026-12-11T17:30:00Z`.
+fn iso8601(secs: u64) -> String {
+    // Days to a civil date (Howard Hinnant's algorithm), proleptic Gregorian.
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_prompt(
     slot: &Slot,
@@ -450,6 +843,7 @@ async fn run_prompt(
         session_id,
         notices,
         terminals: Some(&slot.terminals),
+        diffs: Some(&slot.diffs),
     };
     // Built-in `/goal` and `/compact` are parsed strictly from `typed_text` (never from embedded file
     // context) and cannot be shadowed by untrusted project commands.
@@ -549,6 +943,7 @@ struct Updates<'a> {
     session_id: &'a acp::SessionId,
     notices: bool,
     terminals: Option<&'a Terminals>,
+    diffs: Option<&'a Diffs>,
 }
 
 impl Updates<'_> {
@@ -574,9 +969,11 @@ impl Updates<'_> {
                 activity,
                 locations,
                 preview,
+                change,
                 ..
             } => {
-                let mut call = acp::ToolCall::new(id, title)
+                let diff = change.map(|c| acp::Diff::new(c.path, c.new).old_text(c.old));
+                let mut call = acp::ToolCall::new(id.clone(), title)
                     .kind(tool_kind(activity))
                     .status(acp::ToolCallStatus::InProgress)
                     .raw_input(input)
@@ -586,7 +983,13 @@ impl Updates<'_> {
                             .map(acp::ToolCallLocation::new)
                             .collect(),
                     );
-                if let Some(preview) = preview {
+                if let Some(diff) = diff {
+                    // Editors draw the diff from the whole file before and after.
+                    if let Some(diffs) = self.diffs {
+                        lock(diffs).insert(id, diff.clone());
+                    }
+                    call = call.content(vec![acp::ToolCallContent::Diff(diff)]);
+                } else if let Some(preview) = preview {
                     call = call.content(vec![acp::ToolCallContent::Content(acp::Content::new(
                         text_block(fenced(&preview)),
                     ))]);
@@ -606,19 +1009,27 @@ impl Updates<'_> {
                 };
                 // A command that ran in a client terminal keeps showing it; the client already has the output.
                 let terminal = self.terminals.and_then(|t| lock(t).remove(&id));
-                let content = match terminal {
+                // The result's content replaces the call's, so a made edit shows its diff again; a failed
+                // one shows only why.
+                let diff = self
+                    .diffs
+                    .and_then(|d| lock(d).remove(&id))
+                    .filter(|_| !is_error);
+                let mut content: Vec<_> =
+                    diff.map(acp::ToolCallContent::Diff).into_iter().collect();
+                content.push(match terminal {
                     Some(terminal_id) => {
                         acp::ToolCallContent::Terminal(acp::Terminal::new(terminal_id))
                     }
                     None => acp::ToolCallContent::Content(acp::Content::new(text_block(fenced(
                         &output,
                     )))),
-                };
+                });
                 acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
                     id,
                     acp::ToolCallUpdateFields::new()
                         .status(status)
-                        .content(vec![content]),
+                        .content(content),
                 ))
             }
             AgentEvent::Notice { message } => return self.notice(&message),
@@ -659,6 +1070,17 @@ impl Updates<'_> {
                 }
                 return;
             }
+            // How full the context is, for the editor's meter: only when the window is known and the server
+            // reported the tokens.
+            AgentEvent::Usage {
+                cost_usd,
+                context_tokens,
+                context_window: Some(window),
+                ..
+            } if context_tokens > 0 => acp::SessionUpdate::UsageUpdate(
+                acp::UsageUpdate::new(context_tokens, window)
+                    .cost(cost_usd.map(|usd| acp::Cost::new(usd, "USD"))),
+            ),
             AgentEvent::TurnStarted { .. } | AgentEvent::Usage { .. } => return,
         };
         self.send(update);
@@ -989,6 +1411,14 @@ impl Approver for ClientApprover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_are_iso_8601_utc() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(iso8601(1_797_010_245), "2026-12-11T17:30:45Z");
+        assert_eq!(iso8601(4_102_444_799), "2099-12-31T23:59:59Z");
+    }
 
     #[test]
     fn fences_are_longer_than_any_backtick_run() {

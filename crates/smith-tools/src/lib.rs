@@ -35,6 +35,25 @@ pub use todo::{TODO_TOOL, Todo, TodoStatus, TodoWrite, parse_todos, todo_progres
 pub use web::{WebFetch, is_public};
 pub use workspace::{MAX_FILE_BYTES, Workspace};
 
+/// What a call would change, worked out before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    /// A unified diff, shown in approvals and with the call.
+    pub diff: String,
+    /// The whole file before and after, for frontends that draw their own diff (editors over ACP).
+    pub change: Option<FileChange>,
+}
+
+/// One file's content before and after an edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// Absolute path of the file.
+    pub path: std::path::PathBuf,
+    /// `None` for a new file.
+    pub old: Option<String>,
+    pub new: String,
+}
+
 /// Errors are returned to the model as the tool result, so their text should help it recover.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ToolError {
@@ -118,14 +137,14 @@ pub trait Tool: Send + Sync + Debug {
 
     fn call(&self, workspace: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult>;
 
-    /// What the call would change, shown before it runs (in approvals) and with it: a unified diff for the edit
-    /// tools. `None` when there is nothing to show or the input doesn't work out; the call reports the error.
-    /// Async like `call`: reading the file may go through the editor.
+    /// What the call would change, shown before it runs (in approvals) and with it: a unified diff, and the
+    /// file before and after, for the edit tools. `None` when there is nothing to show or the input doesn't
+    /// work out; the call reports the error. Async like `call`: reading the file may go through the editor.
     fn preview(
         &self,
         workspace: Arc<Workspace>,
         input: Value,
-    ) -> BoxFuture<'static, Option<String>> {
+    ) -> BoxFuture<'static, Option<Preview>> {
         let _ = (workspace, input);
         Box::pin(std::future::ready(None))
     }
@@ -177,9 +196,9 @@ pub(crate) fn parse_args<T: DeserializeOwned>(input: Value) -> Result<T, ToolErr
 
 /// Runs blocking file work off the async runtime.
 /// Runs a preview on the blocking pool, as [`blocking`] does a call.
-pub(crate) fn blocking_preview<F>(f: F) -> BoxFuture<'static, Option<String>>
+pub(crate) fn blocking_preview<F>(f: F) -> BoxFuture<'static, Option<Preview>>
 where
-    F: FnOnce() -> Option<String> + Send + 'static,
+    F: FnOnce() -> Option<Preview> + Send + 'static,
 {
     Box::pin(async move { tokio::task::spawn_blocking(f).await.ok().flatten() })
 }

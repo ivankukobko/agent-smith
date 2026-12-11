@@ -2050,6 +2050,7 @@ mod tests {
             activity: smith_core::Activity::Edit,
             locations: vec![],
             preview: Some("@@ -1 +1 @@\n-x\n+y\n".into()),
+            change: None,
         });
         app.on_event(AgentEvent::ToolResult {
             id: "t".into(),
@@ -2165,6 +2166,7 @@ mod tests {
             activity: smith_core::Activity::Read,
             locations: vec![],
             preview: None,
+            change: None,
         });
         app.on_event(AgentEvent::ToolResult {
             id: "t".into(),

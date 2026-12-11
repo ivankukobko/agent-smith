@@ -670,6 +670,7 @@ impl Session {
             activity: smith_tools::Activity::Execute,
             locations: Vec::new(),
             preview: None,
+            change: None,
         });
         if let Some(audit) = &self.audit {
             let event = AuditEvent::Decision {
@@ -1245,6 +1246,18 @@ impl Session {
         self.summarize(name, input).title
     }
 
+    /// How frontends show a call of tool `name` with `input`: its title, activity and the absolute paths it
+    /// touches (as in [`AgentEvent::ToolCall`]), say when replaying a saved conversation.
+    pub fn describe_call(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> (String, smith_tools::Activity, Vec<std::path::PathBuf>) {
+        let summary = self.summarize(name, input);
+        let locations = self.locations(&summary.paths);
+        (summary.title, summary.activity, locations)
+    }
+
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
@@ -1326,6 +1339,7 @@ impl Session {
                     activity,
                     locations,
                     preview,
+                    change,
                 } => on_event(AgentEvent::ToolCall {
                     id,
                     name,
@@ -1334,6 +1348,7 @@ impl Session {
                     activity,
                     locations,
                     preview,
+                    change,
                 }),
                 result @ AgentEvent::ToolResult { .. } => on_event(result),
                 AgentEvent::Notice { message } => on_event(AgentEvent::Notice {
@@ -1746,6 +1761,10 @@ impl Session {
                         },
                         None => None,
                     };
+                    let (preview, change) = match preview {
+                        Some(p) => (Some(p.diff), p.change),
+                        None => (None, None),
+                    };
                     on_event(AgentEvent::ToolCall {
                         id: event_id.clone(),
                         name: name.clone(),
@@ -1754,6 +1773,7 @@ impl Session {
                         activity: summary.activity,
                         locations: self.locations(&summary.paths),
                         preview: preview.clone(),
+                        change,
                     });
                     let needs_lock = self
                         .find_tool(&name)

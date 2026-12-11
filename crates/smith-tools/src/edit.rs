@@ -11,8 +11,8 @@ use serde_json::Value;
 use smith_policy::{Action, ToolKind};
 
 use crate::{
-    Activity, CallSummary, Tool, ToolError, ToolResult, Workspace, blocking, blocking_preview,
-    parse_args, schema_of, str_arg, unified_diff,
+    Activity, CallSummary, FileChange, Preview, Tool, ToolError, ToolResult, Workspace, blocking,
+    blocking_preview, parse_args, schema_of, str_arg, unified_diff,
 };
 
 /// The action of a tool that changes the file at `input.path`.
@@ -60,7 +60,7 @@ impl Tool for WriteFile {
         blocking(move || write_file(&ws, parse_args(input)?))
     }
 
-    fn preview(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, Option<String>> {
+    fn preview(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, Option<Preview>> {
         blocking_preview(move || write_preview(&ws, input))
     }
 
@@ -70,16 +70,23 @@ impl Tool for WriteFile {
     }
 }
 
-fn write_preview(ws: &Workspace, input: Value) -> Option<String> {
+fn write_preview(ws: &Workspace, input: Value) -> Option<Preview> {
     let args: WriteArgs = parse_args(input).ok()?;
     let resolved = ws.resolve_for_write(&ws.relative(&args.path).ok()?).ok()?;
-    let before = ws.read_existing(&resolved).ok()?.unwrap_or_default();
-    Some(unified_diff(
+    let before = ws.read_existing(&resolved).ok()?;
+    let diff = unified_diff(
         &Workspace::display(&resolved),
-        &before,
+        before.as_deref().unwrap_or_default(),
         &args.content,
-    ))
-    .filter(|d| !d.is_empty())
+    );
+    (!diff.is_empty()).then(|| Preview {
+        diff,
+        change: Some(FileChange {
+            path: ws.absolute(&resolved),
+            old: before,
+            new: args.content,
+        }),
+    })
 }
 
 fn write_file(ws: &Workspace, args: WriteArgs) -> ToolResult {
@@ -146,7 +153,7 @@ impl Tool for EditFile {
         blocking(move || edit_file(&ws, parse_args(input)?))
     }
 
-    fn preview(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, Option<String>> {
+    fn preview(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, Option<Preview>> {
         blocking_preview(move || edit_preview(&ws, input))
     }
 
@@ -156,13 +163,21 @@ impl Tool for EditFile {
     }
 }
 
-fn edit_preview(ws: &Workspace, input: Value) -> Option<String> {
+fn edit_preview(ws: &Workspace, input: Value) -> Option<Preview> {
     let args: EditArgs = parse_args(input).ok()?;
     let resolved = ws.resolve_for_write(&ws.relative(&args.path).ok()?).ok()?;
     let shown = Workspace::display(&resolved);
     let current = ws.read_existing(&resolved).ok()??;
     let (updated, _) = replaced(&current, args, &shown).ok()?;
-    Some(unified_diff(&shown, &current, &updated)).filter(|d| !d.is_empty())
+    let diff = unified_diff(&shown, &current, &updated);
+    (!diff.is_empty()).then(|| Preview {
+        diff,
+        change: Some(FileChange {
+            path: ws.absolute(&resolved),
+            old: Some(current),
+            new: updated,
+        }),
+    })
 }
 
 fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {

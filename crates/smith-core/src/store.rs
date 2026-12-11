@@ -42,6 +42,8 @@ pub struct SavedSession {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
+    /// The workspace it was in.
+    pub workspace: PathBuf,
     pub title: String,
     pub model: String,
     pub updated: u64,
@@ -160,6 +162,7 @@ impl SessionStore {
                 Some(SessionInfo {
                     prompts: saved.messages.iter().filter(|m| is_prompt(m)).count(),
                     id: saved.id,
+                    workspace: saved.workspace,
                     title: saved.title,
                     model: saved.model,
                     updated: saved.updated,
@@ -173,6 +176,48 @@ impl SessionStore {
     /// The newest saved conversation, if any.
     pub fn latest(&self) -> Option<SessionInfo> {
         self.list().into_iter().next()
+    }
+
+    /// Deletes the saved conversation `id`: `false` if there was none.
+    pub fn delete(&self, id: &str) -> io::Result<bool> {
+        match fs::remove_file(self.path(id)?) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The stores of every workspace with saved conversations under `state_dir`.
+    fn every(state_dir: &Path) -> Vec<Self> {
+        let Ok(entries) = fs::read_dir(state_dir.join("sessions")) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| Self {
+                dir: e.path(),
+                workspace: PathBuf::new(),
+                keep: usize::MAX,
+            })
+            .collect()
+    }
+
+    /// The saved conversations of every workspace under `state_dir`, newest first.
+    pub fn list_everywhere(state_dir: &Path) -> Vec<SessionInfo> {
+        let mut all: Vec<SessionInfo> =
+            Self::every(state_dir).iter().flat_map(Self::list).collect();
+        all.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| b.id.cmp(&a.id)));
+        all
+    }
+
+    /// Deletes the saved conversation `id`, whichever workspace it's in: `false` if there was none.
+    pub fn delete_everywhere(state_dir: &Path, id: &str) -> io::Result<bool> {
+        let mut deleted = false;
+        for store in Self::every(state_dir) {
+            deleted |= store.delete(id)?;
+        }
+        Ok(deleted)
     }
 
     fn path(&self, id: &str) -> io::Result<PathBuf> {
@@ -246,8 +291,8 @@ pub fn is_prompt(message: &Message) -> bool {
             .any(|b| matches!(b, ContentBlock::Text { .. }))
 }
 
-/// The first prompt on one line, shortened.
-fn title_of(messages: &[Message]) -> String {
+/// A conversation's title: its first prompt on one line, shortened.
+pub fn title_of(messages: &[Message]) -> String {
     let first = messages
         .iter()
         .find(|m| is_prompt(m))
@@ -320,6 +365,30 @@ mod tests {
 
         assert!(store.load("../etc/passwd").is_err());
         assert!(store.save("a/b", 1, "m", &convo("x"), &[]).is_err());
+    }
+
+    #[test]
+    fn every_workspace_can_be_listed_and_deleted_from() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let a = SessionStore::new(tmp.path(), Path::new("/a"), 10);
+        let b = SessionStore::new(tmp.path(), Path::new("/b"), 10);
+        a.save("1-a", 1, "m", &convo("in a"), &[]).expect("save");
+        b.save("2-b", 2, "m", &convo("in b"), &[]).expect("save");
+        let all = SessionStore::list_everywhere(tmp.path());
+        let found: Vec<(&str, &Path)> = all
+            .iter()
+            .map(|s| (s.id.as_str(), s.workspace.as_path()))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found.contains(&("1-a", Path::new("/a"))) && found.contains(&("2-b", Path::new("/b")))
+        );
+
+        assert!(SessionStore::delete_everywhere(tmp.path(), "2-b").expect("delete"));
+        assert!(!SessionStore::delete_everywhere(tmp.path(), "2-b").expect("again"));
+        assert!(b.list().is_empty() && a.list().len() == 1);
+        assert!(SessionStore::delete_everywhere(tmp.path(), "../x").is_err());
+        assert!(SessionStore::list_everywhere(&tmp.path().join("nothing")).is_empty());
     }
 
     #[test]
