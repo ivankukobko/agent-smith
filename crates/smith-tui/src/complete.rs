@@ -50,6 +50,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "rewind",
         "go back to before an earlier prompt: conversation, files or both",
     ),
+    (
+        "reload",
+        "load the model again in LM Studio with your context size · /reload [tokens]",
+    ),
     ("new", "start a new conversation"),
     ("clear", "clear the screen and start a new conversation"),
     (

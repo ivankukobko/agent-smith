@@ -74,6 +74,15 @@ pub trait Host: Send + Sync {
     fn fork(&self) -> Option<Arc<dyn Host>> {
         None
     }
+    /// Loads the current model again on its local server (LM Studio) with a `tokens` context, or the
+    /// configured one; returns the context it's loaded with and what to tell the user.
+    fn reload_model(
+        &self,
+        tokens: Option<u64>,
+    ) -> BoxFuture<'static, Result<(u64, String), String>> {
+        let _ = tokens;
+        Box::pin(async { Err("reloading the model isn't available here".into()) })
+    }
     /// What the local server running the current model reports, for the side panel: `None` when the model
     /// isn't on a server on this machine, an error when that server doesn't answer.
     fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
@@ -338,6 +347,8 @@ enum Job {
     Goal(smith_core::Goal, CancellationToken),
     /// `/compact`: what to keep especially.
     Compact(String, CancellationToken),
+    /// `/reload`: the context to load the model with, if given.
+    Reload(Option<u64>),
     /// Read the custom commands again (done after every job; this one does nothing else).
     Commands,
     Undo,
@@ -394,6 +405,8 @@ enum Report {
     Todos(Vec<smith_core::Todo>),
     Commands(smith_core::Commands),
     Compacted(Result<smith_core::Compacted, String>),
+    /// `/reload` is done: the context the model is loaded with and what happened.
+    Reloaded(Result<(u64, String), String>),
     /// The conversation now (when it went back), whether files went back, and what happened.
     Rewound(Result<(Option<Vec<Entry>>, bool, smith_core::Rewound), String>),
     /// A `!command` finished.
@@ -511,6 +524,16 @@ async fn worker(
                         "couldn't save the conversation: {e}"
                     )));
                 }
+            }
+            Job::Reload(tokens) => {
+                let result = match &models {
+                    Some(host) => host.reload_model(tokens).await,
+                    None => Err("reloading the model isn't available here".into()),
+                };
+                if let Ok((loaded, _)) = &result {
+                    session.set_context_window(*loaded);
+                }
+                let _ = out.send(Report::Reloaded(result));
             }
             Job::Commands => {}
             Job::Undo => {
@@ -1060,6 +1083,7 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::Submit(prompt) => chat.prompt(prompt),
         app::Action::Goal(goal) => chat.send(Job::Goal(goal, CancellationToken::new())),
         app::Action::Compact(focus) => chat.send(Job::Compact(focus, CancellationToken::new())),
+        app::Action::Reload(tokens) => chat.send(Job::Reload(tokens)),
         app::Action::Cancel => {
             if let Some(token) = &chat.cancel {
                 token.cancel();
@@ -1205,6 +1229,7 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
                 (Ok(_), None) => {}
             }
         }
+        Report::Reloaded(result) => chat.app.reloaded(result),
         Report::JobDone => chat.waiting = chat.waiting.saturating_sub(1),
     }
     None
@@ -1281,7 +1306,20 @@ where
         let control = tokio::select! {
             event = input.next(), if input_open => match event {
                 Some(Ok(Event::Key(key))) => {
-                    let action = chats[active].app.handle_key(key);
+                    let mut action = chats[active].app.handle_key(key);
+                    // Reloading the model cuts off a prompt another chat is running on it.
+                    if matches!(action, app::Action::Reload(_)) {
+                        let model = chats[active].app.status.model.clone();
+                        let other_busy = chats.iter().enumerate().any(|(i, c)| {
+                            i != active && c.app.status.model == model && (c.app.busy || c.waiting > 0)
+                        });
+                        if other_busy {
+                            chats[active].app.entries.push(Entry::Notice(
+                                "another chat is running a prompt on this model; reload when it's done".into(),
+                            ));
+                            action = app::Action::None;
+                        }
+                    }
                     let chat = &mut chats[active];
                     // The `/` popup opened: read the custom commands again (a running prompt's end does it).
                     if std::mem::take(&mut chat.app.wants_commands) && !chat.app.busy {

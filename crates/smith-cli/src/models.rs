@@ -283,6 +283,134 @@ pub(crate) fn context_probe(
     })
 }
 
+/// How long loading a model may take.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Loads model `id` (`provider/model`) again on its LM Studio (0.4 or later, through `/api/v1`) with a
+/// `tokens` context, or the configured `context_window`: unloads its loaded instances first, so two copies
+/// never take memory at once. Returns the context it's loaded with and what to tell the user.
+pub(crate) async fn reload_model(
+    config: &Config,
+    id: &str,
+    tokens: Option<u64>,
+) -> Result<(u64, String), String> {
+    let (provider_name, model) = id
+        .split_once('/')
+        .ok_or_else(|| format!("{id} isn't <provider>/<model>"))?;
+    let provider = config
+        .providers
+        .get(provider_name)
+        .ok_or_else(|| format!("provider {provider_name} isn't configured"))?;
+    let base = provider
+        .base_url
+        .as_deref()
+        .filter(|u| provider.kind == ProviderKind::OpenaiCompatible && is_loopback(u))
+        .ok_or_else(|| {
+            format!("{id} isn't on a model server on this machine, so there's nothing to reload")
+        })?;
+    let tokens = tokens
+        .or_else(|| provider.models.get(model).and_then(|m| m.context_window))
+        .ok_or_else(|| {
+            format!(
+                "how large a context? /reload <tokens>, or set context_window for {model} under \
+                 [providers.{provider_name}.models] in the config"
+            )
+        })?;
+    let base = base.trim_end_matches('/');
+    let origin = base.strip_suffix("/v1").unwrap_or(base);
+    let client = reqwest::Client::builder()
+        .timeout(LOAD_TIMEOUT)
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let key = provider
+        .api_key
+        .as_ref()
+        .and_then(|k| k.resolve().ok())
+        .map(|s| s.expose().to_owned());
+    let send = |request: reqwest::RequestBuilder| {
+        let request = match &key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        };
+        async move {
+            let response = request.send().await.map_err(|e| e.to_string())?;
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            if status.is_success() {
+                Ok(serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
+            } else {
+                Err(format!("{status}: {}", body.trim()))
+            }
+        }
+    };
+    let listing = send(client.get(format!("{origin}/api/v1/models")))
+        .await
+        .map_err(|e| {
+            format!("{origin} didn't answer as LM Studio 0.4 or later ({e}); reloading needs its /api/v1 API")
+        })?;
+    let entry = listing["models"]
+        .as_array()
+        .and_then(|list| list.iter().find(|m| m["key"].as_str() == Some(model)))
+        .ok_or_else(|| format!("LM Studio at {origin} doesn't have {model}"))?;
+    let instances: Vec<(String, Option<u64>)> = entry["loaded_instances"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|i| {
+                    Some((
+                        i["id"].as_str()?.to_owned(),
+                        i["config"]["context_length"].as_u64(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let [(_, Some(loaded))] = instances.as_slice()
+        && *loaded == tokens
+    {
+        return Ok((
+            tokens,
+            format!("LM Studio already has {model} loaded with a {tokens} token context"),
+        ));
+    }
+    for (instance, _) in &instances {
+        send(
+            client
+                .post(format!("{origin}/api/v1/models/unload"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::json!({"instance_id": instance}).to_string()),
+        )
+        .await
+        .map_err(|e| format!("LM Studio couldn't unload {instance}: {e}"))?;
+    }
+    let loaded = send(
+        client
+            .post(format!("{origin}/api/v1/models/load"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::json!({"model": model, "context_length": tokens, "echo_load_config": true}).to_string()),
+    )
+    .await
+    .map_err(|e| {
+        let unloaded = if instances.is_empty() { "" } else { "unloaded it, but " };
+        format!(
+            "LM Studio {unloaded}couldn't load {model} with a {tokens} token context: {e}. The next prompt loads \
+             it with LM Studio's own settings"
+        )
+    })?;
+    let context = loaded["load_config"]["context_length"]
+        .as_u64()
+        .unwrap_or(tokens);
+    let seconds = loaded["load_time_seconds"]
+        .as_f64()
+        .map(|s| format!(" in {s:.1} s"))
+        .unwrap_or_default();
+    Ok((
+        context,
+        format!("LM Studio loaded {model} with a {context} token context{seconds}"),
+    ))
+}
+
 /// What the local server behind model `id` (`provider/model`) reports: `None` when that provider isn't an
 /// OpenAI-compatible server on this machine (only loopback addresses are asked).
 pub(crate) async fn server_status(config: &Config, id: &str) -> Option<Result<Server, String>> {
@@ -695,6 +823,15 @@ impl smith_tui::Host for Switcher {
         Box::pin(async move { server_status(&config, &id).await })
     }
 
+    fn reload_model(
+        &self,
+        tokens: Option<u64>,
+    ) -> BoxFuture<'static, Result<(u64, String), String>> {
+        let config = lock(&self.config).clone();
+        let id = lock(&self.model).clone();
+        Box::pin(async move { reload_model(&config, &id, tokens).await })
+    }
+
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {
         *lock(&self.mode) = mode;
         let model = lock(&self.model).clone();
@@ -842,6 +979,90 @@ mod tests {
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn reload_unloads_then_loads_with_the_configured_context() {
+        use smith_testkit::{FakeServer, Reply};
+        let listing = |context: u64| {
+            serde_json::json!({"models": [
+                {"key": "gemma", "loaded_instances": [{"id": "gemma", "config": {"context_length": context}}]},
+            ]})
+            .to_string()
+        };
+        let lm = FakeServer::start(vec![
+            Reply::status(200, &listing(8192)),
+            Reply::status(200, r#"{"instance_id": "gemma"}"#),
+            Reply::status(
+                200,
+                r#"{"type": "llm", "instance_id": "gemma", "load_time_seconds": 3.24, "status": "loaded",
+                    "load_config": {"context_length": 16384}}"#,
+            ),
+            Reply::status(200, &listing(16384)),
+        ])
+        .await
+        .expect("server");
+        let mut config = local(&lm.url);
+        let lm_provider = config.providers.get_mut("lm").expect("lm");
+        lm_provider.models.insert(
+            "gemma".into(),
+            smith_config::ModelInfo {
+                context_window: Some(16384),
+                ..Default::default()
+            },
+        );
+
+        let (tokens, message) = reload_model(&config, "lm/gemma", None)
+            .await
+            .expect("reloaded");
+        assert_eq!(tokens, 16384);
+        assert_eq!(
+            message,
+            "LM Studio loaded gemma with a 16384 token context in 3.2 s"
+        );
+        let requests = lm.requests();
+        let calls: Vec<(&str, &str)> = requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("GET", "/api/v1/models"),
+                ("POST", "/api/v1/models/unload"),
+                ("POST", "/api/v1/models/load")
+            ]
+        );
+        assert_eq!(
+            requests[1].json(),
+            serde_json::json!({"instance_id": "gemma"})
+        );
+        assert_eq!(
+            requests[2].json(),
+            serde_json::json!({"model": "gemma", "context_length": 16384, "echo_load_config": true})
+        );
+
+        let (_, again) = reload_model(&config, "lm/gemma", None)
+            .await
+            .expect("nothing to do");
+        assert_eq!(
+            again,
+            "LM Studio already has gemma loaded with a 16384 token context"
+        );
+        assert_eq!(lm.requests().len(), 4, "no unload or load");
+
+        let unset = local(&lm.url);
+        assert!(
+            reload_model(&unset, "lm/gemma", None)
+                .await
+                .is_err_and(|e| e.contains("/reload <tokens>"))
+        );
+        let remote = local("https://api.example.com");
+        assert!(
+            reload_model(&remote, "lm/gemma", Some(8192))
+                .await
+                .is_err_and(|e| e.contains("on this machine"))
+        );
     }
 
     #[tokio::test]

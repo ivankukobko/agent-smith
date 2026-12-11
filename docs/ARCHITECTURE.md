@@ -259,7 +259,9 @@ Rules that hold the shape together:
   17. *(done)* Loaded context: `smith_core::ContextProbe`, implemented by the CLI for OpenAI-compatible servers
       on loopback (the side panel's `server_status`). Before each prompt the session asks what context the
       model is loaded with and uses it as the window (resizing the budget, keeping the bytes-per-token estimate),
-      with a notice comparing it with the configured `context_window`.
+      with a notice comparing it with the configured `context_window`. `/reload [tokens]` (`Host::reload_model`) loads the model
+      again through LM Studio's `/api/v1/models/unload` and `/load` (unload first, so two copies never share
+      memory) and sets the session's window to the loaded `context_length`.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, signing + notarization of releases.
 

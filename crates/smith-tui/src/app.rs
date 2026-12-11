@@ -165,6 +165,8 @@ pub enum Action {
     Goal(smith_core::Goal),
     /// `/compact`: what to keep especially.
     Compact(String),
+    /// `/reload`: load the model again on its local server, with this context or the configured one.
+    Reload(Option<u64>),
     /// List the prompts to rewind to.
     RewindPoints,
     /// Go back to before prompt `index`: the conversation, the files, or both.
@@ -290,7 +292,7 @@ quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Op
 earlier prompts\n\
 Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
 in your shell and shows the model its output\n\
-/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /goal <goal> [--until \"<command>\"] keeps working until it's met · /compact [what to keep] replaces the conversation with a summary · /new (or /clear) starts \
+/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /goal <goal> [--until \"<command>\"] keeps working until it's met · /compact [what to keep] replaces the conversation with a summary · /reload [tokens] loads the model again in LM Studio with that context (default: context_window) · /new (or /clear) starts \
 a new conversation · /resume picks up a saved one\n\
 Ctrl+N opens another chat on this workspace · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
 · /help · /quit";
@@ -792,6 +794,25 @@ impl App {
                     ));
                     Action::Compact(arg.to_owned())
                 }
+                "reload" if self.busy => {
+                    self.entries.push(Entry::Notice(
+                        "wait for the prompt to finish: reloading the model would cut it off"
+                            .into(),
+                    ));
+                    Action::None
+                }
+                "reload" => match context_tokens(arg) {
+                    Ok(tokens) => {
+                        self.entries.push(Entry::Notice(
+                            "reloading the model… (this can take a minute)".into(),
+                        ));
+                        Action::Reload(tokens)
+                    }
+                    Err(e) => {
+                        self.entries.push(Entry::Notice(e));
+                        Action::None
+                    }
+                },
                 "effort" if arg.is_empty() => {
                     self.open_effort();
                     Action::None
@@ -1417,6 +1438,21 @@ impl App {
         ));
     }
 
+    /// `/reload` is done: the model is loaded with a `tokens` context, or it failed.
+    pub fn reloaded(&mut self, result: Result<(u64, String), String>) {
+        match result {
+            Ok((tokens, message)) => {
+                if let Some((_, window)) = &mut self.status.context {
+                    *window = Some(tokens);
+                }
+                self.entries.push(Entry::Notice(message));
+            }
+            Err(e) => self
+                .entries
+                .push(Entry::Notice(format!("couldn't reload the model: {e}"))),
+        }
+    }
+
     /// `/compact` is done: the model now sees only the summary.
     pub fn compacted(&mut self, result: Result<smith_core::Compacted, String>) {
         self.busy = false;
@@ -1550,8 +1586,37 @@ pub(crate) fn preview_of(output: &str) -> String {
     preview.join("\n")
 }
 
+/// The context size given to `/reload`: none, a number of tokens, or thousands of them (`16k` is 16384).
+fn context_tokens(arg: &str) -> Result<Option<u64>, String> {
+    let arg = arg.trim().to_ascii_lowercase();
+    if arg.is_empty() {
+        return Ok(None);
+    }
+    let (digits, scale) = match arg.strip_suffix('k') {
+        Some(d) => (d, 1024),
+        None => (arg.as_str(), 1),
+    };
+    match digits.trim().parse::<u64>() {
+        Ok(n) if n > 0 && n * scale >= 512 => Ok(Some(n * scale)),
+        _ => Err(format!(
+            "/reload takes a context size in tokens, like /reload 16384 or /reload 16k (not {arg:?})"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reload_takes_a_context_size() {
+        assert_eq!(context_tokens(""), Ok(None));
+        assert_eq!(context_tokens("16384"), Ok(Some(16384)));
+        assert_eq!(context_tokens("16K"), Ok(Some(16384)));
+        assert!(context_tokens("lots").is_err());
+        assert!(context_tokens("0").is_err());
+        assert!(context_tokens("16").is_err(), "too small to be a context");
+    }
+
     use super::*;
     use serde_json::json;
 

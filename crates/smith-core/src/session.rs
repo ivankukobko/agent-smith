@@ -332,6 +332,15 @@ impl Session {
         self.context_probe = Some((probe, configured));
     }
 
+    /// Uses `tokens` as the context window from now on (the model was just loaded with it).
+    pub fn set_context_window(&mut self, tokens: u64) {
+        self.config.context_window = Some(tokens);
+        self.budget = Some(match &self.budget {
+            Some(b) => b.resized(tokens, self.config.max_output_tokens),
+            None => ContextBudget::new(tokens, self.config.max_output_tokens),
+        });
+    }
+
     /// See [`Session::set_context_probe`].
     #[must_use]
     pub fn with_context_probe(

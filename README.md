@@ -92,7 +92,9 @@ Ollama does not reject an oversized prompt, it silently drops the start of the c
 For a server on this machine (LM Studio, Ollama, llama.cpp), agent-smith asks before each prompt what context the
 model is actually loaded with and uses that, whatever the config says, with a notice when the two differ. This
 matters because a server can reload a model with another context after an idle unload. With LM Studio the notice
-says how to load the model again with your configured size.
+says how to load the model again with your configured size, or type `/reload` in the terminal UI: it unloads the
+model and loads it again with the model's `context_window` (or `/reload 32768`, `/reload 32k`). That needs LM
+Studio 0.4 or later. It waits while a prompt is running on that model, since reloading would cut the prompt off.
 
 `smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
 `3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C). With `--goal` (and optionally
