@@ -3,10 +3,12 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
+license = "MIT"
+repository = "https://github.com/ivankukobko/agent-smith"
 
 [workspace.dependencies]
 # Canonical paths without the `\\?\` prefix on Windows, which editors and users can't use.
@@ -72,3 +74,7 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# What `dist` builds release archives with (see dist-workspace.toml).
+[profile.dist]
+inherits = "release"

@@ -44,3 +44,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7  # v6.1+ handles SHA-256 repositories
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # The release workflow only runs on tags, so check here that it matches dist-workspace.toml and that the
+  # release plan works (nothing is built or published).
+  release-plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dist
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+      - run: dist generate --check
+      - run: dist plan

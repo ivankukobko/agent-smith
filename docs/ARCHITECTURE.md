@@ -253,8 +253,11 @@ Rules that hold the shape together:
       5 MiB cap, htmd for HTML → Markdown (skipping scripts, navigation, footers, forms), and pages of 40 000
       characters through `start`. Its `Action` carries the host; `Policy::authorize` checks `policy.web`
       (deny, then the read-only floor, then allow) before the `Network` kind's "always ask".
+  16. *(done)* Installers: `dist` builds release archives for macOS, Linux (musl) and Windows on a version tag,
+      with shell and PowerShell installers, checksums and GitHub attestations ([RELEASING.md](RELEASING.md)).
+      Signing, notarization and a Homebrew tap wait for the maintainer's accounts.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
-  eval harness, `dist` releases with signing + notarization.
+  eval harness, signing + notarization of releases.
 
 ## Limits
 

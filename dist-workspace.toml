@@ -1,12 +1,16 @@
-# Release configuration for `dist` (cargo-dist). Not active yet:
-# run `dist init` / `dist generate` to create .github/workflows/release.yml, then add signing and
-# notarization secrets (see docs/adr/0003-native-binary-docker-for-dev-and-sandbox.md).
+# Release configuration for `dist` (cargo-dist). Pushing a tag like `v0.1.0` (matching the workspace version)
+# runs .github/workflows/release.yml, which builds the targets below and publishes a GitHub Release with
+# archives, SHA-256 checksums, GitHub build attestations and the shell and PowerShell installers.
+# After changing this file, run `dist generate` to update the workflow (CI checks that it's current).
+# Not set up yet (each needs an account or secret): macOS signing and notarization, Windows Authenticode, a
+# Homebrew tap; see docs/RELEASING.md.
 [workspace]
 members = ["cargo:."]
 
 [dist]
+cargo-dist-version = "0.34.0"
 ci = "github"
-installers = ["shell", "powershell", "homebrew"]
+installers = ["shell", "powershell"]
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -14,5 +18,13 @@ targets = [
   "x86_64-unknown-linux-musl",
   "x86_64-pc-windows-msvc",
 ]
-install-path = "CARGO_HOME"
+# Where the installers put `smith`: $XDG_BIN_HOME, else ~/.local/bin (Windows: %USERPROFILE%\.local\bin).
+install-path = ["$XDG_BIN_HOME/", "~/.local/bin"]
+install-updater = false
 github-attestations = true
+# Pull requests only plan the release; nothing is built or published until a tag is pushed.
+pr-run-mode = "plan"
+# Native ARM runners for ARM Linux (no cross-compiling). Windows builds link the C runtime statically
+# (dist's default), so no Visual C++ redistributable is needed.
+[dist.github-custom-runners]
+aarch64-unknown-linux-musl = "ubuntu-24.04-arm"

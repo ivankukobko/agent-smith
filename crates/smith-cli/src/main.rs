@@ -78,8 +78,6 @@ enum Command {
     /// The editor starts this process and talks JSON-RPC over stdin/stdout. Each editor session loads config
     /// for its own directory.
     Acp,
-    /// Undo the agent's file changes from the latest prompt that changed files, restoring the files as they were
-    /// before it. Run again to go further back. Changes you made to those files since are overwritten.
     /// Show the audit log: the tool calls agents made in this workspace and what was decided.
     Audit {
         /// How many of the latest entries to show.
@@ -89,6 +87,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Undo the agent's file changes from the latest prompt that changed files, restoring the files as they were
+    /// before it. Run again to go further back. Changes you made to those files since are overwritten.
     Undo {
         /// List the checkpoints instead, newest first.
         #[arg(long)]

@@ -22,7 +22,33 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 
 ## Quick start
 
-There are no release binaries yet. Until there are, run `smith` from a Docker image. You need only Docker:
+Install the latest release, a single binary with no runtime dependencies, into `~/.local/bin`
+(or `$XDG_BIN_HOME`). On macOS and Linux:
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ivankukobko/agent-smith/releases/latest/download/smith-cli-installer.sh | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/ivankukobko/agent-smith/releases/latest/download/smith-cli-installer.ps1 | iex"
+```
+
+Builds: macOS (Apple silicon and Intel), Linux (x86_64 and ARM64, static musl) and Windows (x86_64). Each
+release lists SHA-256 checksums, and GitHub attests how each archive was built: check one with
+`gh attestation verify smith-cli-<target>.tar.xz --repo ivankukobko/agent-smith`. To install by hand, unpack an
+archive from the [releases page](https://github.com/ivankukobko/agent-smith/releases) and put `smith` on your
+`PATH`. The macOS binaries aren't notarized yet: the installer's download isn't quarantined, but one downloaded
+in a browser is, and needs `xattr -d com.apple.quarantine smith` before macOS will run it.
+
+From source, with Rust 1.88 or newer:
+
+```bash
+cargo install --locked --git https://github.com/ivankukobko/agent-smith smith-cli
+```
+
+**In Docker**, with nothing else installed:
 
 ```bash
 scripts/install-dev.sh
@@ -518,5 +544,4 @@ provider adapters against a fake HTTP server (`smith-testkit`) replaying SSE in 
 
 ## License
 
-Not chosen yet. `MIT OR Apache-2.0` (the Rust ecosystem norm, and compatible with reusing code from
-`openai/codex`, which is Apache-2.0) is the suggested default.
+[MIT](LICENSE).
