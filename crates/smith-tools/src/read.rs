@@ -12,6 +12,7 @@ use crate::{
 };
 
 const DEFAULT_LIMIT: usize = 2000;
+const MAX_LIMIT: usize = 4000;
 const MAX_LINE_CHARS: usize = 2000;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -72,9 +73,9 @@ impl Tool for ReadFile {
 fn read_file(ws: &Workspace, args: Args) -> ToolResult {
     let rel = ws.relative(&args.path)?;
     let text = ws.read_current(&rel)?;
-    ws.note_seen(&rel, &text);
     let total = text.lines().count();
     if total == 0 {
+        ws.note_seen(&rel, &text);
         return Ok(format!("({} is empty)", Workspace::display(&rel)));
     }
     let start = args.offset.unwrap_or(1).max(1);
@@ -83,7 +84,8 @@ fn read_file(ws: &Workspace, args: Args) -> ToolResult {
             "offset {start} is past the end of the file ({total} lines)"
         )));
     }
-    let limit = args.limit.unwrap_or(DEFAULT_LIMIT).max(1);
+    ws.note_seen(&rel, &text);
+    let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let mut out = String::new();
     for (i, line) in text.lines().enumerate().skip(start - 1).take(limit) {
         out.push_str(&format!(

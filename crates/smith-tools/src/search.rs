@@ -210,10 +210,16 @@ fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
         .clamp(1, MAX_GREP_RESULTS);
 
     // A single file is allowed as `path`.
+    let mut single_file = false;
     let files = match args.path.as_deref().map(|p| ws.relative(p)).transpose()? {
         Some(rel) if ws.is_file(&rel) => {
             ws.check_read(&rel)?;
-            vec![rel]
+            single_file = true;
+            if filter.as_ref().is_some_and(|p| !p.matches(&rel)) {
+                Vec::new()
+            } else {
+                vec![rel]
+            }
         }
         _ => candidate_files(ws, args.path.as_deref(), filter.as_ref())?,
     };
@@ -222,9 +228,12 @@ fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
     let mut out = Vec::new();
     let mut more = false;
     'files: for rel in &files {
-        // Unreadable, binary and oversized files are skipped silently: grep is best-effort over a tree.
-        let Ok(text) = ws.read_text(rel) else {
-            continue;
+        // Unreadable, binary and oversized files are skipped silently over a tree, but explicit single-file
+        // `read_deny` errors (including symlinks pointing at denied files) must be reported.
+        let text = match ws.read_text(rel) {
+            Ok(text) => text,
+            Err(e @ ToolError::Denied(_)) if single_file => return Err(e),
+            Err(_) => continue,
         };
         let shown = Workspace::display(rel);
         for (i, line) in text.lines().enumerate() {

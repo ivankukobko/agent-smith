@@ -341,26 +341,36 @@ if you still want the page."
         }
         body.extend_from_slice(&chunk);
     }
-    let raw = String::from_utf8_lossy(&body);
-    let is_html = mime.contains("html") || (mime.is_empty() && raw.trim_start().starts_with('<'));
-    let title = if is_html { html_title(&raw) } else { None };
-    let text = if is_html {
-        htmd::HtmlToMarkdown::builder()
-            .options(htmd::options::Options {
-                bullet_list_marker: htmd::options::BulletListMarker::Dash,
-                ul_bullet_spacing: 1,
-                ol_number_spacing: 1,
-                pad_table_cells: false,
-                ..Default::default()
-            })
-            .skip_tags(SKIP_TAGS.to_vec())
-            .build()
-            .convert(&raw)
-            .map_err(|e| ToolError::Io(format!("reading the page: {e}")))?
-    } else {
-        raw.into_owned()
-    };
-    let text = tidy(&text);
+    let mime_for_parse = mime.clone();
+    let (title, text) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || -> Result<(Option<String>, String), ToolError> {
+            let raw = String::from_utf8_lossy(&body);
+            let is_html = mime_for_parse.contains("html")
+                || (mime_for_parse.is_empty() && raw.trim_start().starts_with('<'));
+            let title = if is_html { html_title(&raw) } else { None };
+            let text = if is_html {
+                htmd::HtmlToMarkdown::builder()
+                    .options(htmd::options::Options {
+                        bullet_list_marker: htmd::options::BulletListMarker::Dash,
+                        ul_bullet_spacing: 1,
+                        ol_number_spacing: 1,
+                        pad_table_cells: false,
+                        ..Default::default()
+                    })
+                    .skip_tags(SKIP_TAGS.to_vec())
+                    .build()
+                    .convert(&raw)
+                    .map_err(|e| ToolError::Io(format!("reading the page: {e}")))?
+            } else {
+                raw.into_owned()
+            };
+            Ok((title, tidy(&text)))
+        }),
+    )
+    .await
+    .map_err(|_| ToolError::Io(format!("parsing {final_url} timed out")))?
+    .map_err(|e| ToolError::Io(format!("parsing {final_url}: {e}")))??;
     Ok(page(
         &final_url,
         status,

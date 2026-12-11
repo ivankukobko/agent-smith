@@ -88,12 +88,15 @@ fn write_file(ws: &Workspace, args: WriteArgs) -> ToolResult {
     let before = ws.read_existing(&resolved)?;
     if let Some(current) = &before {
         ws.check_fresh(&resolved, current)?;
+        if current == &args.content {
+            let lines = args.content.lines().count();
+            return Ok(format!("{shown} is unchanged ({lines} lines)."));
+        }
     }
     ws.write_text(&resolved, &args.content)?;
     let lines = args.content.lines().count();
     Ok(match before {
         None => format!("Created {shown} ({lines} lines)."),
-        Some(old) if old == args.content => format!("{shown} is unchanged ({lines} lines)."),
         Some(old) => format!(
             "Wrote {shown} ({lines} lines, was {}).",
             old.lines().count()
@@ -194,12 +197,17 @@ fn replaced(current: &str, args: EditArgs, shown: &str) -> Result<(String, Vec<u
             "old_string and new_string are the same; nothing to change".into(),
         ));
     }
-    // read_file shows lines without their `\r`; match CRLF files the way the model saw them.
-    let (old, new) = if !current.contains(&args.old_string) && current.contains("\r\n") {
-        (
-            args.old_string.replace('\n', "\r\n"),
-            args.new_string.replace('\n', "\r\n"),
-        )
+    // read_file shows lines without their `\r`; match CRLF files the way the model saw them,
+    // normalizing `\r\n` first so we never produce `\r\r\n` or mixed LF/CRLF endings.
+    let to_crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+    let (old, new) = if current.contains("\r\n") {
+        let old = if current.contains(&args.old_string) {
+            args.old_string
+        } else {
+            to_crlf(&args.old_string)
+        };
+        let new = to_crlf(&args.new_string);
+        (old, new)
     } else {
         (args.old_string, args.new_string)
     };

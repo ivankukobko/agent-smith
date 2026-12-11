@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cap_std::fs::Dir;
 use smith_policy::PathGuard;
@@ -234,6 +235,13 @@ impl Workspace {
             let mut base = if existing.as_os_str().is_empty() {
                 PathBuf::new()
             } else {
+                let meta = self.dir.metadata(existing).map_err(io_err)?;
+                if !meta.is_dir() {
+                    return Err(ToolError::InvalidInput(format!(
+                        "{} is not a directory",
+                        Self::display(existing)
+                    )));
+                }
                 self.dir.canonicalize(existing).map_err(io_err)?
             };
             base.extend(rest.iter().rev());
@@ -277,15 +285,11 @@ impl Workspace {
     /// The text the model should see for `rel`: the editor's (unsaved changes included) when it reads files,
     /// else the file's. All of [`Workspace::read_text`]'s checks apply either way.
     pub fn read_current(&self, rel: &Path) -> Result<String, ToolError> {
-        let text = self.read_text(rel)?;
         let Some((editor, handle)) = self.editor.as_ref().filter(|(e, _)| e.reads()) else {
-            return Ok(text);
+            return self.read_text(rel);
         };
         let shown = Self::display(rel);
-        let resolved = self
-            .dir
-            .canonicalize(rel)
-            .map_err(|e| io_error(&shown, e))?;
+        let resolved = self.resolve_readable_file(rel)?;
         let text = Self::wait(handle, editor.read_text(self.absolute(&resolved)))
             .map_err(|e| ToolError::Io(format!("{shown}: the editor could not read it: {e}")))?;
         if text.len() as u64 > MAX_FILE_BYTES {
@@ -359,6 +363,16 @@ impl Workspace {
 
     /// Puts back a file's original bytes (undo). Not recorded in a checkpoint.
     pub(crate) fn restore(&self, rel: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+        if self
+            .dir
+            .symlink_metadata(rel)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(ToolError::Denied(format!(
+                "{} is a symlink; refusing to overwrite it during undo",
+                Self::display(rel)
+            )));
+        }
         let resolved = self.resolve_for_write(rel)?;
         self.write_atomic(&resolved, bytes)?;
         lock(&self.seen).remove(&resolved);
@@ -367,6 +381,16 @@ impl Workspace {
 
     /// Deletes a file the agent created (undo). Returns whether it existed.
     pub(crate) fn remove_file(&self, rel: &Path) -> Result<bool, ToolError> {
+        if self
+            .dir
+            .symlink_metadata(rel)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(ToolError::Denied(format!(
+                "{} is a symlink; refusing to remove it during undo",
+                Self::display(rel)
+            )));
+        }
         let resolved = self.resolve_for_write(rel)?;
         lock(&self.seen).remove(&resolved);
         match self.dir.remove_file(&resolved) {
@@ -403,15 +427,29 @@ impl Workspace {
             self.dir.create_dir_all(parent).map_err(io_err)?;
         }
         let name = resolved.file_name().unwrap_or_default().to_string_lossy();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let tmp = parent.join(format!(
-            ".{name}.smith-{}-{}.tmp",
+            ".{name}.smith-{}-{}-{nanos:x}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let permissions = self.dir.metadata(resolved).ok().map(|m| m.permissions());
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if permissions.is_some() {
+            use cap_std::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
         let written = self
             .dir
-            .write(&tmp, bytes)
+            .open_with(&tmp, &opts)
+            .and_then(|mut file| {
+                file.write_all(bytes)?;
+                file.flush()
+            })
             .and_then(|()| match permissions {
                 Some(p) => self.dir.set_permissions(&tmp, p),
                 None => Ok(()),
@@ -429,10 +467,8 @@ impl Workspace {
         self.dir.metadata(rel).is_ok_and(|m| m.is_file())
     }
 
-    /// Reads a text file. Refuses denied paths (checked on the path as given *and* on the symlink-resolved
-    /// path, so `notes.txt -> .env` is denied too), anything but regular files (a FIFO would block),
-    /// oversized and binary files.
-    pub fn read_text(&self, rel: &Path) -> Result<String, ToolError> {
+    /// Checks `read_deny` on `rel` and its symlink-resolved target, and ensures it is a regular file.
+    fn resolve_readable_file(&self, rel: &Path) -> Result<PathBuf, ToolError> {
         self.check_read(rel)?;
         let shown = Self::display(rel);
         let io_err = |e: io::Error| match e.kind() {
@@ -462,6 +498,19 @@ impl Workspace {
                 "{shown} is not a regular file"
             )));
         }
+        Ok(resolved)
+    }
+
+    /// Reads a text file. Refuses denied paths (checked on the path as given *and* on the symlink-resolved
+    /// path, so `notes.txt -> .env` is denied too), anything but regular files (a FIFO would block),
+    /// oversized and binary files.
+    pub fn read_text(&self, rel: &Path) -> Result<String, ToolError> {
+        let shown = Self::display(rel);
+        let io_err = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => ToolError::NotFound(shown.clone()),
+            _ => io_error(&shown, e),
+        };
+        let resolved = self.resolve_readable_file(rel)?;
         // Opening the resolved path reads exactly what was checked, unless the tree changes in between;
         // cap-std still keeps that inside the workspace.
         let file = self.dir.open(&resolved).map_err(io_err)?;
@@ -478,9 +527,14 @@ impl Workspace {
             )));
         }
         let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.take(MAX_FILE_BYTES)
+        file.take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(io_err)?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(ToolError::InvalidInput(format!(
+                "{shown} grew past {MAX_FILE_BYTES} bytes while reading; files over {MAX_FILE_BYTES} bytes are not read"
+            )));
+        }
         if is_binary(&bytes) {
             return Err(ToolError::InvalidInput(format!(
                 "{shown} looks like a binary file"
@@ -492,24 +546,37 @@ impl Workspace {
     /// A directory to walk, checked to be inside the workspace after resolving symlinks.
     pub fn walk_base(&self, rel: &Path) -> Result<PathBuf, ToolError> {
         let shown = Self::display(rel);
+        self.check_read(rel)?;
+        if rel.components().any(|c| c.as_os_str() == ".git") {
+            return Err(ToolError::Denied(format!(
+                "{shown} is inside .git, which search tools skip"
+            )));
+        }
         let abs = dunce::canonicalize(self.absolute(rel)).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => ToolError::NotFound(shown.clone()),
             _ => ToolError::Io(format!("{shown}: {e}")),
         })?;
-        if !abs.starts_with(&self.root) {
+        let Ok(canon_rel) = abs.strip_prefix(&self.root) else {
             return Err(outside(&shown));
+        };
+        self.check_read(canon_rel)?;
+        if canon_rel.components().any(|c| c.as_os_str() == ".git") {
+            return Err(ToolError::Denied(format!(
+                "{shown} resolves into .git, which search tools skip"
+            )));
         }
         Ok(abs)
     }
 
-    /// Walks files under `base` (absolute, from [`Workspace::walk_base`]) honouring .gitignore, skipping `.git`
-    /// and symlinks. Returns sorted relative paths.
+    /// Walks files under `base` (absolute, from [`Workspace::walk_base`]) honouring .gitignore, skipping `.git`,
+    /// `read_deny` entries and symlinks. Returns sorted relative paths.
     pub fn walk_files(&self, base: &Path) -> Vec<PathBuf> {
+        let guard = self.guard.clone();
         let mut files: Vec<PathBuf> = ignore::WalkBuilder::new(base)
             .hidden(false)
             .follow_links(false)
             .require_git(false)
-            .filter_entry(|e| e.file_name() != ".git")
+            .filter_entry(move |e| e.file_name() != ".git" && !guard.is_read_denied(e.path()))
             .build()
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))

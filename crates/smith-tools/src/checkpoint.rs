@@ -6,8 +6,8 @@
 //! by creation time. Nothing here depends on git.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -145,6 +145,11 @@ impl CheckpointStore {
             let rel = workspace.relative(&entry.path)?;
             match &entry.blob {
                 Some(blob) => {
+                    if !is_valid_blob_name(blob) {
+                        return Err(ToolError::Denied(format!(
+                            "checkpoint {id}: invalid blob name {blob:?}"
+                        )));
+                    }
                     let bytes = fs::read(dir.join(blob)).map_err(|e| {
                         ToolError::Io(format!("checkpoint {id}: reading {blob}: {e}"))
                     })?;
@@ -212,6 +217,7 @@ impl Recorder {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     fs::set_permissions(&self.store.dir, fs::Permissions::from_mode(0o700))?;
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
                 }
                 self.dir = Some(dir.clone());
                 dir
@@ -228,7 +234,7 @@ impl Recorder {
         let blob = match original {
             Some(bytes) => {
                 let name = format!("blob-{}", manifest.files.len());
-                fs::write(dir.join(&name), bytes)?;
+                write_private(&dir.join(&name), bytes)?;
                 Some(name)
             }
             None => None,
@@ -237,27 +243,60 @@ impl Recorder {
             path: Workspace::display(rel),
             blob,
         });
-        write_manifest(&dir, manifest)?;
+        if let Err(e) = write_manifest(&dir, manifest) {
+            manifest.files.pop();
+            return Err(e);
+        }
         self.recorded.insert(rel.to_owned());
         Ok(())
     }
 }
 
-fn write_manifest(dir: &Path, manifest: &Manifest) -> io::Result<()> {
-    let tmp = dir.join(format!("{MANIFEST}.tmp"));
-    let json = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
-    fs::write(&tmp, json)?;
-    fs::rename(tmp, dir.join(MANIFEST))
+fn is_valid_blob_name(name: &str) -> bool {
+    name.strip_prefix("blob-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Sortable and unique across processes: milliseconds, process id, counter.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_data()
+}
+
+fn write_manifest(dir: &Path, manifest: &Manifest) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        "{MANIFEST}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let json = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
+    let write_res = (|| -> io::Result<()> {
+        write_private(&tmp, &json)?;
+        fs::rename(&tmp, dir.join(MANIFEST))
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Sortable and unique across processes: milliseconds, zero-padded process id and counter.
 fn new_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     format!(
-        "{millis:015}-{}-{}",
+        "{millis:015}-{:010}-{:06}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     )

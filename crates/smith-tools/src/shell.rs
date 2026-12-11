@@ -117,7 +117,14 @@ const MUTATORS: &[&str] = &[
 /// The environment for a command, given the current one: the allowlisted variables, then the fixed ones.
 pub fn command_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = vars
-        .filter(|(k, _)| PASSED_ENV.contains(&k.as_str()) || k.starts_with("LC_"))
+        .filter(|(k, _)| {
+            if cfg!(windows) {
+                PASSED_ENV.iter().any(|p| p.eq_ignore_ascii_case(k))
+                    || k.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("LC_"))
+            } else {
+                PASSED_ENV.contains(&k.as_str()) || k.starts_with("LC_")
+            }
+        })
         .collect();
     env.extend(
         FIXED_ENV
@@ -367,6 +374,7 @@ async fn run_in_editor(
     argv.extend(
         command_env(std::env::vars())
             .into_iter()
+            .filter(|(k, v)| !proxy_has_credentials(k, v))
             .map(|(k, v)| format!("{k}={v}")),
     );
     argv.push(text(program.as_os_str())?);
@@ -415,6 +423,14 @@ async fn run_in_editor(
 
 /// Starts editor-terminal commands with a clean environment.
 const ENV_PROGRAM: &str = "/usr/bin/env";
+
+/// Proxy URLs containing embedded userinfo must not be placed into `/usr/bin/env -i` argv (visible in `ps` / editor UI).
+fn proxy_has_credentials(key: &str, value: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "http_proxy" | "https_proxy"
+    ) && url::Url::parse(value).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
+}
 
 /// The raw command line for `cmd.exe /C <command>`, so quotes in the command reach cmd as written.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -467,12 +483,10 @@ async fn run(
         .spawn()
         .map_err(|e| ToolError::Io(format!("cannot start {}: {e}", program.display())))?;
     // Kills the whole group if this future is dropped (session timeout, cancellation).
-    let group = Group(child.id());
+    let mut group = Group(child.id());
     let capture = Arc::new(Mutex::new(Capture::default()));
-    let readers = [
-        child.stdout.take().map(|s| reader(s, capture.clone())),
-        child.stderr.take().map(|s| reader(s, capture.clone())),
-    ];
+    let mut stdout_reader = ReaderGuard(child.stdout.take().map(|s| reader(s, capture.clone())));
+    let mut stderr_reader = ReaderGuard(child.stderr.take().map(|s| reader(s, capture.clone())));
 
     let status = tokio::time::timeout(timeout, child.wait()).await;
     // Background processes it started go too, so they can't outlive the call or hold the pipes open.
@@ -482,13 +496,11 @@ async fn run(
             Some(status.map_err(|e| ToolError::Io(format!("waiting for the command: {e}")))?)
         }
         Err(_) => {
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(DRAIN, child.wait()).await;
             None
         }
     };
-    for handle in readers.into_iter().flatten() {
-        let _ = tokio::time::timeout(DRAIN, handle).await;
-    }
+    tokio::join!(stdout_reader.drain(), stderr_reader.drain());
     let output = lock(&capture).text();
     let mut text = if output.trim().is_empty() {
         "(no output)\n".to_owned()
@@ -548,24 +560,93 @@ impl Capture {
     }
 
     fn text(&self) -> String {
-        let mut bytes = self.head.clone();
-        if self.omitted > 0 {
-            bytes.extend_from_slice(
-                format!("\n[... {} bytes of output omitted ...]\n", self.omitted).as_bytes(),
-            );
+        if self.omitted == 0 {
+            let mut bytes = self.head.clone();
+            bytes.extend(self.tail.iter());
+            return String::from_utf8_lossy(&bytes).into_owned();
         }
-        bytes.extend(self.tail.iter());
+        let head = trim_trailing_utf8(&self.head);
+        let tail_vec: Vec<u8> = self.tail.iter().copied().collect();
+        let tail = trim_leading_utf8(&tail_vec);
+        let mut bytes = Vec::with_capacity(head.len() + tail.len() + 64);
+        bytes.extend_from_slice(head);
+        bytes.extend_from_slice(
+            format!("\n[... {} bytes of output omitted ...]\n", self.omitted).as_bytes(),
+        );
+        bytes.extend_from_slice(tail);
         String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 
-/// A command's process group (Unix) or process tree (Windows), killed on drop.
+/// Drops an incomplete trailing UTF-8 multibyte sequence caused by splitting at a byte boundary.
+fn trim_trailing_utf8(bytes: &[u8]) -> &[u8] {
+    let mut cut = bytes.len();
+    let mut cont = 0;
+    while cut > 0 && cont < 3 && (bytes[cut - 1] & 0xC0) == 0x80 {
+        cut -= 1;
+        cont += 1;
+    }
+    if cut == 0 {
+        return bytes;
+    }
+    let lead = bytes[cut - 1];
+    let needed = if lead < 0x80 {
+        1
+    } else if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        return bytes;
+    };
+    if cont + 1 < needed {
+        &bytes[..cut - 1]
+    } else {
+        bytes
+    }
+}
+
+/// Drops orphaned leading UTF-8 continuation bytes caused by splitting at a byte boundary.
+fn trim_leading_utf8(bytes: &[u8]) -> &[u8] {
+    let skip = bytes
+        .iter()
+        .take(3)
+        .take_while(|&&b| (b & 0xC0) == 0x80)
+        .count();
+    &bytes[skip..]
+}
+
+/// Aborts an output-reader task if the command future is dropped or draining times out.
+struct ReaderGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl ReaderGuard {
+    async fn drain(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let abort = handle.abort_handle();
+            if tokio::time::timeout(DRAIN, handle).await.is_err() {
+                abort.abort();
+            }
+        }
+    }
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// A command's process group (Unix) or process tree (Windows), killed at most once.
 #[derive(Debug)]
 struct Group(Option<u32>);
 
 impl Group {
-    fn kill(&self) {
-        if let Some(pid) = self.0 {
+    fn kill(&mut self) {
+        if let Some(pid) = self.0.take() {
             kill_process_tree(pid);
         }
     }

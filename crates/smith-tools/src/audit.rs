@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -71,12 +72,17 @@ pub struct AuditLog {
 impl AuditLog {
     /// The log of the workspace at `root` (canonical) under `state_dir`, for a new session.
     pub fn new(state_dir: &Path, root: &Path) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
         Self {
             path: Self::path_for(state_dir, root),
-            session: format!("{started:x}-{}", std::process::id()),
+            session: format!(
+                "{started:x}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ),
             file: Mutex::new(None),
         }
     }
@@ -128,11 +134,15 @@ impl AuditLog {
         let f = file.as_mut().expect("opened above");
         // One write per line: with O_APPEND, concurrent sessions don't interleave within a line.
         f.write_all(&line)?;
-        f.flush()
+        f.flush()?;
+        f.sync_data()
     }
 
     /// The last `n` entries of a log file, oldest first. Lines that don't parse are skipped.
     pub fn tail(path: &Path, n: usize) -> io::Result<Vec<AuditEntry>> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
         let file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -146,9 +156,7 @@ impl AuditLog {
             if all.len() == n {
                 all.pop_front();
             }
-            if n > 0 {
-                all.push_back(entry);
-            }
+            all.push_back(entry);
         }
         Ok(all.into())
     }
@@ -182,16 +190,41 @@ fn open_append(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// Long strings become their length and hash, recursively.
+/// Keys whose string values are always hashed regardless of length (file contents, edits, credentials).
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "content" | "old_string" | "new_string" | "authorization" | "cookie" | "cookies"
+    ) || lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+}
+
+fn hash_string(s: &str) -> Value {
+    let digest = Sha256::digest(s.as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Value::String(format!("<{} chars, sha256:{hex}…>", s.chars().count()))
+}
+
+/// Long strings and sensitive fields become their length and hash, recursively.
 fn redact(value: Value) -> Value {
     match value {
-        Value::String(s) if s.chars().count() > MAX_INPUT_STRING => {
-            let digest = Sha256::digest(s.as_bytes());
-            let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-            Value::String(format!("<{} chars, sha256:{hex}…>", s.chars().count()))
-        }
+        Value::String(s) if s.chars().count() > MAX_INPUT_STRING => hash_string(&s),
         Value::Array(items) => Value::Array(items.into_iter().map(redact).collect()),
-        Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, redact(v))).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let v = match v {
+                        Value::String(s) if is_sensitive_key(&k) => hash_string(&s),
+                        other => redact(other),
+                    };
+                    (k, v)
+                })
+                .collect(),
+        ),
         other => other,
     }
 }
