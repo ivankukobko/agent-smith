@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 mod command;
 
-pub use command::{CommandLine, SimpleCommand, parse_command_line};
+pub use command::{
+    CommandLine, ShellSyntax, SimpleCommand, parse_command_line, parse_command_line_with,
+};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Serialize;
@@ -167,14 +169,31 @@ fn compile(
     let mut set = GlobSetBuilder::new();
     let mut compiled = Vec::new();
     for pattern in patterns {
-        let expanded = match pattern.strip_prefix("~/") {
-            Some(rest) => match home {
-                Some(home) => format!("{}/{rest}", home.display()),
-                None => continue,
-            },
-            None => pattern.clone(),
+        let normalized = if cfg!(windows) {
+            pattern.replace('\\', "/")
+        } else {
+            pattern.clone()
         };
-        let expanded = expanded.replace('\\', "/");
+        let expanded = if normalized == "~" {
+            match home {
+                Some(home) => escape_glob(&home_glob_prefix(home)),
+                None => continue,
+            }
+        } else if let Some(rest) = normalized.strip_prefix("~/") {
+            match home {
+                Some(home) => {
+                    let prefix = escape_glob(&home_glob_prefix(home));
+                    if prefix == "/" {
+                        format!("/{rest}")
+                    } else {
+                        format!("{prefix}/{rest}")
+                    }
+                }
+                None => continue,
+            }
+        } else {
+            normalized
+        };
         // Relative patterns ("secrets/**") apply at any depth, like .gitignore entries.
         let expanded =
             if expanded.starts_with('/') || expanded.starts_with("**") || is_windows_abs(&expanded)
@@ -201,6 +220,31 @@ fn compile(
         source,
     })?;
     Ok((set, compiled))
+}
+
+fn home_glob_prefix(home: &Path) -> String {
+    let s = home.display().to_string();
+    let s = if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    };
+    if s == "/" {
+        s
+    } else {
+        s.trim_end_matches('/').to_owned()
+    }
+}
+
+fn escape_glob(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    for c in literal.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn is_windows_abs(p: &str) -> bool {
@@ -311,6 +355,17 @@ impl Policy {
                 return Verdict::new(Deny, format!("{host} matches policy.web.deny ({rule})"));
             }
         }
+        // Structural invariant: a Read tool must not carry writes, commands, or network hosts.
+        if action.kind == ToolKind::Read
+            && (!action.writes.is_empty()
+                || !action.commands.is_empty()
+                || !action.hosts.is_empty())
+        {
+            return Verdict::new(
+                Deny,
+                "read-only tool attempted a write, command, or network action",
+            );
+        }
         // Read-only is a hard floor, checked before anything that could ask or allow.
         if action.kind != ToolKind::Read && self.approval == ApprovalMode::ReadOnly {
             return Verdict::new(Deny, "approval mode is read-only");
@@ -328,7 +383,10 @@ impl Policy {
                 );
             }
         }
-        if action.kind == ToolKind::Execute {
+        if action.kind == ToolKind::Execute
+            || !action.commands.is_empty()
+            || action.opaque.is_some()
+        {
             if action.commands.is_empty() {
                 return Verdict::new(Deny, "no command");
             }
@@ -438,18 +496,47 @@ impl Policy {
     }
 }
 
-/// `git` matches `/usr/bin/git` and, on Windows, `git.exe` / `GIT.EXE`.
-fn program_name(arg0: &str) -> String {
+/// Normalizes a program name for rule/wrapper matching: basename only, folded to ASCII lowercase on
+/// case-insensitive platforms (Windows, macOS), and without Windows executable extensions (`.exe`, `.cmd`,
+/// `.bat`, `.com`, `.ps1`).
+pub fn normalize_program_name(arg0: &str) -> String {
     let base = arg0.rsplit(['/', '\\']).next().unwrap_or(arg0);
     if cfg!(windows) {
         let lower = base.to_ascii_lowercase();
+        for ext in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
+            if let Some(stem) = lower.strip_suffix(ext) {
+                return stem.to_owned();
+            }
+        }
         lower
-            .strip_suffix(".exe")
-            .map(str::to_owned)
-            .unwrap_or(lower)
+    } else if cfg!(target_os = "macos") {
+        base.to_ascii_lowercase()
     } else {
         base.to_owned()
     }
+}
+
+/// Expands `~` and `~/` (and `~\` on Windows) to `home`; other paths are unchanged.
+pub fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
+    let Some(h) = home else {
+        return PathBuf::from(path);
+    };
+    if path == "~" {
+        return h.to_path_buf();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return h.join(rest);
+    }
+    if cfg!(windows)
+        && let Some(rest) = path.strip_prefix("~\\")
+    {
+        return h.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn program_name(arg0: &str) -> String {
+    normalize_program_name(arg0)
 }
 
 fn first_match<'a>(rules: &'a [Vec<String>], argv: &[String]) -> Option<&'a Vec<String>> {
@@ -468,14 +555,16 @@ pub fn home_dir() -> Option<PathBuf> {
     Some(dunce::canonicalize(&home).unwrap_or(home))
 }
 
-/// The first of `rules` that covers `host`: the domain itself or a subdomain (`*.` in front changes nothing),
-/// or `*` for every host. Case and a trailing dot don't matter.
+/// The first of `rules` that covers `host`: the domain itself or a subdomain (`*.` or `.` in front changes
+/// nothing), or `*` for every host. Case and a trailing dot don't matter.
 fn host_rule<'a>(rules: &'a [String], host: &str) -> Option<&'a str> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     rules.iter().map(String::as_str).find(|rule| {
-        let domain = rule
-            .trim()
-            .trim_start_matches("*.")
+        let trimmed = rule.trim();
+        let domain = trimmed
+            .strip_prefix("*.")
+            .unwrap_or(trimmed)
+            .trim_start_matches('.')
             .trim_end_matches('.')
             .to_ascii_lowercase();
         domain == "*"
@@ -772,5 +861,16 @@ mod tests {
             write_deny: vec![],
         };
         assert!(PathGuard::new(&rules, None).is_err());
+    }
+
+    #[test]
+    fn home_with_glob_metacharacters_and_read_invariants() {
+        let g = PathGuard::new(&PathRules::default(), Some(Path::new("/Users/dev[1]")))
+            .expect("escaped home glob");
+        assert!(g.is_read_denied(Path::new("/Users/dev[1]/.ssh/id_ed25519")));
+
+        let p = policy(ApprovalMode::Auto);
+        let bad_read = Action::new(ToolKind::Read).writing(PathBuf::from("/work/a.rs"));
+        assert_eq!(p.authorize(&bad_read).decision, Decision::Deny);
     }
 }

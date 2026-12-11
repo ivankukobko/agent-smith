@@ -18,7 +18,9 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use smith_policy::{Action, ToolKind, parse_command_line};
+use smith_policy::{
+    Action, ShellSyntax, ToolKind, expand_tilde, normalize_program_name, parse_command_line_with,
+};
 use smith_sandbox::Sandbox;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -250,7 +252,7 @@ impl Tool for Shell {
 /// redirects and by programs that change their arguments (`rm`, `mv`, `touch`, …), and existing files named as
 /// arguments (read). `start` is the absolute directory it runs in.
 pub fn command_action(command: &str, start: &Path, home: Option<&Path>) -> Action {
-    let parsed = parse_command_line(command, home);
+    let parsed = parse_command_line_with(command, home, ShellSyntax::native());
     let mut action = Action::new(ToolKind::Execute);
     action.opaque = parsed.opaque;
     for p in &parsed.writes {
@@ -260,22 +262,44 @@ pub fn command_action(command: &str, start: &Path, home: Option<&Path>) -> Actio
         action.reads.extend(forms(&start.join(p)));
     }
     for cmd in parsed.commands {
-        if let (Some(dir), Some(program)) = (&cmd.dir, cmd.argv.first()) {
-            let program = program.rsplit('/').next().unwrap_or(program);
-            let mutates = MUTATORS.contains(&program);
+        if let Some(program) = cmd.argv.first() {
+            let program = normalize_program_name(program);
+            let mutates = MUTATORS.contains(&program.as_str());
             for arg in cmd.argv.iter().skip(1) {
-                if arg.starts_with('-') || arg.contains('$') || arg.is_empty() {
+                if arg.contains('$') || arg.is_empty() {
                     continue;
                 }
-                let path = start.join(dir).join(match (arg.strip_prefix("~/"), home) {
-                    (Some(rest), Some(h)) => h.join(rest),
-                    _ => PathBuf::from(arg),
-                });
+                // Extract path value from `--flag=path` or `key=path` operands as well as plain args.
+                let candidate = if arg.starts_with('-') {
+                    match arg.split_once('=') {
+                        Some((_, val)) if !val.is_empty() => val,
+                        _ => continue,
+                    }
+                } else if let Some((_, val)) = arg.split_once('=')
+                    && !val.is_empty()
+                    && !arg.starts_with('/')
+                {
+                    val
+                } else {
+                    arg.as_str()
+                };
+                let expanded = expand_tilde(candidate, home);
+                let path = if expanded.is_absolute() {
+                    expanded
+                } else if let Some(dir) = &cmd.dir {
+                    start.join(dir).join(expanded)
+                } else {
+                    continue;
+                };
                 let exists = path.symlink_metadata().is_ok();
                 if exists {
                     action.reads.extend(forms(&path));
                 }
-                if mutates && (exists || arg.contains('/') || arg.starts_with('.')) {
+                if mutates && !arg.starts_with('-') {
+                    action.writes.extend(forms(&path));
+                } else if mutates
+                    && (exists || candidate.contains('/') || candidate.starts_with('.'))
+                {
                     action.writes.extend(forms(&path));
                 }
             }
@@ -285,13 +309,25 @@ pub fn command_action(command: &str, start: &Path, home: Option<&Path>) -> Actio
     action
 }
 
-/// A path as written (`..` removed lexically) and, where it or its parent exists, with symlinks resolved.
+/// A path as written (`..` removed lexically) and, with symlinks resolved at the deepest existing ancestor.
 fn forms(path: &Path) -> Vec<PathBuf> {
     let lexical = normalize(path);
     let mut out = vec![lexical.clone()];
     let resolved = dunce::canonicalize(&lexical).ok().or_else(|| {
-        let parent = dunce::canonicalize(lexical.parent()?).ok()?;
-        Some(parent.join(lexical.file_name()?))
+        let mut cur = lexical.as_path();
+        let mut tail = Vec::new();
+        while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+            tail.push(name);
+            cur = parent;
+            if let Ok(real) = dunce::canonicalize(cur) {
+                let mut full = real;
+                for part in tail.into_iter().rev() {
+                    full.push(part);
+                }
+                return Some(full);
+            }
+        }
+        None
     });
     if let Some(r) = resolved.filter(|r| *r != lexical) {
         out.push(r);
