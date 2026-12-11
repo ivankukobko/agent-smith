@@ -13,6 +13,7 @@ name = "smith"
 path = "src/main.rs"
 
 [dependencies]
+rpassword.workspace = true
 dunce.workspace = true
 anyhow.workspace = true
 clap.workspace = true

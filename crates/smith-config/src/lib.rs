@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+pub mod keyring;
 mod load;
 mod model;
 mod secret;

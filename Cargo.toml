@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 license = "MIT"
 repository = "https://github.com/ivankukobko/agent-smith"
@@ -58,6 +58,13 @@ tempfile = "3"
 thiserror = "2"
 toml = "0.9"
 toml_edit = "0.23"
+# OS credential stores for `keyring:` references: Keychain, Credential Manager, and on Linux the Secret Service
+# over zbus, a pure-Rust D-Bus client (no libdbus, so the static musl builds keep working).
+keyring-core = "1.1"
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+windows-native-keyring-store = { version = "1.1", default-features = false }
+secret-service = { version = "6", features = ["crypto-rust"] }
+rpassword = "7"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

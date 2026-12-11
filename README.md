@@ -42,7 +42,7 @@ archive from the [releases page](https://github.com/ivankukobko/agent-smith/rele
 `PATH`. The macOS binaries aren't notarized yet: the installer's download isn't quarantined, but one downloaded
 in a browser is, and needs `xattr -d com.apple.quarantine smith` before macOS will run it.
 
-From source, with Rust 1.88 or newer:
+From source, with Rust 1.89 or newer:
 
 ```bash
 cargo install --locked --git https://github.com/ivankukobko/agent-smith smith-cli
@@ -556,7 +556,13 @@ TOML, layered from lowest to highest precedence:
   [examples/project-config.toml](examples/project-config.toml) (project).
 - Editor completion: `smith config schema > config.schema.json`, then point Taplo / Even Better TOML at it.
 - **Secrets are never stored in config.** `api_key` only accepts references: `"${env:ANTHROPIC_API_KEY}"` or
-  `"keyring:anthropic"`.
+  `"keyring:anthropic"`. A `keyring:` reference reads the OS credential store (macOS Keychain, Windows Credential
+  Manager, the Secret Service on Linux: GNOME Keyring or KWallet), service `agent-smith`. Put a key there with
+  `smith secret set anthropic`, which asks for it without echo or reads it from a pipe
+  (`op read op://dev/anthropic/key | smith secret set anthropic`); `smith secret check anthropic` and `smith secret
+  delete anthropic` do the rest. On Linux, `secret-tool store --label=x service agent-smith username anthropic`
+  works too. Sandboxed commands can't reach the keyring: the sandbox blocks the Keychain's services on macOS and
+  D-Bus sockets on Linux.
 - **Project config is untrusted.** Until you run `smith trust` in a workspace, its project file can only *narrow*
   what the agent may do (add deny/ask rules, lower limits, pick a stricter approval mode, turn network off).
   Anything else it sets is ignored and reported. Trust is pinned to the file's hash, so editing it revokes trust.

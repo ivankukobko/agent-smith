@@ -1,10 +1,10 @@
 //! `smith` — the agent-smith command line.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustStore};
 
@@ -101,6 +101,12 @@ enum Command {
     },
     /// Diagnose config, keys, sandbox support and MCP servers (not yet implemented).
     Doctor,
+    /// Keep API keys in the OS keyring (macOS Keychain, Windows Credential Manager, the Secret Service on Linux),
+    /// for `api_key = "keyring:NAME"` in config.
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
     /// List the configured MCP servers and their tools, accept changed tool descriptions, sign in to remote ones.
     Mcp {
         #[command(subcommand)]
@@ -127,6 +133,17 @@ enum McpCommand {
         /// The server's name in `mcp_servers`.
         server: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretCommand {
+    /// Store a secret as NAME. It's read without echo from the terminal, or from stdin when that's a pipe
+    /// (`op read op://vault/openai/key | smith secret set openai`). Replaces what was there.
+    Set { name: String },
+    /// Say whether NAME is stored (never prints the value).
+    Check { name: String },
+    /// Remove NAME from the keyring.
+    Delete { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -248,9 +265,67 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Exec { .. } | Command::Acp) => unreachable!("handled above"),
         Some(Command::Doctor) => return not_yet("doctor", 3),
         Some(Command::Mcp { command }) => mcp(&mut out, &opts, command)?,
+        Some(Command::Secret { command }) => return secret(&mut out, command),
         None => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn secret(out: &mut impl Write, command: SecretCommand) -> Result<ExitCode> {
+    use smith_config::keyring;
+    match command {
+        SecretCommand::Set { name } => {
+            let name = keyring_name(&name)?;
+            let value = if io::stdin().is_terminal() {
+                rpassword::prompt_password(format!("Value for keyring:{name} (not shown): "))?
+            } else {
+                let mut value = String::new();
+                io::stdin().read_to_string(&mut value)?;
+                value
+            };
+            let value = value.trim_end_matches(['\r', '\n']);
+            if value.is_empty() {
+                bail!("nothing to store: the value is empty");
+            }
+            keyring::set(name, value).map_err(|e| anyhow!("keyring:{name}: {e}"))?;
+            writeln!(
+                out,
+                "stored keyring:{name} (service {}); use it as api_key = \"keyring:{name}\"",
+                keyring::SERVICE
+            )?;
+        }
+        SecretCommand::Check { name } => {
+            let name = keyring_name(&name)?;
+            match keyring::get(name).map_err(|e| anyhow!("keyring:{name}: {e}"))? {
+                Some(_) => writeln!(out, "keyring:{name} is stored")?,
+                None => {
+                    writeln!(
+                        out,
+                        "keyring:{name} is not stored; add it with `smith secret set {name}`"
+                    )?;
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+        SecretCommand::Delete { name } => {
+            let name = keyring_name(&name)?;
+            if keyring::delete(name).map_err(|e| anyhow!("keyring:{name}: {e}"))? {
+                writeln!(out, "removed keyring:{name}")?;
+            } else {
+                writeln!(out, "keyring:{name} wasn't stored")?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// NAME as given, or as the `keyring:NAME` it was copied from.
+fn keyring_name(name: &str) -> Result<&str> {
+    let name = name.strip_prefix("keyring:").unwrap_or(name).trim();
+    if name.is_empty() {
+        bail!("the name is empty");
+    }
+    Ok(name)
 }
 
 fn not_yet(what: &str, phase: u8) -> Result<ExitCode> {

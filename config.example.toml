@@ -31,6 +31,7 @@ kind = "openai-compatible"
 base_url = "http://localhost:1234/v1"
 
 # Remote providers. Keys are references only: "${env:NAME}" or "keyring:NAME". Literal keys are rejected.
+# keyring:NAME is the OS keyring entry `smith secret set NAME` stores (service agent-smith).
 [providers.anthropic]
 kind = "anthropic"
 api_key = "${env:ANTHROPIC_API_KEY}"

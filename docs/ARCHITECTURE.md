@@ -68,8 +68,7 @@ Rules that hold the shape together:
   `delta.reasoning` / `reasoning_content` is now decoded (shown to frontends, not sent back), and a response with
   neither an answer nor a tool call gets one "answer now" nudge before the prompt ends.
   Known gaps, carried forward: reasoning isn't round-tripped to the model (Anthropic extended thinking isn't
-  requested); `keyring:` references
-  don't resolve yet; cost is tracked only for models with prices in config (no built-in price table); the replay
+  requested); cost is tracked only for models with prices in config (no built-in price table); the replay
   fixtures are hand-written from the documented wire formats, not yet recorded from live APIs; no OpenAI
   Responses API (Chat Completions only).
 - **Phase 2 — ACP:** `smith acp`, permission requests over ACP. *(done)*

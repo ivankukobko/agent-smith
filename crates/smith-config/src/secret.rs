@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub enum SecretRef {
     /// An environment variable of the agent process.
     Env(String),
-    /// An entry in the OS keychain (service `agent-smith`). Resolution arrives with Phase 1.
+    /// An entry in the OS credential store, service `agent-smith` (see [`crate::keyring`]).
     Keyring(String),
 }
 
@@ -45,8 +45,12 @@ pub enum SecretError {
     EmptyKeyringName,
     #[error("environment variable {0} is not set")]
     EnvMissing(String),
-    #[error("keyring lookup for {0:?} is not implemented yet")]
-    KeyringUnsupported(String),
+    #[error(
+        "keyring:{0} is not in the OS keyring (service agent-smith); add it with `smith secret set {0}`"
+    )]
+    KeyringMissing(String),
+    #[error("keyring:{name}: {error}")]
+    Keyring { name: String, error: String },
 }
 
 fn valid_env_name(name: &str) -> bool {
@@ -66,7 +70,14 @@ impl SecretRef {
                 .filter(|v| !v.is_empty())
                 .map(Secret)
                 .ok_or_else(|| SecretError::EnvMissing(name.clone())),
-            SecretRef::Keyring(name) => Err(SecretError::KeyringUnsupported(name.clone())),
+            SecretRef::Keyring(name) => match crate::keyring::get(name) {
+                Ok(Some(value)) if !value.is_empty() => Ok(Secret(value)),
+                Ok(_) => Err(SecretError::KeyringMissing(name.clone())),
+                Err(error) => Err(SecretError::Keyring {
+                    name: name.clone(),
+                    error,
+                }),
+            },
         }
     }
 
@@ -206,6 +217,28 @@ mod tests {
             "keyring: ".parse::<SecretRef>(),
             Err(SecretError::EmptyKeyringName)
         );
+    }
+
+    #[test]
+    fn keyring_references_resolve_from_the_store() {
+        crate::keyring::use_mock_store();
+        let r = SecretRef::Keyring("secret-test-provider".into());
+        assert_eq!(
+            r.resolve(),
+            Err(SecretError::KeyringMissing("secret-test-provider".into()))
+        );
+        crate::keyring::set("secret-test-provider", "sk-from-keyring").expect("set");
+        assert_eq!(
+            r.resolve().map(|s| s.expose().to_owned()),
+            Ok("sk-from-keyring".into())
+        );
+        assert_eq!(
+            expand_secrets("keyring:secret-test-provider", |_| None).map(|s| s.expose().to_owned()),
+            Ok("sk-from-keyring".into())
+        );
+        assert_eq!(crate::keyring::delete("secret-test-provider"), Ok(true));
+        assert_eq!(crate::keyring::delete("secret-test-provider"), Ok(false));
+        assert!(r.resolve().is_err());
     }
 
     #[test]
