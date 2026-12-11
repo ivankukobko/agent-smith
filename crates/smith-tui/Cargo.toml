@@ -19,7 +19,7 @@ sysinfo.workspace = true
 smith-core.workspace = true
 smith-providers.workspace = true
 smith-tools.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
 tokio-util.workspace = true
 unicode-width.workspace = true
 

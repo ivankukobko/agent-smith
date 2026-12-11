@@ -552,6 +552,7 @@ impl App {
                     Action::Quit
                 }
             }
+            KeyCode::Esc if self.busy => Action::Cancel,
             KeyCode::Char('d') if ctrl && self.input.is_empty() && !self.busy => Action::Quit,
             KeyCode::BackTab => self.change_mode(self.status.mode.next()),
             KeyCode::F(2) => Action::TogglePanel,
@@ -628,7 +629,7 @@ impl App {
                 Action::None
             }
             KeyCode::PageUp => {
-                self.scroll += 10;
+                self.scroll = self.scroll.saturating_add(10);
                 Action::None
             }
             KeyCode::PageDown => {
@@ -803,8 +804,9 @@ impl App {
                 }
                 "reload" => match context_tokens(arg) {
                     Ok(tokens) => {
+                        self.busy = true;
                         self.entries.push(Entry::Notice(
-                            "reloading the model… (this can take a minute)".into(),
+                            "reloading the model… (this can take a minute; Esc cancels)".into(),
                         ));
                         Action::Reload(tokens)
                     }
@@ -1001,6 +1003,9 @@ impl App {
     }
 
     fn insert(&mut self, c: char) {
+        if c.is_control() && c != '\n' && c != '\t' {
+            return;
+        }
         let at = self.byte_index(self.cursor);
         self.input.insert(at, c);
         self.cursor += 1;
@@ -1298,14 +1303,25 @@ impl App {
 
     /// Pasted text goes into the prompt as typed, newlines included (it is not sent).
     pub fn paste(&mut self, text: &str) {
-        if self.pending.is_some() || self.picker.is_some() {
+        if self.pending.is_some() || self.picker.is_some() || self.viewer.is_some() {
             return;
         }
         // A dropped image file arrives as its path: attach it.
         let text = complete::image_mention(text).unwrap_or_else(|| text.to_owned());
-        for c in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
-            self.insert(c);
+        let clean: String = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+            .collect();
+        if clean.is_empty() {
+            return;
         }
+        let at = self.byte_index(self.cursor);
+        let added = clean.chars().count();
+        self.input.insert_str(at, &clean);
+        self.cursor += added;
+        self.update_completion();
     }
 
     pub fn on_event(&mut self, event: AgentEvent) {
@@ -1440,6 +1456,7 @@ impl App {
 
     /// `/reload` is done: the model is loaded with a `tokens` context, or it failed.
     pub fn reloaded(&mut self, result: Result<(u64, String), String>) {
+        self.busy = false;
         match result {
             Ok((tokens, message)) => {
                 if let Some((_, window)) = &mut self.status.context {
@@ -1597,7 +1614,9 @@ fn context_tokens(arg: &str) -> Result<Option<u64>, String> {
         None => (arg.as_str(), 1),
     };
     match digits.trim().parse::<u64>() {
-        Ok(n) if n > 0 && n * scale >= 512 => Ok(Some(n * scale)),
+        Ok(n) if n > 0 && n.checked_mul(scale).is_some_and(|v| v >= 512) => {
+            Ok(n.checked_mul(scale))
+        }
         _ => Err(format!(
             "/reload takes a context size in tokens, like /reload 16384 or /reload 16k (not {arg:?})"
         )),

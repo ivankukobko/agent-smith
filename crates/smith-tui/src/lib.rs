@@ -376,7 +376,7 @@ enum Job {
     /// `/compact`: what to keep especially.
     Compact(String, CancellationToken),
     /// `/reload`: the context to load the model with, if given.
-    Reload(Option<u64>),
+    Reload(Option<u64>, CancellationToken),
     /// Read the custom commands again (done after every job; this one does nothing else).
     Commands,
     Undo,
@@ -390,6 +390,12 @@ enum Job {
     SetMode {
         mode: Mode,
         previous: Mode,
+    },
+    SetModeAndSend {
+        mode: Mode,
+        previous: Mode,
+        prompt: String,
+        cancel: CancellationToken,
     },
     Diff,
     Sessions,
@@ -461,61 +467,54 @@ async fn worker(
     while let Some(job) = jobs.recv().await {
         let prompt = matches!(
             job,
-            Job::Prompt(..) | Job::Shell(..) | Job::Goal(..) | Job::Compact(..)
+            Job::Prompt(..)
+                | Job::SetModeAndSend { .. }
+                | Job::Shell(..)
+                | Job::Goal(..)
+                | Job::Compact(..)
+                | Job::Reload(..)
         );
         match job {
             Job::Prompt(prompt, cancel) => {
-                // A custom command: its template, filled in; rewinding brings back what was typed.
-                let commands = session.custom_commands();
-                let (prompt, typed) = match commands.expand(&prompt) {
-                    Some(expanded) => {
-                        if let Some(command) = prompt
-                            .trim_start()
-                            .strip_prefix('/')
-                            .and_then(|r| r.split_whitespace().next())
-                            .and_then(|name| commands.get(name))
-                            .filter(|c| c.source != smith_core::CommandSource::Builtin)
-                        {
-                            let _ = out.send(Report::Note(format!(
-                                "/{}: the prompt from {}",
-                                command.name,
-                                command.path.display()
-                            )));
-                        }
-                        (expanded, Some(prompt))
+                run_prompt_job(
+                    &mut session,
+                    &models,
+                    &mut save_failed,
+                    prompt,
+                    cancel,
+                    &out,
+                )
+                .await;
+            }
+            Job::SetModeAndSend {
+                mode,
+                previous,
+                prompt,
+                cancel,
+            } => {
+                let result = match &models {
+                    None => Err("changing modes isn't available here".to_owned()),
+                    Some(host) => host.set_mode(mode, &mut session),
+                };
+                match result {
+                    Ok(()) => {
+                        let _ = out.send(Report::Mode(mode));
+                        run_prompt_job(
+                            &mut session,
+                            &models,
+                            &mut save_failed,
+                            prompt,
+                            cancel,
+                            &out,
+                        )
+                        .await;
                     }
-                    None => (prompt, None),
-                };
-                // Expand `@mentions` only from what the user actually typed, never from an untrusted custom
-                // command template.
-                let mentions_source = typed.as_deref().unwrap_or(&prompt);
-                let (sent, attached, images) = attach_mentions(&session, &prompt, mentions_source);
-                if let Some(typed) = &typed {
-                    session.label_next_prompt(typed);
-                } else if !attached.is_empty() {
-                    // Rewinding brings back what was typed, not the attached files.
-                    session.label_next_prompt(&prompt);
-                }
-                let prompt = sent;
-                if !attached.is_empty() {
-                    let _ = out.send(Report::Note(format!("attached {}", attached.join(", "))));
-                }
-                let events = out.clone();
-                let mut on_event = move |e: AgentEvent| {
-                    let _ = events.send(Report::Event(e));
-                };
-                let result = session
-                    .run_with_images(&prompt, images, &mut on_event, &cancel)
-                    .await;
-                let _ = out.send(Report::Finished(result.map_err(|e| e.to_string())));
-                if let Some(host) = &models
-                    && let Err(e) = host.save_session(&session)
-                    && !save_failed
-                {
-                    save_failed = true;
-                    let _ = out.send(Report::Failed(format!(
-                        "couldn't save the conversation: {e}"
-                    )));
+                    Err(e) => {
+                        let _ = out.send(Report::ModeKept(previous));
+                        let _ = out.send(Report::Finished(Err(format!(
+                            "can't switch to {mode} mode: {e}"
+                        ))));
+                    }
                 }
             }
             Job::Goal(goal, cancel) => {
@@ -556,9 +555,13 @@ async fn worker(
                     )));
                 }
             }
-            Job::Reload(tokens) => {
+            Job::Reload(tokens, cancel) => {
                 let result = match &models {
-                    Some(host) => host.reload_model(tokens).await,
+                    Some(host) => tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => Err("cancelled".into()),
+                        res = host.reload_model(tokens) => res,
+                    },
                     None => Err("reloading the model isn't available here".into()),
                 };
                 if let Ok((loaded, _)) = &result {
@@ -724,6 +727,68 @@ async fn worker(
 }
 
 /// Switches `session` to `id`; what to tell the UI.
+async fn run_prompt_job(
+    session: &mut Session,
+    models: &Option<Arc<dyn Host>>,
+    save_failed: &mut bool,
+    prompt: String,
+    cancel: CancellationToken,
+    out: &mpsc::UnboundedSender<Report>,
+) {
+    // A custom command: its template, filled in; rewinding brings back what was typed.
+    let commands = session.custom_commands();
+    let (prompt, typed) = match commands.expand(&prompt) {
+        Some(expanded) => {
+            if let Some(command) = prompt
+                .trim_start()
+                .strip_prefix('/')
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|name| commands.get(name))
+                .filter(|c| c.source != smith_core::CommandSource::Builtin)
+            {
+                let _ = out.send(Report::Note(format!(
+                    "/{}: the prompt from {}",
+                    command.name,
+                    command.path.display()
+                )));
+            }
+            (expanded, Some(prompt))
+        }
+        None => (prompt, None),
+    };
+    // Expand `@mentions` only from what the user actually typed, never from an untrusted custom
+    // command template.
+    let mentions_source = typed.as_deref().unwrap_or(&prompt);
+    let (sent, attached, images) = attach_mentions(session, &prompt, mentions_source);
+    if let Some(typed) = &typed {
+        session.label_next_prompt(typed);
+    } else if !attached.is_empty() {
+        // Rewinding brings back what was typed, not the attached files.
+        session.label_next_prompt(&prompt);
+    }
+    let prompt = sent;
+    if !attached.is_empty() {
+        let _ = out.send(Report::Note(format!("attached {}", attached.join(", "))));
+    }
+    let events = out.clone();
+    let mut on_event = move |e: AgentEvent| {
+        let _ = events.send(Report::Event(e));
+    };
+    let result = session
+        .run_with_images(&prompt, images, &mut on_event, &cancel)
+        .await;
+    let _ = out.send(Report::Finished(result.map_err(|e| e.to_string())));
+    if let Some(host) = models
+        && let Err(e) = host.save_session(session)
+        && !*save_failed
+    {
+        *save_failed = true;
+        let _ = out.send(Report::Failed(format!(
+            "couldn't save the conversation: {e}"
+        )));
+    }
+}
+
 fn switch_model(
     host: Option<&dyn Host>,
     session: &mut Session,
@@ -792,8 +857,26 @@ impl std::fmt::Debug for Tui {
     }
 }
 
+fn restore_terminal_modes() {
+    let _ = crossterm::execute!(
+        io::stdout(),
+        DisableFocusChange,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
+    let _ = ratatui::try_restore();
+}
+
 impl Tui {
     pub fn start() -> io::Result<Self> {
+        static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+        PANIC_HOOK.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                restore_terminal_modes();
+                prev(info);
+            }));
+        });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -880,13 +963,7 @@ impl Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
-        let _ = crossterm::execute!(
-            io::stdout(),
-            DisableFocusChange,
-            DisableMouseCapture,
-            DisableBracketedPaste
-        );
-        let _ = ratatui::try_restore();
+        restore_terminal_modes();
     }
 }
 
@@ -1007,9 +1084,11 @@ impl Chat {
     fn send(&mut self, job: Job) {
         match &job {
             Job::Prompt(_, token)
+            | Job::SetModeAndSend { cancel: token, .. }
             | Job::Shell(_, token)
             | Job::Goal(_, token)
-            | Job::Compact(_, token) => {
+            | Job::Compact(_, token)
+            | Job::Reload(_, token) => {
                 self.cancel = Some(token.clone());
             }
             _ => self.waiting += 1,
@@ -1114,7 +1193,7 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::Submit(prompt) => chat.prompt(prompt),
         app::Action::Goal(goal) => chat.send(Job::Goal(goal, CancellationToken::new())),
         app::Action::Compact(focus) => chat.send(Job::Compact(focus, CancellationToken::new())),
-        app::Action::Reload(tokens) => chat.send(Job::Reload(tokens)),
+        app::Action::Reload(tokens) => chat.send(Job::Reload(tokens, CancellationToken::new())),
         app::Action::Cancel => {
             if let Some(token) = &chat.cancel {
                 token.cancel();
@@ -1135,8 +1214,12 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::SwitchModel { id, save } => chat.send(Job::SwitchModel { id, save }),
         app::Action::SetMode(mode, previous) => chat.send(Job::SetMode { mode, previous }),
         app::Action::SetModeAndSend(mode, previous, prompt) => {
-            chat.send(Job::SetMode { mode, previous });
-            chat.prompt(prompt);
+            chat.send(Job::SetModeAndSend {
+                mode,
+                previous,
+                prompt,
+                cancel: CancellationToken::new(),
+            });
         }
         app::Action::Sessions => chat.send(Job::Sessions),
         app::Action::RewindPoints => chat.send(Job::RewindPoints),
@@ -1245,6 +1328,8 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
                     let mut new_app = App::new(app::Status {
                         tokens: 0,
                         cost_usd: None,
+                        context: None,
+                        speed: None,
                         ..app.status.clone()
                     });
                     new_app.entries.push(Entry::Notice(
@@ -1260,7 +1345,13 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
                 (Ok(_), None) => {}
             }
         }
-        Report::Reloaded(result) => chat.app.reloaded(result),
+        Report::Reloaded(result) => {
+            chat.app.reloaded(result);
+            chat.cancel = None;
+            if let Some(next) = chat.app.next_queued() {
+                chat.prompt(next);
+            }
+        }
         Report::JobDone => chat.waiting = chat.waiting.saturating_sub(1),
     }
     None
@@ -1345,6 +1436,7 @@ where
                             i != active && c.app.status.model == model && (c.app.busy || c.waiting > 0)
                         });
                         if other_busy {
+                            chats[active].app.busy = false;
                             chats[active].app.entries.push(Entry::Notice(
                                 "another chat is running a prompt on this model; reload when it's done".into(),
                             ));
@@ -1380,15 +1472,24 @@ where
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
                         let app = &chats[active].app;
-                        let size = terminal.size().map_err(io::Error::other)?;
-                        let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-                        let tab = (mouse.row == 0).then(|| ui::tab_at(&app.tabs, mouse.column)).flatten();
-                        let row = ui::panel_area(screen, app, &panel)
-                            .and_then(|side| panel::target_at(side, app, &panel, mouse.column, mouse.row));
-                        match (tab, row) {
-                            (Some(i), _) | (None, Some(panel::Target::Chat(i))) => Control::Select(i),
-                            (None, Some(panel::Target::Saved(id))) => Control::OpenSaved(id),
-                            (None, None) => Control::Stay,
+                        if app.pending.is_some() || app.picker.is_some() || app.viewer.is_some() {
+                            Control::Stay
+                        } else {
+                            let size = terminal.size().map_err(io::Error::other)?;
+                            let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                            let tab = (mouse.row == 0)
+                                .then(|| ui::tab_at(&app.tabs, mouse.column))
+                                .flatten();
+                            let row = ui::panel_area(screen, app, &panel).and_then(|side| {
+                                panel::target_at(side, app, &panel, mouse.column, mouse.row)
+                            });
+                            match (tab, row) {
+                                (Some(i), _) | (None, Some(panel::Target::Chat(i))) => {
+                                    Control::Select(i)
+                                }
+                                (None, Some(panel::Target::Saved(id))) => Control::OpenSaved(id),
+                                (None, None) => Control::Stay,
+                            }
                         }
                     }
                     _ => Control::Stay,

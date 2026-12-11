@@ -54,7 +54,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, panel: &Panel) {
     let input_rows = wrap_hard(&app.input, inner_width)
         .len()
         .max(cursor_at(&app.input, app.cursor, inner_width).0 + 1);
-    let input_height = (u16::try_from(input_rows).unwrap_or(u16::MAX) + 2).min(MAX_INPUT_ROWS);
+    let input_height = u16::try_from(input_rows)
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(MAX_INPUT_ROWS);
     let [transcript, input, status] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(input_height),
@@ -212,10 +215,20 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     let skip = (row + 1).saturating_sub(inner.height as usize);
     let text: Vec<Line<'static>> = rows.into_iter().skip(skip).map(Line::from).collect();
     frame.render_widget(Paragraph::new(text).block(block), area);
-    if app.pending.is_none() && app.picker.is_none() && app.viewer.is_none() {
-        let x = inner.x + u16::try_from(col).unwrap_or(0);
-        let y = inner.y + u16::try_from(row - skip).unwrap_or(0);
-        frame.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), y));
+    if inner.height > 0
+        && inner.width > 0
+        && app.pending.is_none()
+        && app.picker.is_none()
+        && app.viewer.is_none()
+    {
+        let x = inner.x.saturating_add(u16::try_from(col).unwrap_or(0));
+        let y = inner
+            .y
+            .saturating_add(u16::try_from(row.saturating_sub(skip)).unwrap_or(0));
+        frame.set_cursor_position(Position::new(
+            x.min(inner.right().saturating_sub(1)),
+            y.min(inner.bottom().saturating_sub(1)),
+        ));
     }
 }
 
@@ -331,7 +344,7 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::default());
         let input_lines: Vec<&str> = input.lines().collect();
         for l in input_lines.iter().take(8) {
-            lines.push(Line::from(truncate(l, inner_width)).fg(Color::Blue));
+            lines.push(Line::from(truncate(&printable(l), inner_width)).fg(Color::Blue));
         }
         if input_lines.len() > 8 {
             lines.push(Line::from(format!("… {} more lines", input_lines.len() - 8)).dark_gray());
@@ -354,7 +367,10 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
     keys.push(Span::raw("deny"));
     lines.push(Line::from(keys));
 
-    let height = (u16::try_from(lines.len()).unwrap_or(u16::MAX) + 2).min(area.height);
+    let height = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(area.height);
     let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
     let block = Block::bordered()
         .title(" Allow this? ")
@@ -394,16 +410,18 @@ fn draw_completion(
             .enumerate()
             .map(|(i, name)| {
                 let selected = i == completion.selected;
+                let safe_name = printable(name);
                 let mut spans = if commands {
-                    vec![Span::raw(format!(" /{name:<name_width$}  "))]
+                    vec![Span::raw(format!(" /{safe_name:<name_width$}  "))]
                 } else {
-                    vec![Span::raw(format!(" {} ", printable(name)))]
+                    vec![Span::raw(format!(" {safe_name} "))]
                 };
                 if let Some(what) = completion.details.get(i) {
+                    let safe_what = printable(what);
                     spans.push(if selected {
-                        Span::raw(format!("{what} "))
+                        Span::raw(format!("{safe_what} "))
                     } else {
-                        Span::styled(format!("{what} "), Style::new().fg(Color::DarkGray))
+                        Span::styled(format!("{safe_what} "), Style::new().fg(Color::DarkGray))
                     });
                 }
                 let line = Line::from(spans);

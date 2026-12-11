@@ -157,7 +157,7 @@ impl Renderer {
                 self.start_block();
                 let lang = match kind {
                     CodeBlockKind::Fenced(info) => {
-                        info.split_whitespace().next().unwrap_or("").to_owned()
+                        printable(info.split_whitespace().next().unwrap_or(""))
                     }
                     CodeBlockKind::Indented => String::new(),
                 };
@@ -348,11 +348,12 @@ impl Renderer {
     fn code_block(&mut self, lang: &str, code: &str) {
         let room = self.width.saturating_sub(self.prefix_width() + 2).max(4);
         let gutter = || Span::styled("▎ ", dim());
-        if !lang.is_empty() {
+        let safe_lang = printable(lang);
+        if !safe_lang.is_empty() {
             let mut spans = self.prefix(false);
             spans.push(gutter());
             spans.push(Span::styled(
-                lang.to_owned(),
+                safe_lang,
                 dim().add_modifier(Modifier::ITALIC),
             ));
             self.out.push(Line::from(spans));

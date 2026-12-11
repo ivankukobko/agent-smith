@@ -1,17 +1,76 @@
 //! `!command`: a command the user types runs in their own shell, in the workspace, like in a terminal. The user
 //! typed it, so it isn't approved or sandboxed; its output goes to the model with the next prompt.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use smith_core::CancellationToken;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 /// Most characters of the output passed to the model; the middle is cut.
 const MAX_MODEL_CHARS: usize = 30_000;
+/// Maximum bytes kept in memory from the start and from the end of a `!command`'s output (1 MiB each).
+const KEEP_BYTES: usize = 1024 * 1024;
+const DRAIN: Duration = Duration::from_secs(2);
 /// A command still running after this is stopped.
 const TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: u64,
+}
+
+impl Capture {
+    fn push(&mut self, mut bytes: &[u8]) {
+        let room = KEEP_BYTES.saturating_sub(self.head.len());
+        let (h, rest) = bytes.split_at(room.min(bytes.len()));
+        self.head.extend_from_slice(h);
+        bytes = rest;
+        self.tail.extend(bytes);
+        if self.tail.len() > KEEP_BYTES {
+            let excess = self.tail.len() - KEEP_BYTES;
+            self.tail.drain(..excess);
+            self.omitted += excess as u64;
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut bytes = self.head.clone();
+        if self.omitted > 0 {
+            bytes.extend_from_slice(
+                format!("\n[… {} bytes of output omitted …]\n", self.omitted).as_bytes(),
+            );
+        }
+        bytes.extend(self.tail.iter());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn spawn_reader(
+    mut stream: impl AsyncRead + Unpin + Send + 'static,
+    capture: Arc<Mutex<Capture>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    capture
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(&buf[..n]);
+                }
+            }
+        }
+    })
+}
 
 /// How a command ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +120,7 @@ pub(crate) async fn run(command: &str, root: &Path, cancel: &CancellationToken) 
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             return Ran {
@@ -72,27 +131,56 @@ pub(crate) async fn run(command: &str, root: &Path, cancel: &CancellationToken) 
         }
     };
     let pid = child.id();
-    let stop = |why| {
-        if let Some(pid) = pid {
-            smith_tools::kill_process_tree(pid);
-        }
-        Ran {
-            output: String::new(),
-            code: None,
-            stopped: Some(why),
-        }
-    };
-    tokio::select! {
-        out = child.wait_with_output() => match out {
-            Ok(out) => {
-                let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
-                output.push_str(&String::from_utf8_lossy(&out.stderr));
-                Ran { output, code: out.status.code(), stopped: None }
+    let capture = Arc::new(Mutex::new(Capture::default()));
+    let mut stdout_task = child
+        .stdout
+        .take()
+        .map(|s| spawn_reader(s, capture.clone()));
+    let mut stderr_task = child
+        .stderr
+        .take()
+        .map(|s| spawn_reader(s, capture.clone()));
+    let (status, stopped) = tokio::select! {
+        res = child.wait() => match res {
+            Ok(status) => (Some(status), None),
+            Err(e) => {
+                if let Some(pid) = pid {
+                    smith_tools::kill_process_tree(pid);
+                }
+                tokio::join!(drain_reader(stdout_task.take()), drain_reader(stderr_task.take()));
+                return Ran { output: format!("couldn't read the output: {e}"), code: None, stopped: None };
             }
-            Err(e) => Ran { output: format!("couldn't read the output: {e}"), code: None, stopped: None },
         },
-        () = cancel.cancelled() => stop("stopped with Ctrl+C"),
-        () = tokio::time::sleep(TIMEOUT) => stop("stopped after 10 minutes"),
+        () = cancel.cancelled() => (None, Some("stopped with Ctrl+C")),
+        () = tokio::time::sleep(TIMEOUT) => (None, Some("stopped after 10 minutes")),
+    };
+    if let Some(pid) = pid {
+        smith_tools::kill_process_tree(pid);
+    }
+    if stopped.is_some() {
+        let _ = tokio::time::timeout(DRAIN, child.wait()).await;
+    }
+    tokio::join!(
+        drain_reader(stdout_task.take()),
+        drain_reader(stderr_task.take())
+    );
+    let output = capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .text();
+    Ran {
+        output,
+        code: status.and_then(|s| s.code()),
+        stopped,
+    }
+}
+
+async fn drain_reader(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(h) = task {
+        let abort = h.abort_handle();
+        if tokio::time::timeout(DRAIN, h).await.is_err() {
+            abort.abort();
+        }
     }
 }
 

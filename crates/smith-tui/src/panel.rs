@@ -180,14 +180,52 @@ impl Sampler {
     }
 }
 
+/// Runs a short-lived probe command (`ioreg`, `nvidia-smi`) with a hard timeout so a wedged driver
+/// never blocks the background sampler thread.
+fn probe_stdout(program: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = pipe.take(512 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(target_os = "macos")]
 fn read_gpu() -> Option<Gpu> {
     // The GPU driver's statistics, readable without root.
-    let out = Command::new("/usr/sbin/ioreg")
-        .args(["-r", "-c", "IOAccelerator", "-d", "1"])
-        .output()
-        .ok()?;
-    parse_ioreg(&String::from_utf8_lossy(&out.stdout))
+    let out = probe_stdout("/usr/sbin/ioreg", &["-r", "-c", "IOAccelerator", "-d", "1"])?;
+    parse_ioreg(&out)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -216,15 +254,14 @@ fn parse_ioreg(text: &str) -> Option<Gpu> {
 
 #[cfg(not(target_os = "macos"))]
 fn nvidia_smi() -> Option<Gpu> {
-    let out = Command::new("nvidia-smi")
-        .args([
+    let out = probe_stdout(
+        "nvidia-smi",
+        &[
             "--query-gpu=utilization.gpu,memory.used,memory.total",
             "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    parse_nvidia(&String::from_utf8_lossy(&out.stdout))
+        ],
+    )?;
+    parse_nvidia(&out)
 }
 
 /// `91, 5000, 8192` (percent, MiB, MiB): the first GPU's line.
@@ -233,7 +270,7 @@ fn parse_nvidia(text: &str) -> Option<Gpu> {
     let line = text.lines().next()?;
     let mut fields = line.split(',').map(|f| f.trim().parse::<u64>().ok());
     let busy = fields.next()??;
-    let mib = |v: Option<Option<u64>>| v.flatten().map(|m| m * 1024 * 1024);
+    let mib = |v: Option<Option<u64>>| v.flatten().and_then(|m| m.checked_mul(1024 * 1024));
     Some(Gpu {
         busy_percent: u32::try_from(busy).unwrap_or(100),
         memory_used: mib(fields.next()),
@@ -432,7 +469,7 @@ pub fn lines(
                     },
                 )];
                 if let Some(q) = &m.quantization {
-                    first.push(Span::styled(format!("  {q}"), dim));
+                    first.push(Span::styled(format!("  {}", printable(q)), dim));
                 }
                 out.push(Line::from(first));
                 let mut facts = Vec::new();
@@ -617,7 +654,10 @@ fn goal_lines(
     } else {
         "stopped".to_owned()
     };
-    out.push(Line::from(Span::styled(truncate(&state, width), style)));
+    out.push(Line::from(Span::styled(
+        truncate(&printable(&state), width),
+        style,
+    )));
     out.push(Line::default());
     out
 }

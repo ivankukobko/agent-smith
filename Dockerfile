@@ -21,8 +21,9 @@ RUN cargo build --release --locked -p smith-cli \
 
 FROM debian:trixie-slim AS runtime
 # CA certificates: the TLS stack reads the OS trust store and refuses to start without one.
+# git: used by `/diff` in the TUI and by workspace tooling.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 smith
 COPY --from=build /usr/local/bin/smith /usr/local/bin/smith

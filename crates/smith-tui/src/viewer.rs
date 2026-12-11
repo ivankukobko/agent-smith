@@ -64,9 +64,9 @@ impl Viewer {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
             KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
             KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.scroll += 1,
+            KeyCode::Down | KeyCode::Char('j') => self.scroll = self.scroll.saturating_add(1),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(20),
-            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll += 20,
+            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll = self.scroll.saturating_add(20),
             KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
             // Clamped to the end when drawn.
             KeyCode::End | KeyCode::Char('G') => self.scroll = usize::MAX,

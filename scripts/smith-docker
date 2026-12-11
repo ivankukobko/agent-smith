@@ -31,12 +31,44 @@ docker image inspect "$image" >/dev/null 2>&1 \
 [ -d "$config_dir" ] || die "config dir $config_dir not found; run scripts/install-dev.sh"
 mkdir -p "$state_dir"
 
+# Parse top-level flags first so `-C`/`--cwd` controls which directory is mounted and `--resume`
+# doesn't get mistaken for a subcommand.
+subcommand=""
+cwd_override=""
+expect_value=""
+for arg in "$@"; do
+  if [ -n "$expect_value" ]; then
+    if [ "$expect_value" = "cwd" ]; then cwd_override="$arg"; fi
+    expect_value=""
+    continue
+  fi
+  case "$arg" in
+    --cwd|-C) expect_value="cwd" ;;
+    --cwd=*) cwd_override="${arg#--cwd=}" ;;
+    -C=*) cwd_override="${arg#-C=}" ;;
+    --model|--approval|--resume) expect_value="other" ;;
+    --model=*|--approval=*|--resume=*) ;;
+    -*) ;;
+    *) subcommand="$arg"; break ;;
+  esac
+done
+
+if [ -n "$cwd_override" ]; then
+  here="$(cd "$cwd_override" 2>/dev/null && pwd -P)" \
+    || die "directory not found: $cwd_override"
+else
+  here="$(pwd -P)"
+fi
+
 # Mount the whole project so subfolders behave like the native binary, and start in the same folder.
-root="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
-here="$(pwd -P)"
+root="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$here")"
+home_real="$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
+if [ "$root" = "/" ] || [ "$root" = "$home_real" ]; then
+  die "refusing to mount $root into the container; run from a project directory or pass -C <dir>"
+fi
 
 args=(
-  run --rm
+  run --rm --init
   --volume "$root:$root"
   --volume "$state_dir:/state"
   --env AGENT_SMITH_STATE_DIR=/state
@@ -49,20 +81,9 @@ args=(
   --security-opt no-new-privileges
 )
 
-# The subcommand: the first argument that is neither a flag nor a flag's value (`smith -C sub trust`).
-subcommand=""
-expect_value=0
-for arg in "$@"; do
-  if [ "$expect_value" = 1 ]; then expect_value=0; continue; fi
-  case "$arg" in
-    --model|--approval|--cwd|-C) expect_value=1 ;;
-    -*) ;;
-    *) subcommand="$arg"; break ;;
-  esac
-done
-
-# `smith trust` writes the trust store; everything else only reads config.
-if [ "$subcommand" = "trust" ]; then
+# `smith trust` and the interactive TUI (`subcommand=""`, which can trust projects or save default_model)
+# need write access to config; non-interactive subcommands only read config.
+if [ "$subcommand" = "trust" ] || [ -z "$subcommand" ]; then
   args+=(--volume "$config_dir:/config")
 else
   args+=(--volume "$config_dir:/config:ro")
