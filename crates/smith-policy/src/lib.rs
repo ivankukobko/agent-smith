@@ -293,13 +293,25 @@ impl Policy {
     }
 
     /// What an "always allow" answer to `action` may cover for the rest of a session, or `None` if it should
-    /// not be offered: for commands, the programs and their subcommands (`cargo test`, so `cargo publish` asks
-    /// again); never for commands that matched an `ask` rule or that can't be fully checked.
+    /// not be offered:
+    /// - for `web_fetch` / host-bearing network calls, the single host (`web_fetch:docs.rs`), never all of the
+    ///   internet;
+    /// - for commands, the programs and their subcommands (`cargo test`, so `cargo publish` asks again); never
+    ///   for commands with redirects/writes, `ask` matches, opaque lines, destructive mutators, or flagged
+    ///   invocations of multi-subcommand/interpreter programs (e.g. `git --no-pager`, `rm -f`, `python3 -c`).
     pub fn approval_scope(&self, tool: &str, action: &Action) -> Option<String> {
+        if action.kind == ToolKind::Network {
+            return match action.hosts.as_slice() {
+                [host] => Some(format!("{tool}:{host}")),
+                [] => Some(tool.to_owned()),
+                _ => None,
+            };
+        }
         if action.kind != ToolKind::Execute {
             return Some(tool.to_owned());
         }
         if action.opaque.is_some()
+            || !action.writes.is_empty()
             || action.commands.is_empty()
             || action
                 .commands
@@ -308,17 +320,25 @@ impl Policy {
         {
             return None;
         }
-        let parts: Vec<String> = action
-            .commands
-            .iter()
-            .map(|argv| {
-                let program = program_name(&argv[0]);
-                match argv.get(1).filter(|a| !a.starts_with('-')) {
-                    Some(sub) => format!("{program} {sub}"),
-                    None => program,
-                }
-            })
-            .collect();
+        const BARE_FLAG_SAFE: &[&str] = &[
+            "ls", "cat", "head", "tail", "wc", "grep", "rg", "fd", "pwd", "echo", "stat", "file",
+            "which", "uname", "date", "tree", "diff", "sort", "uniq", "cut", "tr", "true", "false",
+        ];
+        const NO_ALWAYS: &[&str] = &[
+            "rm", "mv", "dd", "chmod", "chown", "chgrp", "ln", "cp", "truncate", "tee",
+        ];
+        let mut parts = Vec::with_capacity(action.commands.len());
+        for argv in &action.commands {
+            let program = program_name(&argv[0]);
+            if NO_ALWAYS.contains(&program.as_str()) {
+                return None;
+            }
+            match argv.get(1) {
+                Some(sub) if !sub.starts_with('-') => parts.push(format!("{program} {sub}")),
+                Some(_) if !BARE_FLAG_SAFE.contains(&program.as_str()) => return None,
+                _ => parts.push(program),
+            }
+        }
         Some(parts.join(", "))
     }
 
@@ -695,6 +715,31 @@ mod tests {
             p.approval_scope("edit_file", &Action::new(ToolKind::Edit))
                 .as_deref(),
             Some("edit_file")
+        );
+        assert_eq!(
+            p.approval_scope(
+                "web_fetch",
+                &Action::new(ToolKind::Network).fetching("docs.rs".into())
+            )
+            .as_deref(),
+            Some("web_fetch:docs.rs")
+        );
+        assert_eq!(
+            p.approval_scope("shell", &line("git --no-pager log")),
+            None,
+            "flagged multi-subcommand program must not scope to bare git"
+        );
+        assert_eq!(
+            p.approval_scope("shell", &line("rm -f tmp.txt")),
+            None,
+            "destructive mutator must not get session always-allow"
+        );
+        let mut with_write = line("echo hi");
+        with_write.writes.push(PathBuf::from("/work/out.txt"));
+        assert_eq!(
+            p.approval_scope("shell", &with_write),
+            None,
+            "redirected write must not scope to bare echo"
         );
     }
 

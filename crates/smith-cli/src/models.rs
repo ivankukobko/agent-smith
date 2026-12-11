@@ -81,6 +81,7 @@ async fn find_at(
 ) -> Vec<Found> {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
     {
@@ -320,6 +321,7 @@ pub(crate) async fn reload_model(
     let origin = base.strip_suffix("/v1").unwrap_or(base);
     let client = reqwest::Client::builder()
         .timeout(LOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
@@ -422,6 +424,7 @@ pub(crate) async fn server_status(config: &Config, id: &str) -> Option<Result<Se
     let base = provider.base_url.as_deref().filter(|u| is_loopback(u))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .ok()?;
@@ -530,13 +533,24 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Option<Value> {
 }
 
 pub(crate) fn is_loopback(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let host = if let Some(v6) = rest.strip_prefix('[') {
-        v6.split(']').next().unwrap_or_default()
-    } else {
-        rest.split([':', '/']).next().unwrap_or_default()
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// 16384 → "16K".
@@ -873,6 +887,8 @@ mod tests {
         assert!(is_loopback("http://[::1]:8080"));
         assert!(!is_loopback("https://openrouter.ai/api/v1"));
         assert!(!is_loopback("http://localhost.evil.example/v1"));
+        assert!(!is_loopback("http://localhost:x@attacker.example/v1"));
+        assert!(!is_loopback("http://127.0.0.1:@attacker.example/v1"));
     }
 
     #[test]

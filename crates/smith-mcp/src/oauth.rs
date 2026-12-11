@@ -31,7 +31,8 @@ use sha2::{Digest, Sha256};
 
 use crate::client::McpError;
 use crate::http::{
-    TokenSource, auth_param, error_chain, http_client, read_capped, runtime, url_allowed,
+    TokenSource, auth_param, error_chain, http_client, oauth_endpoint_allowed, read_capped,
+    runtime, url_allowed,
 };
 
 /// Tokens expiring sooner than this are refreshed before use.
@@ -179,7 +180,7 @@ pub fn login(
             "{resource} is neither https:// nor http:// on this machine"
         )));
     }
-    let client = http_client(true)?;
+    let client = http_client(false)?;
     let server = runtime().block_on(discover(&client, target, &resource))?;
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -370,10 +371,10 @@ async fn discover(
         .into_iter()
         .chain(server.registration_endpoint.as_ref())
     {
-        let ok = Url::parse(endpoint).is_ok_and(|u| url_allowed(&u));
+        let ok = Url::parse(endpoint).is_ok_and(|u| oauth_endpoint_allowed(&u, resource));
         if !ok {
             return Err(McpError::Protocol(format!(
-                "refusing the endpoint {endpoint:?}: it must be https://"
+                "refusing the endpoint {endpoint:?}: it must be a valid https:// endpoint"
             )));
         }
     }
@@ -684,6 +685,16 @@ impl TokenSource for OAuthTokens {
             ];
             if let Some(secret) = &credentials.client_secret {
                 form.push(("client_secret", secret.clone()));
+            }
+            let resource_url =
+                Url::parse(&self.target.url).map_err(|e| format!("bad server url: {e}"))?;
+            let token_url = Url::parse(&credentials.token_endpoint)
+                .map_err(|e| format!("bad token_endpoint: {e}"))?;
+            if !oauth_endpoint_allowed(&token_url, &resource_url) {
+                return Err(format!(
+                    "refusing token_endpoint {:?}",
+                    credentials.token_endpoint
+                ));
             }
             let tokens = token_request(&self.client, &credentials.token_endpoint, &form)
                 .await

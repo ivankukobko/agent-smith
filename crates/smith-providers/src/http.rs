@@ -25,6 +25,7 @@ impl Http {
     pub(crate) fn new(options: HttpOptions) -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
             .connect_timeout(options.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("agent-smith/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| ProviderError::Config(format!("HTTP client: {}", error_chain(&e))))?;

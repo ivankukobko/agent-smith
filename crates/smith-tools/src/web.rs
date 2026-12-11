@@ -55,14 +55,21 @@ impl WebFetch {
             .user_agent(concat!("agent-smith/", env!("CARGO_PKG_VERSION")))
             .timeout(TIMEOUT)
             .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let same_host = attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|first| same_site(first, attempt.url()));
+                let first = attempt.previous().first();
+                let next = attempt.url();
+                let same_host = first.is_some_and(|first| same_site(first, next));
+                let no_downgrade = first
+                    .is_some_and(|first| !(first.scheme() == "https" && next.scheme() == "http"));
+                let no_creds = next.username().is_empty() && next.password().is_none();
                 if attempt.previous().len() > MAX_REDIRECTS {
                     attempt.error("too many redirects")
-                } else if same_host && matches!(attempt.url().scheme(), "http" | "https") {
+                } else if same_host
+                    && no_downgrade
+                    && no_creds
+                    && matches!(next.scheme(), "http" | "https")
+                {
                     attempt.follow()
                 } else {
                     attempt.stop()
@@ -85,11 +92,17 @@ impl reqwest::dns::Resolve for PublicOnly {
             let host = name.as_str().to_owned();
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let local = host.eq_ignore_ascii_case("localhost");
+            let local = host.trim_end_matches('.').eq_ignore_ascii_case("localhost");
             let public: Vec<SocketAddr> = addrs
                 .iter()
                 .copied()
-                .filter(|a| local || is_public(a.ip()))
+                .filter(|a| {
+                    if local {
+                        a.ip().is_loopback()
+                    } else {
+                        is_public(a.ip())
+                    }
+                })
                 .collect();
             if public.is_empty() && !addrs.is_empty() {
                 return Err(format!(
@@ -103,11 +116,12 @@ impl reqwest::dns::Resolve for PublicOnly {
     }
 }
 
-/// Whether `ip` is on the public internet: not loopback, private, link-local, shared, multicast and so on.
+/// Whether `ip` is on the public internet: not loopback, private, link-local, shared, multicast, NAT64,
+/// 6to4, Teredo, documentation, or other RFC 6890 non-global ranges.
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -117,6 +131,8 @@ pub fn is_public(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || a == 0
                 || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 88 && c == 99)
                 || (a == 198 && (b == 18 || b == 19))
                 || a >= 240)
         }
@@ -124,26 +140,46 @@ pub fn is_public(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
+            let segs = v6.segments();
+            // Only global unicast (2000::/3) can be public; this automatically blocks ::/96,
+            // ::ffff:0:0:0/96, 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64), 100::/64, fc00::/7, fe80::/10,
+            // fec0::/10, and ff00::/8.
+            if (segs[0] & 0xe000) != 0x2000 {
+                return false;
+            }
+            // Exclude special-use ranges inside 2000::/3: Teredo (2001::/32), benchmarking (2001:2::/48),
+            // documentation (2001:db8::/32), ORCHID/IETF protocol assignments (2001::/23), 6to4 (2002::/16).
+            if (segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || segs[0] == 0x2002
+            {
+                return false;
+            }
+            true
         }
     }
 }
 
-/// Whether a redirect from `a` to `b` stays on the same host (`www.` in front or not).
+/// Whether a redirect from `a` to `b` stays on the same site (`www.` in front or not) and port (allowing
+/// default `http` -> `https` upgrade from port 80 to 443, never arbitrary port pivots or `https` -> `http`).
 fn same_site(a: &url::Url, b: &url::Url) -> bool {
     let bare = |u: &url::Url| {
         let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
         host.strip_prefix("www.").map(str::to_owned).unwrap_or(host)
     };
-    a.host_str().is_some() && bare(a) == bare(b)
+    if a.host_str().is_none() || bare(a) != bare(b) {
+        return false;
+    }
+    if a.scheme() == "https" && b.scheme() == "http" {
+        return false;
+    }
+    let same_port = a.port_or_known_default() == b.port_or_known_default();
+    let http_to_https_default =
+        a.scheme() == "http" && b.scheme() == "https" && a.port().is_none() && b.port().is_none();
+    same_port || http_to_https_default
 }
 
-/// The URL, checked: http(s), a host, no user name or password.
+/// The URL, checked: http(s), a host, no user name or password, and no private/metadata IP literals.
 fn parse_url(input: &str) -> Result<url::Url, ToolError> {
     let url = url::Url::parse(input.trim())
         .map_err(|e| ToolError::InvalidInput(format!("{input:?} isn't a URL: {e}")))?;
@@ -158,8 +194,22 @@ fn parse_url(input: &str) -> Result<url::Url, ToolError> {
             "URLs with a user name or password aren't fetched".into(),
         ));
     }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err(ToolError::InvalidInput(format!("{input:?} has no host")));
+    match url.host() {
+        None => return Err(ToolError::InvalidInput(format!("{input:?} has no host"))),
+        Some(url::Host::Domain(d)) if d.is_empty() => {
+            return Err(ToolError::InvalidInput(format!("{input:?} has no host")));
+        }
+        Some(url::Host::Ipv4(ip)) if !is_public(IpAddr::V4(ip)) && !ip.is_loopback() => {
+            return Err(ToolError::Denied(format!(
+                "{ip} is a private or local address, which web_fetch refuses"
+            )));
+        }
+        Some(url::Host::Ipv6(ip)) if !is_public(IpAddr::V6(ip)) && !ip.is_loopback() => {
+            return Err(ToolError::Denied(format!(
+                "{ip} is a private or local address, which web_fetch refuses"
+            )));
+        }
+        _ => {}
     }
     Ok(url)
 }
@@ -432,6 +482,11 @@ mod tests {
             "fe80::1",
             "::ffff:127.0.0.1",
             "224.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "::127.0.0.1",
+            "2001:db8::1",
+            "2002:c000:204::1",
+            "2001::1",
         ] {
             assert!(!is_public(ip.parse().expect("ip")), "{ip}");
         }
@@ -442,6 +497,9 @@ mod tests {
         assert!(parse_url("https://docs.rs/serde").is_ok());
         assert!(parse_url("file:///etc/passwd").is_err());
         assert!(parse_url("https://user:pw@example.com/").is_err());
+        assert!(parse_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(parse_url("http://10.0.0.1/admin").is_err());
+        assert!(parse_url("http://[64:ff9b::169.254.169.254]/").is_err());
         assert!(parse_url("not a url").is_err());
         assert_eq!(
             host_of(&parse_url("http://[::1]:8080/").expect("url")),
@@ -455,6 +513,14 @@ mod tests {
         assert!(same_site(
             &url("http://docs.rs/"),
             &url("https://www.docs.rs/")
+        ));
+        assert!(!same_site(
+            &url("https://docs.rs/"),
+            &url("http://docs.rs/")
+        ));
+        assert!(!same_site(
+            &url("http://localhost:3000/"),
+            &url("http://localhost:11434/")
         ));
         assert!(!same_site(
             &url("https://docs.rs/"),

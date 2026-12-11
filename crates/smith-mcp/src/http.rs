@@ -56,10 +56,63 @@ pub(crate) fn http_client(redirects: bool) -> Result<reqwest::Client, McpError> 
 
 /// Whether credentials may be sent to `url`: HTTPS, or plain HTTP to this machine only.
 pub(crate) fn url_allowed(url: &Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
     match url.scheme() {
         "https" => url.host().is_some(),
-        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        "http" => is_loopback_url(url),
         _ => false,
+    }
+}
+
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Whether a discovered OAuth endpoint `endpoint` may be contacted for `resource`.
+/// Remote `https://` MCP servers may only direct OAuth requests to remote `https://` endpoints (never
+/// loopback, link-local, or private IP literals).
+pub(crate) fn oauth_endpoint_allowed(endpoint: &Url, resource: &Url) -> bool {
+    if !url_allowed(endpoint) {
+        return false;
+    }
+    if is_loopback_url(resource) {
+        return true;
+    }
+    if endpoint.scheme() != "https" || is_loopback_url(endpoint) {
+        return false;
+    }
+    match endpoint.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                let [a, b, ..] = v4.octets();
+                return !(v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || a == 0
+                    || (a == 100 && (64..128).contains(&b)));
+            }
+            (ip.segments()[0] & 0xe000) == 0x2000
+        }
+        Some(url::Host::Domain(d)) => !d.is_empty(),
+        None => false,
     }
 }
 
