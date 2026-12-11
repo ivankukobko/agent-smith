@@ -9,7 +9,8 @@
 # paths in output match yours and ACP clients can send their own working directory. It is writable: whether the
 # agent may change files is up to the approval mode (`ask` by default), and `smith undo` reverts its changes.
 # The container runs as your user, so files it writes are yours. Checkpoints are kept on the host in
-# $AGENT_SMITH_DOCKER_STATE, so undo works across runs.
+# $AGENT_SMITH_DOCKER_STATE, so undo works across runs. On Docker Desktop, set `sandbox.mode = "container"` in the
+# config: the Linux sandbox can't work with its file sharing, and this container is then the sandbox.
 # Installed as `smith` by scripts/install-dev.sh.
 #
 # Environment:

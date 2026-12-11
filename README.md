@@ -60,7 +60,9 @@ model Ollama lists, or `--model provider/name`; an existing file is kept), and l
 
 The wrapper mounts the current git repository (or the current directory, outside a repository) at the same path
 inside the container, starts in the current directory, runs as your user and drops all container capabilities.
-Checkpoints for `smith undo` are kept in `~/.local/state/agent-smith-docker`. Ollama on the host is reached
+Checkpoints for `smith undo` are kept in `~/.local/state/agent-smith-docker`. On macOS the config it writes sets
+`sandbox.mode = "container"` (see "When smith itself runs in a container" below), because Docker Desktop's file sharing and the Linux
+sandbox don't work together. Ollama on the host is reached
 as `host.docker.internal`. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
 `AGENT_SMITH_MODEL` and `AGENT_SMITH_APPROVAL` are passed through when set.
 
@@ -143,7 +145,8 @@ started is stopped. Whether a command runs is decided by the policy:
 - otherwise the approval mode decides: `auto` runs commands without asking, but only where a sandbox is active.
 
 On Linux (Landlock + seccomp; kernel 5.13+, also inside Docker, but not for a project on Docker Desktop's file
-sharing, which Landlock can't see into: smith then warns and asks) and macOS (Seatbelt), every command runs in a
+sharing, which Landlock can't see into: smith then warns and asks, see `sandbox.mode = "container"` below) and
+macOS (Seatbelt), every command runs in a
 sandbox: it can write only in the workspace, temp directories and build caches, can't read `~/.ssh`, `~/.aws`
 and the other `read_deny` paths, has no network, and can't see the agent's environment. macOS also keeps it out of
 `.env` files and `.git/hooks` inside the workspace; Linux can't (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
@@ -151,6 +154,14 @@ On macOS a command also can't reach other programs' services (the keychain, the 
 `network = true` it may ask the system whether a server's certificate is trusted. Neither sandbox lets commands
 write to your terminal (`/dev/tty`).
 Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
+
+When smith itself runs in a container (the Docker wrapper above), `sandbox.mode = "container"` makes the container
+the sandbox: smith adds no file rules, so commands can use whatever is mounted into it, and they still get no
+network, a scrubbed environment, and no way to read smith's process (where the API keys are) or signal it. Use it
+on Docker Desktop, where the OS sandbox can't work with the project's files. What is mounted is what's at stake:
+in the wrapper that is the project, the checkpoint and session directory, and (in the interactive UI and
+`smith trust`) the config directory, so a command could change your config or trusted projects for later runs.
+smith refuses this mode outside a container.
 
 ```bash
 smith sandbox                                   # what commands may do here

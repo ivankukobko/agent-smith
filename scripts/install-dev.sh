@@ -62,6 +62,12 @@ else
     echo "# Inside the container, the host's Ollama is host.docker.internal, not localhost."
     echo "[providers.ollama]"
     echo "base_url = \"$container_ollama_url/v1\""
+    if [ "$(uname -s)" = "Darwin" ]; then
+      echo
+      echo "# Docker Desktop's file sharing and the Linux sandbox don't work together: the container is the sandbox."
+      echo "[sandbox]"
+      echo "mode = \"container\""
+    fi
   } > "$config"
   echo "wrote $config${model:+ (default_model = $model)}"
 fi

@@ -30,6 +30,10 @@ pub const HELPER_ARG: &str = "__sandbox-exec";
 pub enum Backend {
     LinuxLandlock,
     MacosSeatbelt,
+    /// smith itself runs in a container, which is what limits the files commands reach (`sandbox.mode =
+    /// "container"`). Linux only: commands still get no network and can't reach smith's process (Landlock and
+    /// seccomp, without file rules).
+    Container,
 }
 
 impl Backend {
@@ -46,10 +50,37 @@ impl Backend {
         None
     }
 
+    /// The container backend, if smith runs in a Linux container; otherwise why not.
+    pub fn detect_container() -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        {
+            if !linux::in_container() {
+                return Err("sandbox.mode is \"container\" but smith doesn't seem to run in one (no /.dockerenv, \
+                     /run/.containerenv, `container` variable or container cgroup)"
+                    .into());
+            }
+            if !linux::available() {
+                return Err(
+                    "the container sandbox needs Landlock (kernel 5.13+) and seccomp, \
+                     which this kernel or architecture doesn't have"
+                        .into(),
+                );
+            }
+            Ok(Backend::Container)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(
+            "sandbox.mode is \"container\", which is for smith running inside a Linux container \
+             (scripts/smith-docker)"
+                .into(),
+        )
+    }
+
     pub fn describe(self) -> &'static str {
         match self {
             Backend::LinuxLandlock => "Linux Landlock + seccomp",
             Backend::MacosSeatbelt => "macOS Seatbelt (sandbox-exec)",
+            Backend::Container => "the container smith runs in, + seccomp",
         }
     }
 }
@@ -67,6 +98,10 @@ pub struct Spec {
     pub protected: Vec<PathBuf>,
     /// Allow network access.
     pub network: bool,
+    /// Leave files to the container smith runs in: no file rules, so `writable`, `deny` and `protected` don't
+    /// apply (the container backend).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container: bool,
 }
 
 impl Spec {
@@ -130,6 +165,16 @@ impl Spec {
             deny,
             protected,
             network,
+            container: false,
+        }
+    }
+
+    /// The spec for the container backend: only the network setting applies.
+    pub fn for_container(network: bool) -> Self {
+        Self {
+            network,
+            container: true,
+            ..Self::default()
         }
     }
 }
@@ -189,7 +234,8 @@ impl Sandbox {
             Ok(status) if !status.success() => {
                 let fs = fs_type(dir).map_or_else(String::new, |t| format!(" (a {t} filesystem)"));
                 let hint = if fs.contains("fakeowner") {
-                    "; Docker Desktop's file sharing does this, a Docker volume or Docker on a Linux host doesn't"
+                    "; Docker Desktop's file sharing does this, a Docker volume or Docker on a Linux host doesn't \
+                     (in scripts/smith-docker, `sandbox.mode = \"container\"` uses the container as the sandbox)"
                 } else {
                     ""
                 };
@@ -207,7 +253,7 @@ impl Sandbox {
     pub fn wrap(&self, program: &Path, args: &[OsString]) -> (PathBuf, Vec<OsString>) {
         let mut out: Vec<OsString> = Vec::new();
         let runner = match self.backend {
-            Backend::LinuxLandlock => {
+            Backend::LinuxLandlock | Backend::Container => {
                 out.push(HELPER_ARG.into());
                 out.push(serde_json::to_string(&self.spec).unwrap_or_default().into());
                 self.helper.clone()
@@ -303,6 +349,22 @@ pub fn literal_prefix(pattern: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_container_spec_keeps_only_the_network_setting() {
+        let spec = Spec::for_container(false);
+        assert!(spec.container && !spec.network);
+        assert!(spec.writable.is_empty() && spec.deny.is_empty() && spec.protected.is_empty());
+        // The helper reads the spec back as JSON: an OS spec must not come back as a container one.
+        let os = Spec::for_workspace(Path::new("/"), None, vec![], &[], false);
+        let json = serde_json::to_string(&os).expect("json");
+        assert!(!json.contains("container"));
+        let back: Spec = serde_json::from_str(&json).expect("spec");
+        assert!(!back.container);
+        let back: Spec =
+            serde_json::from_str(&serde_json::to_string(&spec).expect("json")).expect("spec");
+        assert!(back.container);
+    }
 
     #[test]
     fn the_deepest_mount_decides_the_filesystem() {

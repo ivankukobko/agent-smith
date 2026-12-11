@@ -312,6 +312,13 @@ fn sandbox(
             "network:   {}",
             if spec.network { "allowed" } else { "blocked" }
         )?;
+        if spec.container {
+            writeln!(
+                out,
+                "files:     whatever the container allows (no file rules of smith's own)"
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
         writeln!(out, "writable:")?;
         for p in &spec.writable {
             writeln!(out, "  {}", p.display())?;

@@ -79,7 +79,7 @@ pub(crate) fn build_session(
             "auto mode without a sandbox: commands still ask before they run (edits don't)".into(),
         );
     }
-    let sandbox_note = sandbox.as_ref().map(|sb| sandbox_prompt(sb.spec().network));
+    let sandbox_note = sandbox.as_ref().map(|sb| sandbox_prompt(sb.spec()));
     let mcp = start_mcp(&config, &workspace, sandbox.as_deref(), editor_servers);
     notices.extend(mcp.notices);
     let sandbox_for_diff = sandbox.clone();
@@ -172,30 +172,37 @@ pub(crate) fn command_sandbox(
     workspace: &Workspace,
     policy: &Policy,
 ) -> (Option<Arc<Sandbox>>, Option<String>) {
-    let unavailable = match config.sandbox.mode {
+    let backend = match config.sandbox.mode {
         SandboxMode::None => {
             return (
                 None,
                 Some("sandbox.mode is \"none\": commands run with your full permissions, so they always ask unless an allow rule matches".into()),
             );
         }
-        SandboxMode::Container => "the container sandbox is not implemented yet",
-        SandboxMode::Os => {
-            "no OS sandbox is available here (Linux needs Landlock, kernel 5.13+; macOS needs sandbox-exec)"
+        SandboxMode::Container => Backend::detect_container(),
+        SandboxMode::Os => Backend::detect().ok_or_else(|| {
+            "no OS sandbox is available here (Linux needs Landlock, kernel 5.13+; macOS needs sandbox-exec)".into()
+        }),
+    };
+    let without = |why: &str| {
+        format!(
+            "warning: {why}, so commands always ask unless an allow rule matches, and run with your full permissions"
+        )
+    };
+    let (backend, helper) = match (backend, std::env::current_exe()) {
+        (Ok(backend), Ok(helper)) => (backend, helper),
+        (Err(why), _) => return (None, Some(without(&why))),
+        (_, Err(e)) => {
+            return (
+                None,
+                Some(without(&format!("smith can't find its own binary ({e})"))),
+            );
         }
     };
-    let detected = match config.sandbox.mode {
-        SandboxMode::Os => Backend::detect(),
-        _ => None,
-    };
-    let (Some(backend), Ok(helper)) = (detected, std::env::current_exe()) else {
-        return (
-            None,
-            Some(format!(
-                "warning: {unavailable}, so commands always ask unless an allow rule matches, and run with your full permissions"
-            )),
-        );
-    };
+    if backend == Backend::Container {
+        let spec = Spec::for_container(config.sandbox.network);
+        return (Some(Arc::new(Sandbox::new(backend, spec, helper))), None);
+    }
     let home = smith_policy::home_dir();
     // `~/x` in writable_roots is relative to the home directory.
     let writable: Vec<PathBuf> = config
@@ -217,12 +224,7 @@ pub(crate) fn command_sandbox(
     );
     let sandbox = Sandbox::new(backend, spec, helper);
     if let Err(why) = sandbox.check_dir(workspace.root()) {
-        return (
-            None,
-            Some(format!(
-                "warning: {why}, so commands always ask unless an allow rule matches, and run with your full permissions"
-            )),
-        );
+        return (None, Some(without(&why)));
     }
     (Some(Arc::new(sandbox)), None)
 }
@@ -356,12 +358,19 @@ pub(crate) fn start_mcp(
 }
 
 /// What the model should know about the sandbox, so it doesn't fight it.
-fn sandbox_prompt(network: bool) -> String {
-    let network = if network {
+fn sandbox_prompt(spec: &smith_sandbox::Spec) -> String {
+    let network = if spec.network {
         "they have network access"
     } else {
         "they have no network access (no downloads, package installs or git fetch/push)"
     };
+    if spec.container {
+        return format!(
+            "- Commands run in the container you run in, which limits what they can reach, and {network}. \
+             A network error comes from the sandbox: tell the user what you needed instead of trying to get \
+             around it.\n"
+        );
+    }
     format!(
         "- Commands run in a sandbox: they can write only inside the workspace, temp directories and build caches, \
          can't read credentials, and {network}. A \"Permission denied\" or \"Operation not permitted\" outside \

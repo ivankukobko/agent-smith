@@ -41,6 +41,25 @@ pub fn available() -> bool {
             .is_ok()
 }
 
+/// Whether this process looks like it runs in a container: Docker's `/.dockerenv`, Podman's
+/// `/run/.containerenv`, the `container` variable systemd-nspawn and Podman set, a Kubernetes pod, or a container
+/// runtime in PID 1's cgroup.
+pub fn in_container() -> bool {
+    let var = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+        || var("container")
+        || var("KUBERNETES_SERVICE_HOST")
+        || std::fs::read_to_string("/proc/1/cgroup").is_ok_and(|c| cgroup_says_container(&c))
+}
+
+/// Whether a `/proc/<pid>/cgroup` names a container runtime (cgroup v1 paths do; v2 inside a container is just `/`).
+pub(crate) fn cgroup_says_container(cgroup: &str) -> bool {
+    ["docker", "kubepods", "containerd", "libpod", "lxc"]
+        .iter()
+        .any(|runtime| cgroup.contains(runtime))
+}
+
 /// `args`: the spec as JSON, then the program and its arguments. Returns an exit code only on failure.
 pub fn helper(args: Vec<OsString>) -> i32 {
     let mut args = args.into_iter();
@@ -68,6 +87,9 @@ pub fn helper(args: Vec<OsString>) -> i32 {
 }
 
 fn confine(spec: &Spec) -> Result<(), String> {
+    if spec.container {
+        return confine_in_container(spec);
+    }
     let denied = denied_prefixes(spec);
     let readable = read_roots(&denied);
     let writable = writable_roots(&spec.writable, &denied);
@@ -89,6 +111,35 @@ fn confine(spec: &Spec) -> Result<(), String> {
         .and_then(|r| r.add_rules(path_beneath_rules(&readable, read)))
         .and_then(|r| r.add_rules(path_beneath_rules(&writable, all)))
         .and_then(|r| r.add_rules(path_beneath_rules(DEVICES, all)))
+        .and_then(landlock::RulesetCreated::restrict_self)
+        .map_err(|e| format!("Landlock: {e}"))?;
+    if status.ruleset == RulesetStatus::NotEnforced {
+        return Err("Landlock is not supported by this kernel".into());
+    }
+    if !spec.network {
+        deny_network()?;
+    }
+    Ok(())
+}
+
+/// The container backend: files are left to the container, because Landlock can't grant access on some of what
+/// gets mounted into one (Docker Desktop's file sharing). A Landlock domain is still required, for what it does
+/// besides files: the command runs as smith's user, and the domain is what keeps it from ptracing smith or reading
+/// its `/proc/<pid>/environ` and memory, where the provider keys are; on newer kernels it also can't signal
+/// processes outside it or reach abstract Unix sockets. The domain handles only making device nodes, so no file
+/// access is held back. Then the seccomp network filter, as in the OS backend.
+fn confine_in_container(spec: &Spec) -> Result<(), String> {
+    let mut ruleset = landlock::Ruleset::default()
+        .handle_access(AccessFs::MakeChar | AccessFs::MakeBlock)
+        .map_err(|e| format!("Landlock: {e}"))?;
+    if !spec.network {
+        ruleset = ruleset
+            .scope(Scope::AbstractUnixSocket)
+            .map_err(|e| format!("Landlock: {e}"))?;
+    }
+    let status = ruleset
+        .scope(Scope::Signal)
+        .and_then(landlock::Ruleset::create)
         .and_then(landlock::RulesetCreated::restrict_self)
         .map_err(|e| format!("Landlock: {e}"))?;
     if status.ruleset == RulesetStatus::NotEnforced {
@@ -263,6 +314,18 @@ fn guard_x32(program: BpfProgram, _eperm: u32) -> BpfProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_runtimes_in_the_cgroup() {
+        assert!(cgroup_says_container("12:pids:/docker/3f1a9c\n"));
+        assert!(cgroup_says_container(
+            "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-1.scope\n"
+        ));
+        assert!(!cgroup_says_container("0::/\n"));
+        assert!(!cgroup_says_container(
+            "0::/user.slice/user-1000.slice/session-2.scope\n"
+        ));
+    }
 
     #[test]
     fn read_roots_leave_out_only_denied_paths() {

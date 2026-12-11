@@ -484,7 +484,10 @@ pub enum SandboxMode {
     /// The OS sandbox: Landlock + seccomp (Linux), Seatbelt (macOS). Windows v1 has none.
     #[default]
     Os,
-    /// Run commands and MCP servers in a container.
+    /// smith itself runs in a container (scripts/smith-docker), and that container limits the files commands
+    /// reach; smith adds no file rules. Commands still get no network (unless `network`), a scrubbed environment,
+    /// and no access to smith's process. Linux only; refused outside a container. For Docker Desktop, whose file
+    /// sharing Landlock can't work with.
     Container,
     /// No sandbox. Every command asks, unless an allow rule matches.
     None,

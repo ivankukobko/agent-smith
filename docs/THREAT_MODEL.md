@@ -85,12 +85,30 @@ runs on Linux (Landlock ABI 8 in Docker) and macOS and must not skip in CI.
 
 Side effects of the Linux approach: directories on the way to a denied path (`/`, `/home`, your home) can't be
 listed by commands, though everything in them that isn't denied can be opened. If no backend is available
-(old kernel, `sandbox.mode = "none"`, the not-yet-implemented `"container"` mode), commands always ask unless an
-allow rule matches, and `smith` says so at startup. The same holds for a workspace on a filesystem where
-Landlock rules don't take effect: on Docker Desktop's file sharing (`fakeowner`, what a macOS or Windows folder
-mounted into a container is on) the files a command opens aren't the inodes a rule was put on, so every existing
-file of the project would be refused. At startup a sandboxed `ls` of the workspace detects that, and the sandbox
-is reported unavailable there instead. Docker volumes and Docker on a Linux host aren't affected.
+(old kernel, `sandbox.mode = "none"`), commands always ask unless an allow rule matches, and `smith` says so at
+startup. The same holds for a workspace on a filesystem where Landlock rules don't take effect: on Docker
+Desktop's file sharing (`fakeowner`, what a macOS or Windows folder mounted into a container is on) the files a
+command opens aren't the inodes a rule was put on, so every existing file of the project would be refused. At
+startup a sandboxed `ls` of the workspace detects that, and the sandbox is reported unavailable there instead.
+Docker volumes and Docker on a Linux host aren't affected.
+
+### `sandbox.mode = "container"`
+
+For smith running inside a container (scripts/smith-docker), mainly on Docker Desktop. The container is the file
+boundary; smith adds no file rules of its own, so every file row of the Linux column above becomes "whatever is
+mounted". What still holds, checked by `container_mode_leaves_files_to_the_container_but_not_the_network_or_smith`:
+the seccomp network filter, the scrubbed environment, and a Landlock domain without file rules, which blocks
+ptrace-class access to smith (its `/proc/<pid>/environ` and memory, where the API keys are) and, on Linux 6.12+,
+signals and abstract Unix sockets outside the sandbox. Without Landlock the mode is refused, since commands run as
+smith's user and could read its environment otherwise. smith also refuses it when it finds no sign of a container
+(`/.dockerenv`, `/run/.containerenv`, the `container` variable, a Kubernetes pod, a runtime in PID 1's cgroup), so a
+host config can't silently drop the file rules; a project config can't set `sandbox.mode` without trust.
+
+Residual risk: commands can write whatever is mounted. In smith-docker that is the project, `/state` (checkpoints,
+sessions, audit log) and, for the interactive UI and `smith trust`, `/config`, so a command could change the user
+config or the trust store for later sessions (e.g. turn on `sandbox.network`, or trust a project config it wrote).
+Such a change takes effect only in a later session, and smith reports an untrusted or changed project config at
+startup, but nothing stops it within the container.
 
 On Windows v1 an allow rule means "run this **without asking and without a sandbox**". `smith doctor` and the
 approval UI must say that plainly. Keep Windows allowlists to read-only commands, or use the container/WSL backend.

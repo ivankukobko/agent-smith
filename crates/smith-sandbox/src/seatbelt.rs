@@ -293,6 +293,7 @@ mod tests {
             deny: vec!["/h/.ssh/**".into(), "**/.env".into()],
             protected: vec![PathBuf::from("/w/.git/hooks")],
             network: false,
+            container: false,
         };
         let p = profile(&spec);
         for part in [

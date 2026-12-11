@@ -57,7 +57,7 @@ stuck_repeat_threshold = 3
 max_goal_rounds = 20
 
 [sandbox]
-mode = "os"        # os | container | none
+mode = "os"        # os | container (smith runs in a container, e.g. scripts/smith-docker) | none
 network = false    # sandboxed commands get no network unless you turn this on
 
 # Rules match parsed argv: program + argument prefix. deny > ask > allow.

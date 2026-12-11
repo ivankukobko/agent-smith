@@ -214,3 +214,55 @@ fn status_lists_what_the_sandbox_allows() {
         "{stdout}"
     );
 }
+
+#[test]
+fn container_mode_leaves_files_to_the_container_but_not_the_network_or_smith() {
+    let fx = fixture("[sandbox]\nmode = \"container\"\n");
+    fs::write(fx.ws.join("notes.txt"), "workspace-file").expect("write");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("addr").port();
+    let out = Command::new(env!("CARGO_BIN_EXE_smith"))
+        .args([
+            "sandbox",
+            "run",
+            "--",
+            &format!(
+                "cat notes.txt; echo; cat /proc/$PPID/environ; env; \
+                 exec 3<>/dev/tcp/127.0.0.1/{port} && echo tcp-connected; echo done"
+            ),
+        ])
+        .current_dir(&fx.ws)
+        .env("HOME", &fx.home)
+        .env("AGENT_SMITH_CONFIG_DIR", &fx.user)
+        .env("AGENT_SMITH_STATE_DIR", fx.home.join("state"))
+        .env("SMITH_TEST_SECRET", ENV_SECRET)
+        .env_remove("AGENT_SMITH_MODEL")
+        .env_remove("AGENT_SMITH_APPROVAL")
+        .output()
+        .expect("run smith");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        // Not in a container (or no Landlock): the mode refuses, and says why, rather than run unconfined.
+        assert!(
+            stderr.contains("container") && stderr.contains("always ask"),
+            "{stderr}"
+        );
+        assert!(
+            !std::path::Path::new("/.dockerenv").exists()
+                || std::env::var_os("SMITH_REQUIRE_SANDBOX").is_none_or(|v| v.is_empty()),
+            "SMITH_REQUIRE_SANDBOX is set and this is a Docker container: {stderr}"
+        );
+        eprintln!("skipping: {stderr}");
+        return;
+    }
+    assert!(stdout.contains("workspace-file"), "{stdout}");
+    assert!(stdout.contains("done"), "{stdout}");
+    assert!(!stdout.contains("tcp-connected"), "{stdout}");
+    assert!(listener.accept().is_err(), "nothing connected");
+    assert!(
+        !stdout.contains(ENV_SECRET),
+        "neither its own environment nor smith's /proc: {stdout}"
+    );
+}

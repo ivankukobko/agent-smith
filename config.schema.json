@@ -409,7 +409,7 @@
           "const": "os"
         },
         {
-          "description": "Run commands and MCP servers in a container.",
+          "description": "smith itself runs in a container (scripts/smith-docker), and that container limits the files commands\nreach; smith adds no file rules. Commands still get no network (unless `network`), a scrubbed environment,\nand no access to smith's process. Linux only; refused outside a container. For Docker Desktop, whose file\nsharing Landlock can't work with.",
           "type": "string",
           "const": "container"
         },
