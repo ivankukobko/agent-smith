@@ -264,8 +264,11 @@ Commands: `/model` picks another model (Enter: for this session; `s`: also make 
 `/model provider/name`; `/effort` sets how hard the model thinks for this chat (`off`, `low`, `medium`,
 `high`, or `default` for the model's own; to keep one, set `effort` under the model in `config.toml`). Each
 provider gets its own option: `reasoning_effort` for OpenAI, Ollama, LM Studio, vLLM and Gemini (`off` is
-`"none"`), `output_config.effort` for Claude, whose current models can't switch thinking off, so `off` asks for
-`low`. `off` helps most with small local models: the answer starts sooner and leaves more context for the
+`"none"`); for Claude 4.6 and later, adaptive thinking with `output_config.effort` (these models can't switch
+thinking off, so `off` asks for `low`), and for older Claude models a thinking budget (none for `off` or
+`default`). Claude's reasoning goes back to it with each turn, so it keeps its train of thought across tool
+calls; smith drops it when that would be refused (another model, a changed system prompt or tool list, or old
+messages trimmed to fit), and if the API refuses it anyway, sends the request again without it. `off` helps most with small local models: the answer starts sooner and leaves more context for the
 work. `/diff` shows the workspace's uncommitted changes (`git diff` against `HEAD`, plus
 untracked files); `/undo` reverts the files the last prompt changed; `/rewind` goes back to before an
 earlier prompt (pick it, then whether the conversation, the files the agent changed since, or both go back;

@@ -213,6 +213,11 @@ fn message_bytes(m: &Message) -> usize {
                     ..
                 } => tool_use_id.len() + content.len(),
                 ContentBlock::Image { .. } => IMAGE_BYTES,
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                } => thinking.len() + signature.len(),
+                ContentBlock::RedactedThinking { data } => data.len(),
             })
             .sum::<usize>()
 }

@@ -1829,3 +1829,90 @@ async fn secrets_in_tool_output_are_redacted_everywhere() {
         assert!(text.contains("[redacted: secret value]"), "{text}");
     }
 }
+
+fn thinking(signature: &str) -> ContentBlock {
+    ContentBlock::Thinking {
+        thinking: "plan".into(),
+        signature: signature.into(),
+    }
+}
+
+fn thinking_then_tool(signature: &str) -> Step {
+    use smith_providers::{FinishReason, StreamEvent};
+    Step::Events(vec![
+        StreamEvent::ReasoningDelta("plan".into()),
+        StreamEvent::Thinking(thinking(signature)),
+        StreamEvent::ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            input: json!({"path": "README.md"}),
+        },
+        StreamEvent::Finish(FinishReason::ToolUse),
+    ])
+}
+
+fn has_thinking(req: &smith_providers::ChatRequest) -> bool {
+    req.messages
+        .iter()
+        .any(|m| m.content.iter().any(ContentBlock::is_thinking))
+}
+
+/// The model's reasoning goes back with its turn, first, while the conversation and model stay the same.
+#[tokio::test]
+async fn reasoning_goes_back_with_its_turn() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        thinking_then_tool("s1"),
+        Step::text("It is 42."),
+        Step::text("Still 42."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    run(&mut s, "what is the answer?").await;
+    let reqs = p.requests();
+    assert_eq!(reqs[1].messages[1].content[0], thinking("s1"));
+    assert!(matches!(
+        reqs[1].messages[1].content[1],
+        ContentBlock::ToolUse { .. }
+    ));
+
+    // Another model can't read it: switching drops all of it.
+    let mut cfg = s.config().clone();
+    cfg.model = "other".into();
+    s.switch_model(p.clone(), cfg);
+    run(&mut s, "and now?").await;
+    let reqs = p.requests();
+    assert!(!has_thinking(&reqs[2]), "dropped after the switch");
+}
+
+/// A provider that refuses earlier reasoning gets the conversation again without any, once.
+#[tokio::test]
+async fn refused_reasoning_is_dropped_and_the_request_sent_again() {
+    let fx = fixture(ApprovalMode::Ask);
+    let refusal = || {
+        Step::Fail(ProviderError::Http {
+            url: "u".into(),
+            status: 400,
+            body: "messages.1.content.0: Invalid `signature` in `thinking` block".into(),
+        })
+    };
+    let p = Arc::new(ScriptedProvider::new([
+        thinking_then_tool("s1"),
+        refusal(),
+        Step::text("It is 42."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, events) = run(&mut s, "what is the answer?").await;
+    assert_eq!(report.text, "It is 42.");
+    assert_eq!(report.turns, 2, "the refused request is not a turn");
+    let reqs = p.requests();
+    assert!(has_thinking(&reqs[1]));
+    assert!(!has_thinking(&reqs[2]));
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::Notice { message } if message.contains("earlier reasoning"))
+    ));
+    assert!(
+        !s.messages()
+            .iter()
+            .any(|m| m.content.iter().any(ContentBlock::is_thinking))
+    );
+}

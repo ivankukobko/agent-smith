@@ -31,6 +31,27 @@ pub enum ContentBlock {
         media_type: String,
         data: String,
     },
+    /// The model's reasoning before the rest of its turn (Anthropic), sent back unchanged so the model keeps
+    /// it across tool calls. `thinking` may be empty (the model's text omitted); the `signature` carries it.
+    /// Valid only in the conversation and with the model that produced it: see `Message::strip_thinking`.
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    /// Reasoning the provider returns encrypted; sent back unchanged like [`ContentBlock::Thinking`].
+    RedactedThinking {
+        data: String,
+    },
+}
+
+impl ContentBlock {
+    /// Whether this is reasoning to send back only to the model that wrote it.
+    pub fn is_thinking(&self) -> bool {
+        matches!(
+            self,
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+        )
+    }
 }
 
 /// Largest image attached, in bytes: base64 makes it about 5 MB, the most hosted APIs take.
@@ -186,8 +207,11 @@ pub enum FinishReason {
 pub enum StreamEvent {
     TextDelta(String),
     /// The model's visible thinking (Ollama `reasoning`, vLLM `reasoning_content`, Anthropic thinking).
-    /// Shown to frontends; not sent back to the model.
+    /// Shown to frontends.
     ReasoningDelta(String),
+    /// A whole reasoning block to keep in the conversation and send back ([`ContentBlock::Thinking`] or
+    /// [`ContentBlock::RedactedThinking`]), after its text streamed as `ReasoningDelta`s.
+    Thinking(ContentBlock),
     ToolCall {
         id: String,
         name: String,

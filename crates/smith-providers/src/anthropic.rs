@@ -99,6 +99,14 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
                     ContentBlock::Image { media_type, data } => Some(json!({
                         "type": "image", "source": {"type": "base64", "media_type": media_type, "data": data},
                     })),
+                    // Unchanged, empty text included: the signature is what carries the reasoning.
+                    ContentBlock::Thinking { thinking, signature } if m.role == Role::Assistant => Some(
+                        json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+                    ),
+                    ContentBlock::RedactedThinking { data } if m.role == Role::Assistant => {
+                        Some(json!({"type": "redacted_thinking", "data": data}))
+                    }
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => None,
                 })
                 .collect();
             // Anthropic rejects a message whose `content` array is empty.
@@ -149,21 +157,107 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
         }
         body["tools"] = Value::Array(tools);
     }
-    if let Some(effort) = req.effort {
-        // Current Claude models can't switch thinking off; the lowest effort is the nearest thing.
-        let level = match effort {
-            smith_config::Effort::Off => "low",
-            other => other.as_str(),
-        };
-        body["output_config"] = json!({"effort": level});
+    match thinking_kind(&req.model) {
+        Thinking::Adaptive { summarized } => {
+            body["thinking"] = if summarized {
+                json!({"type": "adaptive", "display": "summarized"})
+            } else {
+                json!({"type": "adaptive"})
+            };
+            if let Some(effort) = req.effort {
+                // These models can't switch thinking off; the lowest effort is the nearest thing.
+                let level = match effort {
+                    smith_config::Effort::Off => "low",
+                    other => other.as_str(),
+                };
+                body["output_config"] = json!({"effort": level});
+            }
+        }
+        Thinking::Budget => {
+            // Older models think only when asked, with a token budget out of `max_tokens`.
+            let budget = req.effort.and_then(|e| match e {
+                smith_config::Effort::Off => None,
+                smith_config::Effort::Low => Some(2_048),
+                smith_config::Effort::Medium => Some(8_192),
+                _ => Some(16_384),
+            });
+            if let Some(budget) =
+                budget.map(|b: u32| b.min(req.max_output_tokens.saturating_sub(1_024)))
+                && budget >= 1_024
+            {
+                body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            }
+        }
+        Thinking::Unknown => {
+            if let Some(effort) = req.effort {
+                let level = match effort {
+                    smith_config::Effort::Off => "low",
+                    other => other.as_str(),
+                };
+                body["output_config"] = json!({"effort": level});
+            }
+        }
     }
     body
+}
+
+/// How a Claude model is asked to think.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Thinking {
+    /// Claude 4.6 and later: adaptive thinking, tuned with `effort`. `summarized`: ask for the reasoning's text,
+    /// which newer models leave out by default (4.6 models return it anyway, and predate the option).
+    Adaptive { summarized: bool },
+    /// Claude 3.7 to 4.5: extended thinking with `budget_tokens`, only when an effort is set.
+    Budget,
+    /// Not a model id smith recognizes (a proxy's alias, say): send no thinking settings.
+    Unknown,
+}
+
+/// Reads `claude-<family>-<major>[-<minor>]` (and `claude-<major>-<minor>-<family>` for 3.x).
+pub(crate) fn thinking_kind(model: &str) -> Thinking {
+    let id = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let id = id.strip_prefix("anthropic.").unwrap_or(&id);
+    let Some(rest) = id.strip_prefix("claude-") else {
+        return Thinking::Unknown;
+    };
+    let parts: Vec<&str> = rest.split(['-', '@', ':']).collect();
+    let number = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
+    match parts.first().copied() {
+        Some("fable" | "mythos") => Thinking::Adaptive { summarized: true },
+        Some(family @ ("opus" | "sonnet" | "haiku")) => {
+            let Some(major) = number(1) else {
+                return Thinking::Unknown;
+            };
+            // A date suffix (`claude-sonnet-4-20250514`) is not a minor version.
+            let minor = number(2).filter(|m| *m < 100).unwrap_or(0);
+            let version = (major, minor);
+            let adaptive_from = if family == "haiku" { (5, 0) } else { (4, 6) };
+            if version >= adaptive_from {
+                Thinking::Adaptive {
+                    summarized: version > (4, 6),
+                }
+            } else if version >= (4, 0) {
+                Thinking::Budget
+            } else {
+                Thinking::Unknown
+            }
+        }
+        // claude-3-7-sonnet-…
+        Some("3") if number(1) == Some(7) => Thinking::Budget,
+        _ => Thinking::Unknown,
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct AnthropicDecoder {
     /// In-progress tool_use blocks by index: (id, name, accumulated JSON).
     tools: HashMap<u64, (String, String, String)>,
+    /// In-progress thinking blocks by index: (text, signature).
+    thinking: HashMap<u64, (String, String)>,
     /// Last cumulative `output_tokens` reported on `message_delta`, so multiple deltas emit increments.
     last_output_tokens: u64,
     finish: Option<FinishReason>,
@@ -231,12 +325,22 @@ impl Decoder for AnthropicDecoder {
                         }
                     }
                     Some("thinking") => {
-                        if let Some(thinking) = block
-                            .get("thinking")
-                            .and_then(Value::as_str)
-                            .filter(|t| !t.is_empty())
-                        {
-                            out.push_back(Ok(StreamEvent::ReasoningDelta(thinking.to_owned())));
+                        let s = |k: &str| block.get(k).and_then(Value::as_str).unwrap_or("");
+                        if !s("thinking").is_empty() {
+                            out.push_back(Ok(StreamEvent::ReasoningDelta(
+                                s("thinking").to_owned(),
+                            )));
+                        }
+                        self.thinking
+                            .insert(index, (s("thinking").to_owned(), s("signature").to_owned()));
+                    }
+                    Some("redacted_thinking") => {
+                        if let Some(data) = block.get("data").and_then(Value::as_str) {
+                            out.push_back(Ok(StreamEvent::Thinking(
+                                ContentBlock::RedactedThinking {
+                                    data: data.to_owned(),
+                                },
+                            )));
                         }
                     }
                     _ => {}
@@ -268,13 +372,33 @@ impl Decoder for AnthropicDecoder {
                             .and_then(Value::as_str)
                             .filter(|t| !t.is_empty())
                         {
+                            if let Some(block) = self.thinking.get_mut(&index) {
+                                block.0.push_str(t);
+                            }
                             out.push_back(Ok(StreamEvent::ReasoningDelta(t.to_owned())));
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let (Some(block), Some(sig)) = (
+                            self.thinking.get_mut(&index),
+                            delta.get("signature").and_then(Value::as_str),
+                        ) {
+                            block.1.push_str(sig);
                         }
                     }
                     _ => {}
                 }
             }
             "content_block_stop" => {
+                if let Some((thinking, signature)) = self.thinking.remove(&index) {
+                    // Without a signature the API won't take the block back; it only streamed as text then.
+                    if !signature.is_empty() {
+                        out.push_back(Ok(StreamEvent::Thinking(ContentBlock::Thinking {
+                            thinking,
+                            signature,
+                        })));
+                    }
+                }
                 if let Some((id, name, json)) = self.tools.remove(&index) {
                     let input = if json.trim().is_empty() {
                         json!({})

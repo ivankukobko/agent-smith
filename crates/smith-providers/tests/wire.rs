@@ -520,3 +520,69 @@ async fn effort_is_sent_in_each_providers_own_terms() {
         "Claude can't switch thinking off"
     );
 }
+
+const ANTHROPIC_THINKING_SSE: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Check the file\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-abc\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"enc-xyz\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"Done\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+/// Thinking streams as reasoning text and arrives whole with its signature; it goes back unchanged, only in
+/// assistant turns, and current models are asked for adaptive thinking with a readable summary.
+#[tokio::test]
+async fn anthropic_thinking_is_kept_and_sent_back() {
+    let server = FakeServer::start(vec![Reply::sse(ANTHROPIC_THINKING_SSE)])
+        .await
+        .expect("server");
+    let p = provider(ProviderKind::Anthropic, &server.url, true);
+    let mut req = request();
+    req.model = "claude-opus-5-5".into();
+    req.messages[1].content.insert(
+        0,
+        ContentBlock::Thinking {
+            thinking: String::new(),
+            signature: "old-sig".into(),
+        },
+    );
+    req.messages[2]
+        .content
+        .push(ContentBlock::RedactedThinking {
+            data: "stray".into(),
+        });
+    let events = ok(collect(p.stream(req)).await);
+    assert!(events.contains(&StreamEvent::ReasoningDelta("Check the file".into())));
+    assert!(
+        events.contains(&StreamEvent::Thinking(ContentBlock::Thinking {
+            thinking: "Check the file".into(),
+            signature: "sig-abc".into(),
+        }))
+    );
+    assert!(
+        events.contains(&StreamEvent::Thinking(ContentBlock::RedactedThinking {
+            data: "enc-xyz".into()
+        }))
+    );
+    let body = server.requests()[0].json();
+    assert_eq!(
+        body["thinking"],
+        json!({"type": "adaptive", "display": "summarized"})
+    );
+    assert_eq!(
+        body["messages"][1]["content"][0],
+        json!({"type": "thinking", "thinking": "", "signature": "old-sig"}),
+        "empty text kept: the signature carries the reasoning"
+    );
+    assert_eq!(
+        body["messages"][2]["content"].as_array().map(Vec::len),
+        Some(1),
+        "no reasoning in a user turn"
+    );
+}

@@ -110,6 +110,9 @@ pub struct Session {
     deadline_override: Option<Instant>,
     /// Last reported context token count (kept intact while a subagent reports its own usage).
     last_context_tokens: u64,
+    /// Model, system prompt and tools of the last request: thinking blocks are valid only while these stay the
+    /// same (and earlier messages unchanged), so they are dropped when any of them changes.
+    thinking_prefix: Option<u64>,
 }
 
 /// A session's settings without its conversation: makes new sibling sessions (see [`Session::sibling`]).
@@ -178,6 +181,7 @@ impl SessionTemplate {
             call_id_prefix: String::new(),
             deadline_override: None,
             last_context_tokens: 0,
+            thinking_prefix: None,
         })
     }
 }
@@ -230,6 +234,7 @@ impl Session {
             call_id_prefix: String::new(),
             deadline_override: None,
             last_context_tokens: 0,
+            thinking_prefix: None,
         }
     }
 
@@ -1514,6 +1519,7 @@ impl Session {
         let mut calls_this_prompt = 0u64;
         let mut last_text = String::new();
         let mut nudged_for_answer = false;
+        let mut thinking_retried = false;
         let mut prompt_end_retries = 0u32;
 
         let stop = 'run: loop {
@@ -1528,6 +1534,14 @@ impl Session {
             // `tool_search` may have loaded tools in the last step.
             if !self.deferred.is_empty() {
                 tool_defs = self.tool_defs();
+            }
+            // Reasoning is valid only with the model, system prompt and tools it was written under (after a
+            // resume too: they may have changed since).
+            let prefix =
+                thinking_prefix(&self.config.model, &self.config.system_prompt, &tool_defs);
+            if self.thinking_prefix != Some(prefix) {
+                self.strip_thinking();
+                self.thinking_prefix = Some(prefix);
             }
             // Snapshot messages before turn-1 context trimming so a failed or unfit first request restores
             // the original history intact instead of leaving trimmed messages behind.
@@ -1570,6 +1584,7 @@ impl Session {
             let mut timed_out = false;
             let mut cancelled = false;
             let mut reasoning_chars = 0usize;
+            let mut thinking = Vec::new();
             loop {
                 let next = tokio::select! {
                     biased;
@@ -1586,6 +1601,19 @@ impl Session {
                     }
                     Ok(None) => break,
                     Ok(Some(Err(e))) => {
+                        // A provider that checks reasoning blocks against the conversation refused one: send
+                        // the conversation again without any (removing all of them is always accepted).
+                        if !thinking_retried && is_thinking_rejection(&e) && self.has_thinking() {
+                            thinking_retried = true;
+                            self.strip_thinking();
+                            turns -= 1;
+                            on_event(AgentEvent::Notice {
+                                message: "the provider refused the model's earlier reasoning; sending the \
+                                          conversation again without it"
+                                    .into(),
+                            });
+                            continue 'run;
+                        }
                         // Leave history as it was before a failed first request, so the prompt can be retried.
                         if turns == 1 {
                             if let Some(orig) = pre_turn1_messages {
@@ -1618,6 +1646,7 @@ impl Session {
                             StreamEvent::ToolCall { id, name, input } => {
                                 calls.push((id, name, input))
                             }
+                            StreamEvent::Thinking(block) => thinking.push(block),
                             StreamEvent::Usage(u) => step_usage.add(u),
                             StreamEvent::Finish(reason) => finish = Some(reason),
                         }
@@ -1662,6 +1691,11 @@ impl Session {
             }
 
             let mut content = Vec::new();
+            // Reasoning goes first, as the model wrote it, and only with something it led to: a turn of nothing
+            // but reasoning is dropped (removing trailing reasoning is always accepted).
+            if !text.trim().is_empty() || !calls.is_empty() {
+                content.append(&mut thinking);
+            }
             if !text.trim().is_empty() {
                 content.push(ContentBlock::Text { text: text.clone() });
             }
@@ -2002,6 +2036,18 @@ impl Session {
 
     /// Makes sure the next request fits the context window, trimming old history if needed. Returns the
     /// request's estimated size in bytes, or the stop reason when it cannot fit.
+    /// Removes every reasoning block from the conversation, which providers always accept, unlike blocks whose
+    /// conversation or model changed.
+    fn strip_thinking(&mut self) {
+        strip_thinking(&mut self.messages);
+    }
+
+    fn has_thinking(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.content.iter().any(ContentBlock::is_thinking))
+    }
+
     fn fit_context(
         &mut self,
         tools: &[ToolDef],
@@ -2019,6 +2065,8 @@ impl Session {
         let (trimmed, bytes) = budget.make_room(&mut self.messages, bytes);
         let after = budget.tokens(bytes);
         if trimmed.results + trimmed.inputs + trimmed.texts + trimmed.images > 0 {
+            // Earlier messages changed, which invalidates the reasoning that came after them.
+            strip_thinking(&mut self.messages);
             let mut what = Vec::new();
             if trimmed.images > 0 {
                 what.push(format!("removed {} old image(s)", trimmed.images));
@@ -2239,6 +2287,35 @@ fn without_digits(s: &str) -> String {
 }
 
 /// Keeps the head and tail of an oversized tool output, marking what was cut.
+fn strip_thinking(messages: &mut Vec<Message>) {
+    for message in messages.iter_mut() {
+        message.content.retain(|b| !b.is_thinking());
+    }
+    messages.retain(|m| !m.content.is_empty());
+}
+
+/// What reasoning blocks are bound to besides the messages before them: the model, the system prompt and the
+/// tools.
+fn thinking_prefix(model: &str, system: &str, tools: &[ToolDef]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    model.hash(&mut h);
+    system.hash(&mut h);
+    for tool in tools {
+        tool.name.hash(&mut h);
+        tool.description.hash(&mut h);
+        tool.input_schema.to_string().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Whether a provider refused a request because of a reasoning block (Anthropic: "Invalid `signature` in
+/// `thinking` block").
+fn is_thinking_rejection(e: &smith_providers::ProviderError) -> bool {
+    matches!(e, smith_providers::ProviderError::Http { status: 400, body, .. }
+        if body.contains("thinking") && body.contains("signature"))
+}
+
 pub(crate) fn truncate_middle(s: String, max: usize) -> String {
     if s.len() <= max {
         return s;

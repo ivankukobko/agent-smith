@@ -186,6 +186,8 @@ pub fn to_text_request(mut request: ChatRequest) -> ChatRequest {
                         ));
                     }
                     image @ ContentBlock::Image { .. } => others.push(image),
+                    // Another provider's reasoning; this protocol has no place for it.
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
                 }
             }
             let mut content = others;

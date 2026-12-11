@@ -66,6 +66,8 @@ pub(crate) fn transcript(messages: &[Message]) -> String {
                     out.push_str(&format!("Agent called {name} {input}\n\n"));
                 }
                 ContentBlock::Image { .. } => out.push_str("User attached an image.\n\n"),
+                // The summary is about what was said and done; reasoning blocks are the model's own.
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
                 ContentBlock::ToolResult {
                     content, is_error, ..
                 } => {

@@ -742,8 +742,8 @@ async fn save(slot: &Slot, session_id: &acp::SessionId, updates: &Updates<'_>) {
     updates.send(acp::SessionUpdate::SessionInfoUpdate(info));
 }
 
-/// Sends a loaded conversation to the client as it would have streamed: prompts, answers, tool calls and
-/// their results (without diffs: what the files were then isn't kept).
+/// Sends a loaded conversation to the client as it would have streamed: prompts, the model's reasoning,
+/// answers, tool calls and their results (without diffs: what the files were then isn't kept).
 fn replay(session: &Session, updates: &Updates<'_>) {
     use smith_providers::{ContentBlock, Role};
     for message in session.messages() {
@@ -763,6 +763,11 @@ fn replay(session: &Session, updates: &Updates<'_>) {
                 (_, ContentBlock::Text { text }) => acp::SessionUpdate::AgentMessageChunk(
                     acp::ContentChunk::new(text_block(text.clone())),
                 ),
+                (_, ContentBlock::Thinking { thinking, .. }) if !thinking.trim().is_empty() => {
+                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(text_block(
+                        thinking.clone(),
+                    )))
+                }
                 (_, ContentBlock::ToolUse { id, name, input }) => {
                     let (title, activity, locations) = session.describe_call(name, input);
                     acp::SessionUpdate::ToolCall(
