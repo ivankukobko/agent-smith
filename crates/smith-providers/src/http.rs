@@ -56,8 +56,10 @@ impl Http {
         headers: HeaderMap,
         body: &Value,
     ) -> Result<reqwest::Response, ProviderError> {
-        let body = serde_json::to_vec(body)
-            .map_err(|e| ProviderError::Protocol(format!("encoding request: {e}")))?;
+        let body = Bytes::from(
+            serde_json::to_vec(body)
+                .map_err(|e| ProviderError::Protocol(format!("encoding request: {e}")))?,
+        );
         let mut headers = headers;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let mut attempt = 0;
@@ -131,12 +133,21 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-/// The start of an error response: reads at most `MAX_ERROR_BODY` bytes (an error page can be large or endless).
+/// The start of an error response: reads at most `MAX_ERROR_BODY` bytes within a short total deadline.
 async fn error_body(mut resp: reqwest::Response, idle: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + idle.min(Duration::from_secs(5));
     let mut bytes = Vec::new();
     while bytes.len() <= MAX_ERROR_BODY {
-        match tokio::time::timeout(idle, resp.chunk()).await {
-            Ok(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk),
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        match tokio::time::timeout(remaining, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let take = (MAX_ERROR_BODY + 1)
+                    .saturating_sub(bytes.len())
+                    .min(chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+            }
             _ => break,
         }
     }
@@ -202,14 +213,23 @@ fn decode<D: Decoder>(
                     st.done = true;
                     return Some((Err(ProviderError::IdleTimeout(st.idle)), st));
                 }
-                Ok(Some(Ok(bytes))) => {
-                    for ev in st.parser.push(&bytes) {
-                        st.decoder.on_event(ev, &mut st.pending);
+                Ok(Some(Ok(bytes))) => match st.parser.try_push(&bytes) {
+                    Ok(events) => {
+                        for ev in events {
+                            st.decoder.on_event(ev, &mut st.pending);
+                        }
                     }
-                }
+                    Err(msg) => {
+                        st.done = true;
+                        return Some((Err(ProviderError::Protocol(msg.to_owned())), st));
+                    }
+                },
                 Ok(Some(Err(e))) => {
                     st.done = true;
-                    return Some((Err(ProviderError::Network(e.without_url().to_string())), st));
+                    return Some((
+                        Err(ProviderError::Network(error_chain(&e.without_url()))),
+                        st,
+                    ));
                 }
                 Ok(None) => {
                     if let Some(ev) = st.parser.finish() {

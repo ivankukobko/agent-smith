@@ -134,16 +134,32 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
                     .content
                     .iter()
                     .filter_map(|b| match b {
-                        ContentBlock::ToolUse { id, name, input } => Some(json!({
-                            "id": id,
-                            "type": "function",
-                            "function": {"name": name, "arguments": input.to_string()},
-                        })),
+                        ContentBlock::ToolUse { id, name, input } => {
+                            let arguments = if input.is_object() {
+                                input.to_string()
+                            } else {
+                                json!({ "_raw": input }).to_string()
+                            };
+                            Some(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": arguments},
+                            }))
+                        }
                         _ => None,
                     })
                     .collect();
                 let text = msg.text();
-                let mut m = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { Value::String(text) }});
+                let content = if text.is_empty() {
+                    if calls.is_empty() {
+                        Value::String(String::new())
+                    } else {
+                        Value::Null
+                    }
+                } else {
+                    Value::String(text)
+                };
+                let mut m = json!({"role": "assistant", "content": content});
                 if !calls.is_empty() {
                     m["tool_calls"] = Value::Array(calls);
                 }
@@ -182,18 +198,27 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
 pub(crate) struct OpenAiDecoder {
     /// Tool calls by stream index: (id, name, accumulated argument JSON).
     calls: BTreeMap<u64, (String, String, String)>,
+    /// Most recent cumulative usage reported by the server, emitted once on flush.
+    last_usage: Option<Usage>,
     finish: Option<FinishReason>,
     flushed: bool,
 }
 
 impl OpenAiDecoder {
     /// Slot for a tool-call delta from a server that leaves out `index` (it is required by the spec, but not
-    /// every OpenAI-compatible server sends it): a new id starts a new call, no id continues the last one.
-    fn index_without_field(&self, id: Option<&str>) -> u64 {
+    /// every OpenAI-compatible server sends it): a new id starts a new call, no id continues the last one
+    /// unless a new function name arrives after a complete JSON object of arguments.
+    fn index_without_field(&self, id: Option<&str>, name: Option<&str>) -> u64 {
         let last = self.calls.last_key_value();
         match (id, last) {
             (_, None) => 0,
-            (None, Some((&k, _))) => k,
+            (None, Some((&k, (_, last_name, last_args)))) => {
+                let starts_new_call = name.is_some_and(|n| !n.is_empty())
+                    && !last_name.is_empty()
+                    && !last_args.trim().is_empty()
+                    && serde_json::from_str::<serde_json::Map<String, Value>>(last_args).is_ok();
+                if starts_new_call { k + 1 } else { k }
+            }
             (Some(id), Some((&k, (last_id, ..)))) => {
                 if let Some((&k, _)) = self.calls.iter().find(|(_, (known, ..))| known == id) {
                     k
@@ -211,6 +236,9 @@ impl OpenAiDecoder {
             return;
         }
         self.flushed = true;
+        if let Some(usage) = self.last_usage.take() {
+            out.push_back(Ok(StreamEvent::Usage(usage)));
+        }
         let had_calls = !self.calls.is_empty();
         for (index, (id, name, args)) in std::mem::take(&mut self.calls) {
             let id = if id.is_empty() {
@@ -254,7 +282,7 @@ impl Decoder for OpenAiDecoder {
                 return;
             }
         };
-        if let Some(err) = v.get("error") {
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let msg = err
                 .get("message")
                 .and_then(Value::as_str)
@@ -286,19 +314,22 @@ impl Decoder for OpenAiDecoder {
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty());
+                let function = &call["function"];
+                let fn_name = function.get("name").and_then(Value::as_str);
                 let index = match call.get("index").and_then(Value::as_u64) {
                     Some(index) => index,
-                    None => self.index_without_field(id),
+                    None => self.index_without_field(id, fn_name),
                 };
                 let entry = self.calls.entry(index).or_default();
                 if let Some(id) = id {
                     id.clone_into(&mut entry.0);
                 }
-                let function = &call["function"];
-                if let Some(name) = function.get("name").and_then(Value::as_str)
-                    && entry.1.is_empty()
-                {
-                    name.clone_into(&mut entry.1);
+                if let Some(name) = fn_name.filter(|n| !n.is_empty()) {
+                    if entry.1.is_empty() {
+                        name.clone_into(&mut entry.1);
+                    } else if name != entry.1 {
+                        entry.1.push_str(name);
+                    }
                 }
                 if let Some(args) = function.get("arguments") {
                     match args {
@@ -320,14 +351,14 @@ impl Decoder for OpenAiDecoder {
         }
         if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
             let n = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
-            out.push_back(Ok(StreamEvent::Usage(Usage {
+            self.last_usage = Some(Usage {
                 input_tokens: n("prompt_tokens"),
                 output_tokens: n("completion_tokens"),
                 cached_input_tokens: usage
                     .pointer("/prompt_tokens_details/cached_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
-            })));
+            });
         }
     }
 

@@ -72,11 +72,11 @@ impl LlmProvider for AnthropicProvider {
 }
 
 pub(crate) fn request_body(req: &ChatRequest) -> Value {
-    let messages: Vec<Value> = req
+    let mut messages: Vec<Value> = req
         .messages
         .iter()
         .map(|m| {
-            let content: Vec<Value> = m
+            let mut content: Vec<Value> = m
                 .content
                 .iter()
                 .filter_map(|b| match b {
@@ -101,6 +101,10 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
                     })),
                 })
                 .collect();
+            // Anthropic rejects a message whose `content` array is empty.
+            if content.is_empty() {
+                content.push(json!({"type": "text", "text": "."}));
+            }
             let role = match m.role {
                 Role::User => "user",
                 Role::Assistant => "assistant",
@@ -108,14 +112,29 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
             json!({"role": role, "content": content})
         })
         .collect();
+    let cache = json!({"type": "ephemeral"});
+    // Put a prompt-cache breakpoint on the penultimate user turn so multi-turn prefixes stay cached.
+    let mut user_indices = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.get("role").and_then(Value::as_str) == Some("user")).then_some(i))
+        .rev();
+    if let (Some(_last), Some(penultimate)) = (user_indices.next(), user_indices.next())
+        && let Some(block) = messages[penultimate]
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            .and_then(|c| c.last_mut())
+            .and_then(Value::as_object_mut)
+    {
+        block.insert("cache_control".into(), cache.clone());
+    }
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_output_tokens,
         "stream": true,
         "messages": messages,
     });
-    let cache = json!({"type": "ephemeral"});
-    if !req.system.is_empty() {
+    if !req.system.trim().is_empty() {
         body["system"] = json!([{"type": "text", "text": req.system, "cache_control": cache}]);
     }
     if !req.tools.is_empty() {
@@ -145,6 +164,8 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
 pub(crate) struct AnthropicDecoder {
     /// In-progress tool_use blocks by index: (id, name, accumulated JSON).
     tools: HashMap<u64, (String, String, String)>,
+    /// Last cumulative `output_tokens` reported on `message_delta`, so multiple deltas emit increments.
+    last_output_tokens: u64,
     finish: Option<FinishReason>,
     stopped: bool,
 }
@@ -192,8 +213,13 @@ impl Decoder for AnthropicDecoder {
                                 .unwrap_or("")
                                 .to_owned()
                         };
-                        self.tools
-                            .insert(index, (s("id"), s("name"), String::new()));
+                        let initial = match block.get("input") {
+                            Some(Value::Object(map)) if !map.is_empty() => {
+                                Value::Object(map.clone()).to_string()
+                            }
+                            _ => String::new(),
+                        };
+                        self.tools.insert(index, (s("id"), s("name"), initial));
                     }
                     Some("text") => {
                         if let Some(text) = block
@@ -204,14 +230,27 @@ impl Decoder for AnthropicDecoder {
                             out.push_back(Ok(StreamEvent::TextDelta(text.to_owned())));
                         }
                     }
-                    _ => {} // thinking blocks etc. are not used yet
+                    Some("thinking") => {
+                        if let Some(thinking) = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                        {
+                            out.push_back(Ok(StreamEvent::ReasoningDelta(thinking.to_owned())));
+                        }
+                    }
+                    _ => {}
                 }
             }
             "content_block_delta" => {
                 let delta = &v["delta"];
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
-                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                        if let Some(text) = delta
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                        {
                             out.push_back(Ok(StreamEvent::TextDelta(text.to_owned())));
                         }
                     }
@@ -224,7 +263,11 @@ impl Decoder for AnthropicDecoder {
                         }
                     }
                     Some("thinking_delta") => {
-                        if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                        if let Some(t) = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                        {
                             out.push_back(Ok(StreamEvent::ReasoningDelta(t.to_owned())));
                         }
                     }
@@ -251,10 +294,14 @@ impl Decoder for AnthropicDecoder {
                     });
                 }
                 if let Some(output) = v.pointer("/usage/output_tokens").and_then(Value::as_u64) {
-                    out.push_back(Ok(StreamEvent::Usage(Usage {
-                        output_tokens: output,
-                        ..Usage::default()
-                    })));
+                    let delta = output.saturating_sub(self.last_output_tokens);
+                    self.last_output_tokens = self.last_output_tokens.max(output);
+                    if delta > 0 {
+                        out.push_back(Ok(StreamEvent::Usage(Usage {
+                            output_tokens: delta,
+                            ..Usage::default()
+                        })));
+                    }
                 }
             }
             "message_stop" => {
