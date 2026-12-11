@@ -39,7 +39,7 @@ use crate::http::{
 const EXPIRY_MARGIN_SECS: u64 = 60;
 
 /// A remote server, as OAuth needs it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthTarget {
     pub name: String,
     pub url: String,
@@ -47,6 +47,19 @@ pub struct OAuthTarget {
     pub headers: Vec<(String, String)>,
     pub client_id: Option<String>,
     pub scopes: Vec<String>,
+}
+
+impl fmt::Debug for OAuthTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.headers.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("OAuthTarget")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("header_keys", &keys)
+            .field("client_id", &self.client_id)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 impl OAuthTarget {
@@ -94,6 +107,10 @@ struct AuthFile {
     servers: BTreeMap<String, Credentials>,
 }
 
+static AUTH_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static AUTH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl AuthStore {
     pub fn new(state_dir: &Path) -> Self {
         Self {
@@ -106,10 +123,16 @@ impl AuthStore {
     }
 
     pub fn get(&self, target: &OAuthTarget) -> io::Result<Option<Credentials>> {
+        let _lock = AUTH_FILE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(self.load()?.servers.remove(&target.key()))
     }
 
     pub fn put(&self, target: &OAuthTarget, credentials: Credentials) -> io::Result<()> {
+        let _lock = AUTH_FILE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.load()?;
         file.servers.insert(target.key(), credentials);
         self.save(&file)
@@ -117,6 +140,9 @@ impl AuthStore {
 
     /// Forgets the server's tokens; whether there were any.
     pub fn remove(&self, target: &OAuthTarget) -> io::Result<bool> {
+        let _lock = AUTH_FILE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.load()?;
         let had = file.servers.remove(&target.key()).is_some();
         if had {
@@ -136,22 +162,38 @@ impl AuthStore {
     fn save(&self, file: &AuthFile) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
         }
+        let seq = AUTH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = self
             .path
-            .with_extension(format!("json.{}.tmp", std::process::id()));
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut out = options.open(&tmp)?;
-        out.write_all(&serde_json::to_vec_pretty(file).map_err(io::Error::other)?)?;
-        out.sync_all()?;
-        drop(out);
-        fs::rename(&tmp, &self.path)
+        let bytes = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
+        let write = (|| -> io::Result<()> {
+            let mut out = options.open(&tmp)?;
+            out.write_all(&bytes)?;
+            out.sync_all()
+        })();
+        if let Err(e) = write {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -173,15 +215,21 @@ pub fn login(
     open: &dyn Fn(&str),
     wait: Duration,
 ) -> Result<(), McpError> {
-    let resource = Url::parse(&target.url)
+    let mut resource = Url::parse(&target.url)
         .map_err(|e| McpError::Http(format!("bad url {:?}: {e}", target.url)))?;
+    // RFC 8707 §2: resource indicators must not include a fragment component.
+    resource.set_fragment(None);
     if !url_allowed(&resource) {
         return Err(McpError::Http(format!(
             "{resource} is neither https:// nor http:// on this machine"
         )));
     }
     let client = http_client(false)?;
-    let server = runtime().block_on(discover(&client, target, &resource))?;
+    let server = runtime()
+        .block_on(async {
+            tokio::time::timeout(OAUTH_HTTP_TIMEOUT, discover(&client, target, &resource)).await
+        })
+        .map_err(|_| McpError::Timeout(OAUTH_HTTP_TIMEOUT))??;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| McpError::Http(format!("cannot listen for the sign-in redirect: {e}")))?;
@@ -201,7 +249,15 @@ pub fn login(
                     target.name, target.name
                 ))
             })?;
-            runtime().block_on(register(&client, endpoint, &redirect_uri))?
+            runtime()
+                .block_on(async {
+                    tokio::time::timeout(
+                        OAUTH_HTTP_TIMEOUT,
+                        register(&client, endpoint, &redirect_uri),
+                    )
+                    .await
+                })
+                .map_err(|_| McpError::Timeout(OAUTH_HTTP_TIMEOUT))??
         }
     };
 
@@ -243,7 +299,15 @@ pub fn login(
     if let Some(secret) = &client_secret {
         form.push(("client_secret", secret.clone()));
     }
-    let tokens = runtime().block_on(token_request(&client, &server.token_endpoint, &form))?;
+    let tokens = runtime()
+        .block_on(async {
+            tokio::time::timeout(
+                OAUTH_HTTP_TIMEOUT,
+                token_request(&client, &server.token_endpoint, &form),
+            )
+            .await
+        })
+        .map_err(|_| McpError::Timeout(OAUTH_HTTP_TIMEOUT))??;
     let credentials = Credentials {
         client_id,
         client_secret,
@@ -467,15 +531,30 @@ async fn register(
         .ok_or_else(|| McpError::Protocol("client registration without client_id".into()))?;
     Ok((
         id.to_owned(),
-        value["client_secret"].as_str().map(str::to_owned),
+        value["client_secret"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     ))
 }
 
-#[derive(Debug)]
 struct Tokens {
     access_token: String,
     refresh_token: Option<String>,
     expires_at: Option<u64>,
+}
+
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tokens")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 async fn token_request(
@@ -524,8 +603,13 @@ async fn token_request(
     }
     Ok(Tokens {
         access_token: access_token.to_owned(),
-        refresh_token: value["refresh_token"].as_str().map(str::to_owned),
-        expires_at: value["expires_in"].as_u64().map(|secs| now() + secs),
+        refresh_token: value["refresh_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        expires_at: value["expires_in"]
+            .as_u64()
+            .map(|secs| now().saturating_add(secs)),
     })
 }
 
@@ -539,6 +623,11 @@ fn wait_for_code(
         .set_nonblocking(true)
         .map_err(|e| McpError::Http(e.to_string()))?;
     loop {
+        if Instant::now() >= deadline {
+            return Err(McpError::Http(
+                "no sign-in arrived in time; run the login again".into(),
+            ));
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if let Some(result) = handle_callback(stream, state) {
@@ -546,11 +635,6 @@ fn wait_for_code(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(McpError::Http(
-                        "no sign-in arrived in time; run the login again".into(),
-                    ));
-                }
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => return Err(McpError::Http(format!("sign-in redirect: {e}"))),
@@ -562,17 +646,22 @@ fn wait_for_code(
 fn handle_callback(mut stream: TcpStream, state: &str) -> Option<Result<String, McpError>> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let read_deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n")
+        && buf.len() < 16 * 1024
+        && Instant::now() < read_deadline
+    {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
     let head = String::from_utf8_lossy(&buf);
-    let target = head.split_whitespace().nth(1).unwrap_or("/");
-    let url = Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+    let mut req_line = head.split_whitespace();
+    let method = req_line.next().unwrap_or("");
+    let target = req_line.next().unwrap_or("/");
     let reply = |stream: &mut TcpStream, status: &str, text: &str| {
         let body = format!(
             "<!doctype html><meta charset=utf-8><title>agent-smith</title><p style=\"font:16px sans-serif\">{text}</p>"
@@ -582,6 +671,14 @@ fn handle_callback(mut stream: TcpStream, state: &str) -> Option<Result<String, 
             "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
+    };
+    if method != "GET" || !target.starts_with('/') {
+        reply(&mut stream, "400 Bad Request", "Bad request.");
+        return None;
+    }
+    let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        reply(&mut stream, "400 Bad Request", "Bad request.");
+        return None;
     };
     if url.path() != "/callback" {
         reply(&mut stream, "404 Not Found", "Not found.");
@@ -607,7 +704,14 @@ fn handle_callback(mut stream: TcpStream, state: &str) -> Option<Result<String, 
             "sign-in failed: {detail}"
         ))));
     }
-    let code = params.get("code")?.clone();
+    let Some(code) = params.get("code").filter(|c| !c.is_empty()).cloned() else {
+        reply(
+            &mut stream,
+            "400 Bad Request",
+            "Missing authorization code.",
+        );
+        return None;
+    };
     reply(
         &mut stream,
         "200 OK",
@@ -670,7 +774,7 @@ impl TokenSource for OAuthTokens {
                 .ok_or_else(|| self.hint("not signed in"))?;
             let fresh = credentials
                 .expires_at
-                .is_none_or(|at| at > now() + EXPIRY_MARGIN_SECS);
+                .is_none_or(|at| at > now().saturating_add(EXPIRY_MARGIN_SECS));
             if fresh && !refresh {
                 return Ok(credentials.access_token);
             }

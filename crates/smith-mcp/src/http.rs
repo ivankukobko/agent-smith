@@ -123,7 +123,6 @@ pub trait TokenSource: Send + Sync + fmt::Debug {
 }
 
 /// A remote server.
-#[derive(Debug)]
 pub(crate) struct HttpServer {
     url: Url,
     client: reqwest::Client,
@@ -136,6 +135,16 @@ pub(crate) struct HttpServer {
     /// The protocol version agreed in `initialize`, sent on every later request.
     protocol: Mutex<Option<String>>,
     next_id: AtomicU64,
+}
+
+impl fmt::Debug for HttpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpServer")
+            .field("url", &self.url.as_str())
+            .field("has_token", &lock(&self.token).is_some())
+            .field("has_session", &lock(&self.session).is_some())
+            .finish()
+    }
 }
 
 impl HttpServer {
@@ -247,7 +256,8 @@ impl HttpServer {
                 .headers()
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("text/event-stream"));
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
             return if is_stream {
                 self.read_stream(response, id).await.map(Some)
             } else {
@@ -266,10 +276,12 @@ impl HttpServer {
 
     /// Reads SSE events until the answer to request `id` arrives.
     async fn read_stream(&self, response: Response, id: u64) -> Result<Value, McpError> {
+        const MAX_SERVER_REQUESTS: usize = 64;
         let mut stream = response.bytes_stream();
         let mut pending: Vec<u8> = Vec::new();
         let mut data = String::new();
         let mut total = 0usize;
+        let mut server_requests = 0usize;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk
                 .map_err(|e| McpError::Http(format!("the stream broke: {}", error_chain(&e))))?;
@@ -278,12 +290,17 @@ impl HttpServer {
                 return Err(McpError::Protocol("the answer is too large".into()));
             }
             pending.extend_from_slice(&chunk);
-            while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = pending.drain(..=end).collect();
-                let line = String::from_utf8_lossy(&line);
-                let line = line.trim_end_matches(['\n', '\r']);
+            let mut cursor = 0usize;
+            while let Some(rel) = pending[cursor..].iter().position(|b| *b == b'\n') {
+                let end = cursor + rel;
+                let line = String::from_utf8_lossy(&pending[cursor..end]);
+                let line = line.trim_end_matches('\r');
+                cursor = end + 1;
                 if line.is_empty() {
-                    if let Some(result) = self.event(&mut data, id).await {
+                    if let Some(result) = self
+                        .event(&mut data, id, &mut server_requests, MAX_SERVER_REQUESTS)
+                        .await
+                    {
                         return result;
                     }
                 } else if let Some(value) = line.strip_prefix("data:") {
@@ -292,10 +309,25 @@ impl HttpServer {
                     }
                     data.push_str(value.strip_prefix(' ').unwrap_or(value));
                 }
-                // `event:`, `id:`, `retry:` and comments don't matter here.
+            }
+            if cursor > 0 {
+                pending.drain(..cursor);
             }
         }
-        if let Some(result) = self.event(&mut data, id).await {
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            let line = line.trim_end_matches('\r');
+            if let Some(value) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            }
+        }
+        if let Some(result) = self
+            .event(&mut data, id, &mut server_requests, MAX_SERVER_REQUESTS)
+            .await
+        {
             return result;
         }
         Err(McpError::Protocol(
@@ -303,11 +335,25 @@ impl HttpServer {
         ))
     }
 
-    async fn event(&self, data: &mut String, id: u64) -> Option<Result<Value, McpError>> {
+    async fn event(
+        &self,
+        data: &mut String,
+        id: u64,
+        server_requests: &mut usize,
+        max_server_requests: usize,
+    ) -> Option<Result<Value, McpError>> {
         if data.is_empty() {
             return None;
         }
         let message = serde_json::from_str::<Value>(&std::mem::take(data)).ok()?;
+        if message.get("method").is_some() && message.get("id").is_some() {
+            if *server_requests >= max_server_requests {
+                return Some(Err(McpError::Protocol(
+                    "too many server requests in one SSE stream".into(),
+                )));
+            }
+            *server_requests += 1;
+        }
         self.answer(&message, id).await
     }
 
@@ -338,10 +384,16 @@ impl Transport for HttpServer {
         });
         match answer {
             Err(_) => {
-                let _ = self.notify(
-                    "notifications/cancelled",
-                    json!({"requestId": id, "reason": "timed out"}),
-                );
+                // Best-effort cancellation with a short timeout so a hung server doesn't double wait time.
+                let message = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": id, "reason": "timed out"},
+                });
+                let _ = runtime().block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), self.exchange(&message, None))
+                        .await
+                });
                 Err(McpError::Timeout(timeout))
             }
             Ok(Err(e)) => Err(e),
@@ -384,6 +436,9 @@ impl Drop for HttpServer {
             .delete(self.url.clone())
             .headers(self.headers.clone())
             .header("mcp-session-id", session);
+        if let Some(version) = lock(&self.protocol).clone() {
+            request = request.header("mcp-protocol-version", version);
+        }
         if let Some(token) = lock(&self.token).clone() {
             request = request.bearer_auth(token);
         }

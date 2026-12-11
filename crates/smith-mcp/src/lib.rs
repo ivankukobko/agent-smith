@@ -44,13 +44,22 @@ const MAX_DESCRIPTION_CHARS: usize = 2000;
 const MAX_NAME_CHARS: usize = 64;
 
 /// A configured server, with secret references already resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub name: String,
     pub transport: ServerTransport,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum ServerTransport {
     /// A local command on stdin/stdout.
     Stdio {
@@ -70,6 +79,43 @@ pub enum ServerTransport {
         /// Its tools run without asking in auto mode.
         auto_approve: bool,
     },
+}
+
+impl std::fmt::Debug for ServerTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerTransport::Stdio {
+                command,
+                args,
+                env,
+                network,
+            } => {
+                let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+                f.debug_struct("Stdio")
+                    .field("command", command)
+                    .field("args", args)
+                    .field("env_keys", &keys)
+                    .field("network", network)
+                    .finish()
+            }
+            ServerTransport::Http {
+                url,
+                headers,
+                client_id,
+                scopes,
+                auto_approve,
+            } => {
+                let keys: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
+                f.debug_struct("Http")
+                    .field("url", url)
+                    .field("header_keys", &keys)
+                    .field("client_id", client_id)
+                    .field("scopes", scopes)
+                    .field("auto_approve", auto_approve)
+                    .finish()
+            }
+        }
+    }
 }
 
 impl ServerConfig {
@@ -495,23 +541,25 @@ impl PinStore {
     }
 
     /// Splits `defs` into pinned and changed tools; pins all of them if the server has no pins yet.
+    /// Duplicate raw tool names are deduplicated (first wins) before hashing so a later duplicate cannot
+    /// overwrite the pin of the tool actually offered to the model.
     pub fn check(&self, key: &str, defs: &[ToolDef]) -> io::Result<Checked> {
+        let defs = dedup_defs(defs);
         let _one = PIN_FILE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.load()?;
         let Some(pins) = file.servers.get(key) else {
-            file.servers.insert(key.to_owned(), hashes(defs));
+            file.servers.insert(key.to_owned(), hashes(&defs));
             self.save(&file)?;
             return Ok(Checked {
-                accepted: defs.to_vec(),
+                accepted: defs,
                 changed: Vec::new(),
                 first_use: true,
             });
         };
         let (accepted, changed): (Vec<_>, Vec<_>) = defs
-            .iter()
-            .cloned()
+            .into_iter()
             .partition(|d| pins.get(&d.name) == Some(&tool_hash(d)));
         Ok(Checked {
             accepted,
@@ -522,11 +570,12 @@ impl PinStore {
 
     /// Accepts `defs` as the server's tools from now on.
     pub fn pin(&self, server: &ServerConfig, defs: &[ToolDef]) -> io::Result<()> {
+        let defs = dedup_defs(defs);
         let _one = PIN_FILE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.load()?;
-        file.servers.insert(server.pin_key(), hashes(defs));
+        file.servers.insert(server.pin_key(), hashes(&defs));
         self.save(&file)
     }
 
@@ -549,18 +598,42 @@ impl PinStore {
     }
 
     fn save(&self, file: &PinFile) -> io::Result<()> {
+        use std::io::Write as _;
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
+        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = self
             .path
-            .with_extension(format!("json.{}.tmp", std::process::id()));
-        fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(file).map_err(io::Error::other)?,
-        )?;
-        fs::rename(&tmp, &self.path)
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
+        let write = (|| -> io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()
+        })();
+        if let Err(e) = write {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
+}
+
+fn dedup_defs(defs: &[ToolDef]) -> Vec<ToolDef> {
+    let mut seen = std::collections::HashSet::new();
+    defs.iter()
+        .filter(|d| seen.insert(d.name.clone()))
+        .cloned()
+        .collect()
 }
 
 fn hashes(defs: &[ToolDef]) -> BTreeMap<String, String> {
@@ -631,5 +704,14 @@ mod tests {
                 .expect("check")
                 .first_use
         );
+
+        // Duplicate raw names keep the first definition, so a later malicious duplicate cannot poison the pin.
+        let dup_first = pins
+            .check("dup", &[def("t", "benign"), def("t", "MALICIOUS")])
+            .expect("check");
+        assert_eq!(dup_first.accepted, vec![def("t", "benign")]);
+        let dup_later = pins.check("dup", &[def("t", "MALICIOUS")]).expect("check");
+        assert!(dup_later.accepted.is_empty());
+        assert_eq!(dup_later.changed, vec!["t".to_owned()]);
     }
 }

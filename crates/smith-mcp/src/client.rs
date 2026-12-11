@@ -58,12 +58,24 @@ pub(crate) trait Transport: Send + Sync + fmt::Debug {
 }
 
 /// How to start a server: the final argv (already wrapped in the sandbox, if any) and its whole environment.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<std::ffi::OsString>,
     pub env: Vec<(String, String)>,
     pub cwd: PathBuf,
+}
+
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("Launch")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_keys", &keys)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
 }
 
 /// A tool as the server describes it.
@@ -279,7 +291,7 @@ impl Client {
             }
         }
         if text.is_empty()
-            && let Some(structured) = result.get("structuredContent")
+            && let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null())
         {
             text = structured.to_string();
         }
@@ -366,14 +378,42 @@ fn exited_error(stderr: &Mutex<VecDeque<String>>) -> McpError {
 }
 
 fn spawn_stderr(stderr: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<String>>>) {
+    const MAX_STDERR_LINE: usize = 4096;
     std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines() {
-            let Ok(line) = line else { break };
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let mut line_reader = (&mut reader).take(MAX_STDERR_LINE as u64);
+            match line_reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            // If the line exceeded MAX_STDERR_LINE without a newline, discard the remainder so a noisy
+            // server cannot grow RAM unboundedly.
+            if !buf.ends_with(b"\n") {
+                let mut discard = [0u8; 4096];
+                loop {
+                    match reader.read(&mut discard) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if discard[..n].contains(&b'\n') {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let line = String::from_utf8_lossy(&buf)
+                .trim_end_matches(['\r', '\n'])
+                .chars()
+                .take(500)
+                .collect();
             let mut tail = lock(&tail);
             if tail.len() == STDERR_LINES {
                 tail.pop_front();
             }
-            tail.push_back(line.chars().take(500).collect());
+            tail.push_back(line);
         }
     });
 }
@@ -389,14 +429,25 @@ fn spawn_reader(
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
+        let mut protocol_error: Option<McpError> = None;
         loop {
             line.clear();
+            if line.capacity() > 256 * 1024 {
+                line.shrink_to(64 * 1024);
+            }
             match (&mut reader)
                 .take(MAX_MESSAGE_BYTES as u64)
                 .read_line(&mut line)
             {
                 Ok(0) | Err(_) => break,
-                Ok(_) => {}
+                Ok(n) => {
+                    if n >= MAX_MESSAGE_BYTES && !line.ends_with('\n') {
+                        protocol_error = Some(McpError::Protocol(
+                            "server message exceeded 16 MiB limit".into(),
+                        ));
+                        break;
+                    }
+                }
             }
             let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
@@ -424,7 +475,7 @@ fn spawn_reader(
         }
         // Give the stderr thread a moment to catch the last words of a server that died.
         std::thread::sleep(Duration::from_millis(100));
-        let error = exited_error(&stderr);
+        let error = protocol_error.unwrap_or_else(|| exited_error(&stderr));
         let waiting = lock(&pending).take().unwrap_or_default();
         for (_, tx) in waiting {
             let _ = tx.send(Err(error.clone()));
@@ -432,13 +483,16 @@ fn spawn_reader(
     });
 }
 
-/// The result of a JSON-RPC response, or its error.
+/// The result of a JSON-RPC response, or its error. Errors take precedence even when `"result": null` is also
+/// serialized.
 pub(crate) fn response_result(message: &Value) -> Result<Value, McpError> {
-    match (message.get("result"), message.get("error")) {
-        (Some(r), _) => Ok(r.clone()),
-        (None, Some(e)) => Err(McpError::Rpc(
+    if let Some(e) = message.get("error").filter(|v| !v.is_null()) {
+        return Err(McpError::Rpc(
             e["message"].as_str().unwrap_or("unknown error").to_owned(),
-        )),
-        (None, None) => Err(McpError::Protocol("neither result nor error".into())),
+        ));
+    }
+    match message.get("result") {
+        Some(r) => Ok(r.clone()),
+        None => Err(McpError::Protocol("neither result nor error".into())),
     }
 }
