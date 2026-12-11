@@ -1679,6 +1679,12 @@ impl Session {
                 });
             }
             last_text = text;
+            // Repeated text goes with the turn's first tool result.
+            let mut text_verdict = if calls.is_empty() {
+                Verdict::Ok
+            } else {
+                stuck.observe_text(&last_text)
+            };
 
             if calls.is_empty() && last_text.trim().is_empty() {
                 // Local models in particular sometimes stop after thinking, or when their context fills up.
@@ -1879,26 +1885,23 @@ impl Session {
                         });
                         continue;
                     };
-                    match stuck.observe(&name, &input) {
+                    let verdict = stuck
+                        .observe(&name, &input)
+                        .or(stuck.observe_result(is_error, &output))
+                        .or(std::mem::replace(&mut text_verdict, Verdict::Ok));
+                    match verdict {
                         Verdict::Ok => {}
-                        Verdict::Nudge(n) => {
-                            let message = format!(
-                                "{name} was called {n} times in a row with identical arguments"
-                            );
+                        Verdict::Nudge(message) => {
                             on_event(AgentEvent::Notice {
                                 message: message.clone(),
                             });
                             output.push_str(&format!(
-                                "\n\n[agent-smith: {message}. The result will not change. Try a different approach, \
-                                 or answer with what you have.]"
+                                "\n\n[agent-smith: {message}. Doing it again will not change the result. Try a \
+                                 different approach, or answer with what you have.]"
                             ));
                         }
-                        Verdict::GiveUp(n) => {
-                            stop_after = Some(StopReason::Stuck {
-                                detail: format!(
-                                    "{name} was called {n} times in a row with identical arguments"
-                                ),
-                            });
+                        Verdict::GiveUp(detail) => {
+                            stop_after = Some(StopReason::Stuck { detail });
                         }
                     }
                     on_event(AgentEvent::ToolResult {

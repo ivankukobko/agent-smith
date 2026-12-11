@@ -274,10 +274,12 @@ calls (a nudge at `stuck_repeat_threshold`, a stop at twice that).
 `max_turns`, `max_tool_calls`, `max_tokens` (session total), `max_cost_usd`, `max_duration_secs`,
 `tool_timeout_secs`, `max_tool_output_bytes`, `stuck_repeat_threshold`.
 
-Planned stuck-detection signals: identical tool call + args hash repeated N times *(done)*; A→B→A→B edit oscillation; identical error
-output repeated; no workspace change across K turns; repeated assistant text; a command blocked on stdin
-(mitigated up front with `CI=1`, `GIT_EDITOR=true`, `PAGER=cat`, closed stdin).
-Escalation: nudge the model → ask the user → abort with a recorded reason.
+Stuck-detection signals (`smith-core/src/stuck.rs`), each nudging the model at `stuck_repeat_threshold`
+repetitions and stopping the prompt at twice that: the same tool call with the same arguments; the same two or
+three calls repeated in a cycle (an edit and its revert, edit → build → test); failing calls that keep
+returning the same error, whatever their arguments; the same text before each turn's tool calls. A command
+blocked on stdin is prevented up front (`CI=1`, `GIT_EDITOR=true`, `PAGER=cat`, closed stdin). Not a signal:
+"no workspace change across K turns", since reading and searching for a while is normal.
 
 ## Things deliberately not in the core
 
