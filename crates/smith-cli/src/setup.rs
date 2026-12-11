@@ -491,19 +491,16 @@ pub(crate) fn model_setup(
         Some(mode) => Arc::new(smith_providers::TextTools::new(provider, mode)),
         None => provider,
     };
-    let price = model_info.and_then(|m| match (m.input_usd_per_mtok, m.output_usd_per_mtok) {
-        (Some(i), Some(o)) => Some(Price {
-            input_usd_per_mtok: i,
-            output_usd_per_mtok: o,
-        }),
-        _ => None,
-    });
+    let known = smith_config::known_model(provider_cfg.kind, model);
+    let price = price(model_info, known);
     let context_window = model_info
         .and_then(|m| m.context_window)
         .or(discovered_context)
+        .or(known.and_then(|k| k.context_window))
         .unwrap_or_else(|| provider_cfg.kind.default_context_window());
     let max_output_tokens = model_info
         .and_then(|m| m.max_output_tokens)
+        .or(known.and_then(|k| k.max_output_tokens))
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
 
@@ -517,6 +514,31 @@ pub(crate) fn model_setup(
         effort: model_info.and_then(|m| m.effort),
         auto_compact_at: auto_compact_at(&config.compaction, provider_cfg),
     })
+}
+
+/// The model's price: what config says, field by field over what smith knows. Configured input and output prices
+/// replace the built-in ones whole (the long-prompt prices with them).
+fn price(
+    info: Option<&smith_config::ModelInfo>,
+    known: Option<smith_config::KnownModel>,
+) -> Option<Price> {
+    let configured = info.and_then(|m| m.input_usd_per_mtok.zip(m.output_usd_per_mtok));
+    let cached = info.and_then(|m| m.cached_input_usd_per_mtok);
+    match (configured, known) {
+        (Some((input, output)), _) => Some(Price {
+            input_usd_per_mtok: input,
+            output_usd_per_mtok: output,
+            cached_input_usd_per_mtok: cached,
+            long_context: None,
+        }),
+        (None, Some(k)) => Some(Price {
+            input_usd_per_mtok: k.input_usd_per_mtok,
+            output_usd_per_mtok: k.output_usd_per_mtok,
+            cached_input_usd_per_mtok: cached.or(Some(k.cached_input_usd_per_mtok)),
+            long_context: k.long_context,
+        }),
+        (None, None) => None,
+    }
 }
 
 /// When a model's conversations compact on their own: `[compaction]`, where `remote` means a server not on a
@@ -552,6 +574,34 @@ fn ignored_notice(loaded: &smith_config::LoadedConfig) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_prices_win_over_built_in_ones() {
+        use smith_config::{ModelInfo, ProviderKind, known_model};
+        let known = known_model(ProviderKind::Anthropic, "claude-haiku-5-5");
+        let built_in = price(None, known).expect("built in");
+        assert_eq!(built_in.input_usd_per_mtok, 0.10);
+        assert!(built_in.long_context.is_some());
+
+        let cached_only = ModelInfo {
+            cached_input_usd_per_mtok: Some(0.0),
+            ..ModelInfo::default()
+        };
+        let p = price(Some(&cached_only), known).expect("price");
+        assert_eq!(
+            (p.input_usd_per_mtok, p.cached_input_usd_per_mtok),
+            (0.10, Some(0.0))
+        );
+
+        let own = ModelInfo {
+            input_usd_per_mtok: Some(1.0),
+            output_usd_per_mtok: Some(2.0),
+            ..ModelInfo::default()
+        };
+        let p = price(Some(&own), known).expect("price");
+        assert_eq!((p.input_usd_per_mtok, p.long_context), (1.0, None));
+        assert_eq!(price(None, None), None);
+    }
 
     #[test]
     fn warns_only_for_home_its_parents_and_roots() {

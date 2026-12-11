@@ -8,11 +8,13 @@
 use std::path::PathBuf;
 
 pub mod keyring;
+mod known;
 mod load;
 mod model;
 mod secret;
 mod trust;
 
+pub use known::{KnownModel, LongContextPrice, known_model};
 pub use load::{
     CONFIG_FILE, CliOverrides, ENV_APPROVAL, ENV_CONFIG_DIR, ENV_MODEL, ENV_STATE_DIR, Layer,
     LayerKind, LoadOptions, LoadedConfig, PROJECT_DIR, ProjectInfo, default_state_dir,

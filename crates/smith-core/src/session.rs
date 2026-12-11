@@ -23,16 +23,36 @@ use crate::stuck::{StuckDetector, Verdict};
 use crate::{AgentEvent, ApprovalRequest, Approver, CoreError, StopReason, TurnReport};
 
 /// Price per million tokens, for cost limits.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Price {
     pub input_usd_per_mtok: f64,
     pub output_usd_per_mtok: f64,
+    /// Input read from the prompt cache; `None`: the input price.
+    pub cached_input_usd_per_mtok: Option<f64>,
+    /// Other prices for a request with a long prompt.
+    pub long_context: Option<smith_config::LongContextPrice>,
 }
 
 impl Price {
+    /// What one request cost.
     fn cost(&self, usage: Usage) -> f64 {
-        (usage.input_tokens as f64 * self.input_usd_per_mtok
-            + usage.output_tokens as f64 * self.output_usd_per_mtok)
+        let (input, output, cached) = match self.long_context {
+            Some(long) if usage.input_tokens > long.above_input_tokens => (
+                long.input_usd_per_mtok,
+                long.output_usd_per_mtok,
+                long.cached_input_usd_per_mtok,
+            ),
+            _ => (
+                self.input_usd_per_mtok,
+                self.output_usd_per_mtok,
+                self.cached_input_usd_per_mtok
+                    .unwrap_or(self.input_usd_per_mtok),
+            ),
+        };
+        let cached_tokens = usage.cached_input_tokens.min(usage.input_tokens);
+        ((usage.input_tokens - cached_tokens) as f64 * input
+            + cached_tokens as f64 * cached
+            + usage.output_tokens as f64 * output)
             / 1_000_000.0
     }
 }
@@ -80,6 +100,8 @@ pub struct Session {
     config: SessionConfig,
     messages: Vec<Message>,
     usage: Usage,
+    /// Spent so far, priced request by request (prices can depend on a request's size).
+    cost: Option<f64>,
     tool_calls: u64,
     budget: Option<ContextBudget>,
     audit: Option<Arc<AuditLog>>,
@@ -161,6 +183,7 @@ impl SessionTemplate {
             config: self.config.clone(),
             messages: Vec::new(),
             usage: Usage::default(),
+            cost: None,
             tool_calls: 0,
             budget: self
                 .config
@@ -217,6 +240,7 @@ impl Session {
             config,
             messages: Vec::new(),
             usage: Usage::default(),
+            cost: None,
             tool_calls: 0,
             budget,
             audit: None,
@@ -1035,7 +1059,7 @@ impl Session {
         if let Some(budget) = &mut self.budget {
             budget.observe(bytes, usage.input_tokens);
         }
-        self.usage.add(usage);
+        self.add_usage(usage);
         let summary = summary.trim().to_owned();
         if summary.is_empty() {
             return Err(CoreError::Compact(
@@ -1286,8 +1310,16 @@ impl Session {
         self.usage
     }
 
+    /// Spent so far; `None` while no model in this session had a price.
     pub fn cost_usd(&self) -> Option<f64> {
-        self.config.price.map(|p| p.cost(self.usage))
+        self.cost.or(self.config.price.map(|_| 0.0))
+    }
+
+    fn add_usage(&mut self, usage: Usage) {
+        self.usage.add(usage);
+        if let Some(price) = self.config.price {
+            self.cost = Some(self.cost.unwrap_or(0.0) + price.cost(usage));
+        }
     }
 
     /// What the model is offered now: the regular tools and the deferred ones loaded so far.
@@ -1345,6 +1377,7 @@ impl Session {
                 .system_prompt
                 .push_str(crate::subagent::SUBAGENT_NOTE);
             sub.usage = self.usage;
+            sub.cost = self.cost;
             sub.tool_calls = self.tool_calls;
             // The subagent takes the workspace lock itself when it changes something.
             self.edit_guard = None;
@@ -1391,6 +1424,7 @@ impl Session {
             };
             let result = sub.run(&prompt, &mut forward, cancel).await;
             self.usage = sub.usage;
+            self.cost = sub.cost;
             self.tool_calls = sub.tool_calls;
             let checkpoints: Vec<String> = sub
                 .marks
@@ -1657,7 +1691,7 @@ impl Session {
             if let Some(budget) = &mut self.budget {
                 budget.observe(request_size, step_usage.input_tokens);
             }
-            self.usage.add(step_usage);
+            self.add_usage(step_usage);
             self.last_context_tokens = step_usage.input_tokens;
             on_event(AgentEvent::Usage {
                 usage: self.usage,
@@ -2368,6 +2402,7 @@ mod tests {
         let p = Price {
             input_usd_per_mtok: 3.0,
             output_usd_per_mtok: 15.0,
+            ..Price::default()
         };
         let u = Usage {
             input_tokens: 1_000_000,
@@ -2375,5 +2410,25 @@ mod tests {
             cached_input_tokens: 0,
         };
         assert!((p.cost(u) - 4.5).abs() < 1e-9);
+
+        // Cached input at its own price; a long prompt at the long-context prices.
+        let p = Price {
+            input_usd_per_mtok: 1.0,
+            output_usd_per_mtok: 5.0,
+            cached_input_usd_per_mtok: Some(0.1),
+            long_context: Some(smith_config::LongContextPrice {
+                above_input_tokens: 200_000,
+                input_usd_per_mtok: 2.0,
+                output_usd_per_mtok: 10.0,
+                cached_input_usd_per_mtok: 0.2,
+            }),
+        };
+        let u = |input, cached| Usage {
+            input_tokens: input,
+            output_tokens: 100_000,
+            cached_input_tokens: cached,
+        };
+        assert!((p.cost(u(100_000, 50_000)) - (0.05 + 0.005 + 0.5)).abs() < 1e-9);
+        assert!((p.cost(u(1_000_000, 0)) - (2.0 + 1.0)).abs() < 1e-9);
     }
 }

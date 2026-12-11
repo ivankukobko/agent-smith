@@ -45,6 +45,13 @@ kind = "openai-compatible"
 base_url = "https://openrouter.ai/api/v1"
 api_key = "${env:OPENROUTER_API_KEY}"
 
+# Prices (USD per million tokens) turn on cost tracking and max_cost_usd. Current Claude models and gpt-5.2 have
+# them built in; set them for any other model, or to override. (Example figures: take yours from the provider.)
+[providers.openrouter.models."qwen/qwen3-coder"]
+input_usd_per_mtok = 0.22
+output_usd_per_mtok = 0.95
+# cached_input_usd_per_mtok = 0.022
+
 [limits]
 max_turns = 100
 max_tool_calls = 500

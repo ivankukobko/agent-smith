@@ -274,6 +274,7 @@ async fn token_and_cost_limits() {
     let price = Some(Price {
         input_usd_per_mtok: 10.0,
         output_usd_per_mtok: 10.0,
+        ..Price::default()
     });
     let limits = Limits {
         max_cost_usd: 0.0001,

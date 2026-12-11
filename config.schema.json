@@ -272,6 +272,7 @@
           ]
         },
         "input_usd_per_mtok": {
+          "description": "Price of input in USD per million tokens. With `output_usd_per_mtok`, turns on cost tracking and\n`max_cost_usd`. Built in for current Claude models and `gpt-5.2`; set it here for any other model.",
           "type": [
             "number",
             "null"
@@ -279,6 +280,14 @@
           "format": "double"
         },
         "output_usd_per_mtok": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "cached_input_usd_per_mtok": {
+          "description": "Price of input read from the prompt cache. Default: the built-in price, else `input_usd_per_mtok`.",
           "type": [
             "number",
             "null"

@@ -11,6 +11,9 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
   for sandboxed commands unless allowed, secrets kept out of the sandbox and out of the model's context.
   See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for what is and isn't guaranteed.
 - **Limits.** Turns, tool calls, tokens, cost, wall-clock time, per-tool timeouts, output caps, stuck detection.
+  Cost is tracked for models with a price: current Claude models and `gpt-5.2` have one built in (with their
+  cache-read and long-prompt prices, and Claude's 1M context windows); set `input_usd_per_mtok` and
+  `output_usd_per_mtok` under a model in `config.toml` for others.
 - **One static binary**, no runtime dependencies.
 
 > **Status: Phase 3 (acting safely), in progress.** `smith exec` works on a codebase from the command line, and

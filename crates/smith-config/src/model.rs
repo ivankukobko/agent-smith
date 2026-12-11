@@ -344,10 +344,15 @@ pub struct ModelInfo {
     /// same fallback once the server answers that the model doesn't support tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tools: Option<bool>,
+    /// Price of input in USD per million tokens. With `output_usd_per_mtok`, turns on cost tracking and
+    /// `max_cost_usd`. Built in for current Claude models and `gpt-5.2`; set it here for any other model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_usd_per_mtok: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_usd_per_mtok: Option<f64>,
+    /// Price of input read from the prompt cache. Default: the built-in price, else `input_usd_per_mtok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_usd_per_mtok: Option<f64>,
     /// How hard the model thinks before answering. Unset: the model's own default (nothing is sent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
@@ -725,19 +730,18 @@ impl Config {
                 ));
             }
             for (model_name, info) in &p.models {
-                if let Some(price) = info.input_usd_per_mtok
-                    && (!price.is_finite() || price < 0.0)
-                {
-                    problems.push(format!(
-                        "providers.{name}.models.{model_name}.input_usd_per_mtok must be a non-negative number"
-                    ));
-                }
-                if let Some(price) = info.output_usd_per_mtok
-                    && (!price.is_finite() || price < 0.0)
-                {
-                    problems.push(format!(
-                        "providers.{name}.models.{model_name}.output_usd_per_mtok must be a non-negative number"
-                    ));
+                for (field, price) in [
+                    ("input_usd_per_mtok", info.input_usd_per_mtok),
+                    ("output_usd_per_mtok", info.output_usd_per_mtok),
+                    ("cached_input_usd_per_mtok", info.cached_input_usd_per_mtok),
+                ] {
+                    if let Some(price) = price
+                        && (!price.is_finite() || price < 0.0)
+                    {
+                        problems.push(format!(
+                            "providers.{name}.models.{model_name}.{field} must be a non-negative number"
+                        ));
+                    }
                 }
             }
         }
