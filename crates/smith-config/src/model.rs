@@ -40,6 +40,9 @@ pub struct Config {
     pub sessions: SessionsConfig,
     pub notifications: NotificationsConfig,
     pub compaction: CompactionConfig,
+    /// Offer the model a `subagent` tool: a helper agent with a fresh context for self-contained tasks (its
+    /// calls are approved like the agent's own).
+    pub subagents: bool,
     /// Commands run at points of the agent's work (an untrusted project's are ignored).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
@@ -213,6 +216,7 @@ impl Default for Config {
             notifications: NotificationsConfig::default(),
             compaction: CompactionConfig::default(),
             hooks: Vec::new(),
+            subagents: true,
         }
     }
 }

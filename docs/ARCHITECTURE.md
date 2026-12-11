@@ -239,6 +239,11 @@ Rules that hold the shape together:
       model ends without tool calls; failing pushes the output as a user message, at most
       `MAX_PROMPT_END_RETRIES` times). They run through `Session::run_user_command`, shared with the goal check:
       the shell tool, sandboxed, unapproved, audited, under the edit lock unless the prompt holds it.
+  13. *(done)* Subagents: the `subagent` tool (`subagents = true`), handled by the session rather than a
+      `Tool`: `Session::run_subagent` starts a session from the template (same provider, tools, policy,
+      approver, hooks; no `subagent` tool; a note added to the system prompt), runs the task, and returns its
+      final text. Usage and tool-call counts carry over both ways, its checkpoints join the parent's prompt
+      mark, the parent lets go of the edit lock first, and its tool calls are forwarded with `<call id>/` ids.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

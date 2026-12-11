@@ -89,6 +89,8 @@ pub struct Session {
     /// `<user config>/commands`, for custom commands (the project's are under the workspace).
     user_commands: Option<std::path::PathBuf>,
     hooks: Arc<crate::Hooks>,
+    /// Offer the `subagent` tool (never to a subagent).
+    subagents: bool,
     edit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// Where each prompt of the conversation starts, for rewinding.
     marks: Vec<PromptMark>,
@@ -110,6 +112,7 @@ pub struct SessionTemplate {
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     user_commands: Option<std::path::PathBuf>,
     hooks: Arc<crate::Hooks>,
+    subagents: bool,
 }
 
 impl SessionTemplate {
@@ -135,6 +138,7 @@ impl SessionTemplate {
             edit_lock: self.edit_lock.clone(),
             user_commands: self.user_commands.clone(),
             hooks: self.hooks.clone(),
+            subagents: self.subagents,
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
@@ -179,6 +183,7 @@ impl Session {
             edit_lock: Arc::default(),
             user_commands: None,
             hooks: Arc::default(),
+            subagents: false,
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
@@ -207,6 +212,7 @@ impl Session {
             edit_lock: self.edit_lock.clone(),
             user_commands: self.user_commands.clone(),
             hooks: self.hooks.clone(),
+            subagents: self.subagents,
         }
     }
 
@@ -214,6 +220,13 @@ impl Session {
     #[must_use]
     pub fn with_user_commands(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.user_commands = dir;
+        self
+    }
+
+    /// Offers the `subagent` tool: the model can hand self-contained tasks to a helper with a fresh context.
+    #[must_use]
+    pub fn with_subagents(mut self, on: bool) -> Self {
+        self.subagents = on;
         self
     }
 
@@ -1045,7 +1058,8 @@ impl Session {
 
     /// What the model is offered now: the regular tools and the deferred ones loaded so far.
     fn tool_defs(&self) -> Vec<ToolDef> {
-        self.tools
+        let mut defs: Vec<ToolDef> = self
+            .tools
             .iter()
             .chain(
                 self.deferred
@@ -1057,7 +1071,108 @@ impl Session {
                 description: t.description().to_owned(),
                 input_schema: t.input_schema(),
             })
-            .collect()
+            .collect();
+        if self.subagents {
+            defs.push(crate::subagent::tool_def());
+        }
+        defs
+    }
+
+    /// Runs a `subagent` call: a fresh session with this one's settings (no subagents of its own) does the
+    /// task; its final answer is the result. Its usage and tool calls count towards this session's, its edits
+    /// join this prompt's checkpoints (so `/undo` and `/rewind` cover them), and its tool calls are shown.
+    fn run_subagent<'a>(
+        &'a mut self,
+        id: &'a str,
+        input: &'a Value,
+        on_event: &'a mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &'a CancellationToken,
+    ) -> futures_util::future::BoxFuture<'a, (String, bool)> {
+        Box::pin(async move {
+            let (description, prompt) = match crate::subagent::parse(input) {
+                Ok(parsed) => parsed,
+                Err(e) => return (e, true),
+            };
+            let mut sub = match self.template().session(self.approver.clone()) {
+                Ok(sub) => sub,
+                Err(e) => return (format!("couldn't start the subagent: {e}"), true),
+            };
+            sub.subagents = false;
+            sub.config
+                .system_prompt
+                .push_str(crate::subagent::SUBAGENT_NOTE);
+            sub.usage = self.usage;
+            sub.tool_calls = self.tool_calls;
+            // The subagent takes the workspace lock itself when it changes something.
+            self.edit_guard = None;
+            let prefix = format!("{id}/");
+            let mut forward = |event: AgentEvent| match event {
+                AgentEvent::ToolCall {
+                    id,
+                    name,
+                    input,
+                    title,
+                    activity,
+                    locations,
+                    preview,
+                } => on_event(AgentEvent::ToolCall {
+                    id: format!("{prefix}{id}"),
+                    name,
+                    input,
+                    title: format!("{description} › {title}"),
+                    activity,
+                    locations,
+                    preview,
+                }),
+                AgentEvent::ToolResult {
+                    id,
+                    name,
+                    is_error,
+                    output,
+                } => on_event(AgentEvent::ToolResult {
+                    id: format!("{prefix}{id}"),
+                    name,
+                    is_error,
+                    output,
+                }),
+                AgentEvent::Notice { message } => on_event(AgentEvent::Notice {
+                    message: format!("subagent ({description}): {message}"),
+                }),
+                usage @ AgentEvent::Usage { .. } => on_event(usage),
+                // Its text, thinking and to-do list stay its own.
+                _ => {}
+            };
+            let result = sub.run(&prompt, &mut forward, cancel).await;
+            self.usage = sub.usage;
+            self.tool_calls = sub.tool_calls;
+            let checkpoints: Vec<String> = sub
+                .marks
+                .iter()
+                .flat_map(|m| m.checkpoints.clone())
+                .collect();
+            if let Some(mark) = self.marks.last_mut() {
+                mark.checkpoints.extend(checkpoints);
+            }
+            match result {
+                Ok(report) => {
+                    let text = report.text.trim();
+                    let text = if text.is_empty() {
+                        "(the subagent finished without a report)"
+                    } else {
+                        text
+                    };
+                    if report.stop == StopReason::EndTurn {
+                        (text.to_owned(), false)
+                    } else {
+                        (
+                            format!("(the subagent stopped: {})\n{text}", report.stop),
+                            true,
+                        )
+                    }
+                }
+                Err(e) => (format!("the subagent failed: {e}"), true),
+            }
+        })
     }
 
     /// Runs one user prompt until the model answers without tool calls, a limit is hit, the stuck detector
@@ -1392,14 +1507,23 @@ impl Session {
                             }
                         };
                     }
-                    let blocked = if name == "shell" && !self.hooks.before_command.is_empty() {
+                    let subagent = if name == crate::SUBAGENT_TOOL && self.subagents {
+                        Some(self.run_subagent(&id, &input, on_event, cancel).await)
+                    } else {
+                        None
+                    };
+                    let blocked = if subagent.is_none()
+                        && name == "shell"
+                        && !self.hooks.before_command.is_empty()
+                    {
                         self.before_command_hooks(&input, on_event, cancel).await
                     } else {
                         None
                     };
-                    let executed = match blocked {
-                        Some(why) => Some((why, true)),
-                        None => tokio::select! {
+                    let executed = match (subagent, blocked) {
+                        (Some(done), _) => Some(done),
+                        (None, Some(why)) => Some((why, true)),
+                        (None, None) => tokio::select! {
                             biased;
                             () = cancel.cancelled() => None,
                             r = self.execute(&id, &name, &summary.title, input.clone(), preview, bounds) => Some(r),
@@ -1612,6 +1736,13 @@ impl Session {
     }
 
     fn summarize(&self, name: &str, input: &Value) -> smith_tools::CallSummary {
+        if name == crate::SUBAGENT_TOOL && self.subagents {
+            let what = crate::subagent::parse(input).map_or_else(|_| "?".to_owned(), |(d, _)| d);
+            return smith_tools::CallSummary::new(
+                format!("Subagent: {what}"),
+                smith_tools::Activity::Other,
+            );
+        }
         match self.find_tool(name) {
             Some(tool) => tool.summarize(input),
             None => smith_tools::CallSummary::new(name, smith_tools::Activity::Other),

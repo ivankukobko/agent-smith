@@ -133,6 +133,11 @@
         "at_percent": 80
       }
     },
+    "subagents": {
+      "description": "Offer the model a `subagent` tool: a helper agent with a fresh context for self-contained tasks (its\ncalls are approved like the agent's own).",
+      "type": "boolean",
+      "default": true
+    },
     "hooks": {
       "description": "Commands run at points of the agent's work (an untrusted project's are ignored).",
       "type": "array",

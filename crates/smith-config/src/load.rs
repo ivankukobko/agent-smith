@@ -340,6 +340,8 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                     }
                 }
             }
+            // Turning subagents off only narrows what the agent does.
+            "subagents" if !project.subagents => config.subagents = false,
             other => ignored.push(other.to_owned()),
         }
     }

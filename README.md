@@ -220,6 +220,13 @@ from what the agent finds in it (or improves the one there), and **`/review`** r
 the file, commit or range you name (`/review main..HEAD`), reporting problems by severity without editing
 anything.
 
+**Subagents.** The agent can hand a self-contained task ("find where X is handled", a well-defined change) to
+a helper with a fresh context, through its `subagent` tool: the helper has the same tools, rules and approvals
+(but can't start helpers itself), and only its final report comes back, so the main conversation stays small.
+Its tool calls show in the conversation under the task's name, its edits count as the prompt's (so `/undo` and
+`/rewind` cover them), and its tokens and calls count towards the session's limits. Turn it off with
+`subagents = false`.
+
 **Hooks.** Commands you configure run at points of the agent's work, in the command sandbox, without asking
 (you wrote them), shown in the conversation and recorded in the audit log:
 

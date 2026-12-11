@@ -9,6 +9,9 @@ default_model = "ollama/qwen3-coder"
 # read-only | ask | auto-edit | auto
 approval = "ask"
 
+# Offer the model a `subagent` tool: a helper agent with a fresh context for self-contained tasks.
+subagents = true
+
 # A local server. `ollama` is also built in with this base_url; it's repeated here as an example.
 [providers.ollama]
 kind = "openai-compatible"

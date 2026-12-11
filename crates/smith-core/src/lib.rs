@@ -22,6 +22,7 @@ mod rewind;
 mod session;
 mod store;
 mod stuck;
+mod subagent;
 mod tool_search;
 
 pub use commands::{CommandSource, Commands, CustomCommand, PROJECT_COMMANDS_DIR, load_commands};
@@ -35,6 +36,7 @@ pub use smith_providers::Usage;
 pub use store::{
     SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, unix_now,
 };
+pub use subagent::SUBAGENT_TOOL;
 
 /// Why a prompt stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

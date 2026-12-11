@@ -1626,3 +1626,49 @@ async fn hooks_run_around_edits_commands_and_the_prompt_end() {
         |e| matches!(e, AgentEvent::ToolCall { title, .. } if title == "after_edit hook: echo formatted>> 'notes.txt'" || title == "after_edit hook: echo formatted>> \"notes.txt\"")
     ));
 }
+
+/// A `subagent` call runs a fresh session on the task: it sees only the prompt, can't start subagents itself,
+/// its calls are shown under the parent's call, and only its report comes back.
+#[tokio::test]
+async fn a_subagent_does_a_task_in_a_fresh_context() {
+    let fx = fixture(ApprovalMode::Ask);
+    fs::write(fx.ws.root().join("notes.md"), "the answer is 42\n").expect("write");
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "s1",
+            "subagent",
+            json!({"description": "find the answer", "prompt": "Find the answer in notes.md."}),
+        ),
+        Step::tool("r1", "read_file", json!({"path": "notes.md"})),
+        Step::text("notes.md says the answer is 42."),
+        Step::text("It's 42."),
+    ]));
+    let mut s = session(&fx, provider.clone(), Limits::default()).with_subagents(true);
+    let (report, events) = run(&mut s, "what's the answer?").await;
+    assert_eq!(report.text, "It's 42.");
+
+    let requests = provider.requests();
+    assert!(requests[0].tools.iter().any(|t| t.name == "subagent"));
+    let sub = &requests[1];
+    assert!(
+        sub.tools.iter().all(|t| t.name != "subagent"),
+        "no subagents of its own"
+    );
+    assert!(sub.system.contains("You are a subagent"));
+    assert_eq!(sub.messages.len(), 1, "only the task: {:?}", sub.messages);
+    let result = requests[3]
+        .messages
+        .last()
+        .and_then(|m| m.content.iter().find_map(result_text))
+        .expect("result");
+    assert_eq!(result, "notes.md says the answer is 42.");
+    assert!(events.iter().any(|e| matches!(e,
+        AgentEvent::ToolCall { id, title, .. } if id == "s1/r1" && title == "find the answer › Read notes.md")));
+    assert!(events.iter().any(|e| matches!(e,
+        AgentEvent::ToolCall { id, title, .. } if id == "s1" && title == "Subagent: find the answer")));
+    assert_eq!(
+        s.messages().len(),
+        4,
+        "the parent's history has only the call and its report"
+    );
+}
