@@ -12,7 +12,7 @@ use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::{Agent, Client, Error};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use smith_acp::{ClientIo, NewSession, SessionFactory};
+use smith_acp::{ClientIo, NewSession, SessionControls, SessionFactory};
 use smith_config::{ApprovalMode, Config, Limits};
 use smith_core::{Session, SessionConfig, SessionStore};
 use smith_policy::{Policy, ToolKind};
@@ -53,6 +53,7 @@ struct Factory {
     real_tools: bool,
     /// Saves conversations under this state directory.
     state: Option<PathBuf>,
+    controls: Option<Arc<dyn SessionControls>>,
 }
 
 impl SessionFactory for Factory {
@@ -100,6 +101,7 @@ impl SessionFactory for Factory {
         Ok(NewSession {
             store,
             model: "fake/m".into(),
+            controls: self.controls.clone(),
             ..session.into()
         })
     }
@@ -238,6 +240,7 @@ async fn a_prompt_streams_tool_calls_and_the_answer() {
         fail: false,
         real_tools: false,
         state: None,
+        controls: None,
     };
     let root2 = root.clone();
     let seen = with_client(factory, &[], async move |cx| {
@@ -333,6 +336,7 @@ async fn permission_requests_go_to_the_client() {
         fail: false,
         real_tools: false,
         state: None,
+        controls: None,
     };
     let seen = with_client(factory, &["reject_once", "allow_always"], async move |cx| {
         initialize(&cx).await?;
@@ -413,6 +417,7 @@ async fn cancel_stops_a_running_prompt_and_the_session_continues() {
         fail: false,
         real_tools: false,
         state: None,
+        controls: None,
     };
     let seen = with_client(factory, &[], async move |cx| {
         initialize(&cx).await?;
@@ -457,6 +462,7 @@ async fn a_prompt_right_after_cancel_queues_behind_it() {
         fail: false,
         real_tools: false,
         state: None,
+        controls: None,
     };
     let seen = with_client(factory, &[], async move |cx| {
         initialize(&cx).await?;
@@ -492,6 +498,7 @@ async fn bad_requests_get_errors() {
         fail: false,
         real_tools: false,
         state: None,
+        controls: None,
     };
     with_client(ok, &[], async move |cx| {
         initialize(&cx).await?;
@@ -524,6 +531,7 @@ async fn bad_requests_get_errors() {
         fail: true,
         real_tools: false,
         state: None,
+        controls: None,
     };
     with_client(failing, &[], async move |cx| {
         initialize(&cx).await?;
@@ -742,6 +750,7 @@ async fn files_and_commands_go_through_an_editor_client() {
         fail: false,
         real_tools: true,
         state: None,
+        controls: None,
     };
     let root2 = root.clone();
     let caps = acp::ClientCapabilities::new()
@@ -830,6 +839,7 @@ async fn without_editor_capabilities_files_stay_on_disk() {
         fail: false,
         real_tools: true,
         state: None,
+        controls: None,
     };
     let root2 = root.clone();
     let seen = with_editor_client(factory, Vec::new(), async move |cx| {
@@ -928,6 +938,7 @@ async fn conversations_are_saved_listed_loaded_and_deleted() {
         fail: false,
         real_tools: false,
         state: Some(state.path().to_owned()),
+        controls: None,
     };
 
     // First editor run: a conversation, saved after the prompt, with a title.
@@ -1067,4 +1078,195 @@ async fn conversations_are_saved_listed_loaded_and_deleted() {
         request.messages.last().map(|m| m.text()),
         Some("and now?".to_owned())
     );
+}
+
+/// Switches models and modes the way the CLI does, without config.
+#[derive(Debug)]
+struct FakeControls(Arc<ScriptedProvider>);
+
+impl SessionControls for FakeControls {
+    fn models(&self) -> BoxFuture<'static, Vec<(String, String)>> {
+        Box::pin(async {
+            vec![
+                ("fake/m".to_owned(), String::new()),
+                ("fake/big".to_owned(), "the bigger one".to_owned()),
+            ]
+        })
+    }
+
+    fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String> {
+        let (_, model) = id.split_once('/').ok_or("not provider/model")?;
+        let mut config = session.config().clone();
+        config.model = model.to_owned();
+        config.effort = None;
+        session.switch_model(self.0.clone(), config);
+        Ok(())
+    }
+
+    fn set_mode(&self, mode: &str, session: &mut Session) -> Result<(), String> {
+        let approval = ApprovalMode::ALL
+            .into_iter()
+            .find(|m| m.as_str() == mode)
+            .unwrap_or(ApprovalMode::ReadOnly);
+        session.set_approval(approval, format!("sys ({mode})"));
+        Ok(())
+    }
+}
+
+fn current(options: &[acp::SessionConfigOption], id: &str) -> String {
+    let option = options
+        .iter()
+        .find(|o| &*o.id.0 == id)
+        .unwrap_or_else(|| panic!("no {id} option"));
+    match &option.kind {
+        acp::SessionConfigKind::Select(select) => select.current_value.0.to_string(),
+        other => panic!("{id} is {other:?}"),
+    }
+}
+
+fn choice_values(options: &[acp::SessionConfigOption], id: &str) -> Vec<String> {
+    let option = options.iter().find(|o| &*o.id.0 == id).expect("option");
+    match &option.kind {
+        acp::SessionConfigKind::Select(select) => match &select.options {
+            acp::SessionConfigSelectOptions::Ungrouped(list) => {
+                list.iter().map(|o| o.value.0.to_string()).collect()
+            }
+            other => panic!("grouped: {other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The client picks the mode, the model and the effort; the next prompt uses them.
+#[tokio::test]
+async fn the_client_switches_mode_model_and_effort() {
+    let (_tmp, root) = workspace();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("hi")]));
+    let factory = Factory {
+        provider: provider.clone(),
+        approval: ApprovalMode::Ask,
+        fail: false,
+        real_tools: false,
+        state: None,
+        controls: Some(Arc::new(FakeControls(provider.clone()))),
+    };
+    let seen = with_client(factory, &[], async |cx| {
+        initialize(&cx).await?;
+        let created = cx
+            .send_request(acp::NewSessionRequest::new(&root))
+            .block_task()
+            .await?;
+        let id = created.session_id;
+        let modes = created.modes.expect("modes");
+        assert_eq!(&*modes.current_mode_id.0, "ask");
+        assert_eq!(modes.available_modes.len(), smith_acp::MODES.len());
+        let options = created.config_options.expect("config options");
+        assert_eq!(current(&options, "mode"), "ask");
+        assert_eq!(current(&options, "model"), "fake/m");
+        assert_eq!(current(&options, "effort"), "default");
+
+        let set = |option: &str, value: &str| {
+            acp::SetSessionConfigOptionRequest::new(
+                id.clone(),
+                option.to_owned(),
+                acp::SessionConfigOptionValue::value_id(value.to_owned()),
+            )
+        };
+        let options = cx
+            .send_request(set("model", "fake/big"))
+            .block_task()
+            .await?
+            .config_options;
+        assert_eq!(current(&options, "model"), "fake/big");
+        let options = cx
+            .send_request(set("effort", "high"))
+            .block_task()
+            .await?
+            .config_options;
+        assert_eq!(current(&options, "effort"), "high");
+        assert!(
+            cx.send_request(set("effort", "turbo"))
+                .block_task()
+                .await
+                .is_err()
+        );
+        assert!(
+            cx.send_request(set("colour", "red"))
+                .block_task()
+                .await
+                .is_err()
+        );
+        cx.send_request(set("mode", "auto-edit"))
+            .block_task()
+            .await?;
+        cx.send_request(acp::SetSessionModeRequest::new(id.clone(), "plan"))
+            .block_task()
+            .await?;
+        assert!(
+            cx.send_request(acp::SetSessionModeRequest::new(id.clone(), "yolo"))
+                .block_task()
+                .await
+                .is_err()
+        );
+        cx.send_request(prompt(&id, "hello")).block_task().await?;
+        Ok(())
+    })
+    .await;
+
+    let request = &provider.requests()[0];
+    assert_eq!(request.model, "big");
+    assert_eq!(request.effort, Some(smith_config::Effort::High));
+    assert_eq!(request.system, "sys (plan)");
+    let updates = &lock(&seen).updates;
+    assert!(updates.iter().any(|u| matches!(u,
+        acp::SessionUpdate::CurrentModeUpdate(m) if &*m.current_mode_id.0 == "auto-edit")));
+    let listed = updates.iter().find_map(|u| match u {
+        acp::SessionUpdate::ConfigOptionUpdate(c)
+            if choice_values(&c.config_options, "model").len() > 1 =>
+        {
+            Some(choice_values(&c.config_options, "model"))
+        }
+        _ => None,
+    });
+    assert_eq!(
+        listed,
+        Some(vec!["fake/m".to_owned(), "fake/big".to_owned()])
+    );
+    assert!(
+        updates.iter().any(|u| matches!(u,
+        acp::SessionUpdate::ConfigOptionUpdate(c) if current(&c.config_options, "mode") == "plan"))
+    );
+}
+
+/// Without controls a session offers only the effort, and no modes.
+#[tokio::test]
+async fn without_controls_only_the_effort_is_offered() {
+    let (_tmp, root) = workspace();
+    let factory = Factory {
+        provider: Arc::new(ScriptedProvider::new([])),
+        approval: ApprovalMode::Ask,
+        fail: false,
+        real_tools: false,
+        state: None,
+        controls: None,
+    };
+    with_client(factory, &[], async |cx| {
+        initialize(&cx).await?;
+        let created = cx
+            .send_request(acp::NewSessionRequest::new(&root))
+            .block_task()
+            .await?;
+        assert!(created.modes.is_none());
+        let options = created.config_options.expect("options");
+        assert_eq!(options.len(), 1);
+        assert_eq!(current(&options, "effort"), "default");
+        let model = acp::SetSessionConfigOptionRequest::new(
+            created.session_id,
+            "model".to_owned(),
+            acp::SessionConfigOptionValue::value_id("x/y".to_owned()),
+        );
+        assert!(cx.send_request(model).block_task().await.is_err());
+        Ok(())
+    })
+    .await;
 }

@@ -113,6 +113,15 @@ async fn acp_session_over_stdio() {
         let session = agent.response(2);
         let id = session["result"]["sessionId"].clone();
         assert!(id.is_string(), "{session}");
+        // The editor's pickers: mode, model, effort.
+        assert_eq!(
+            session["result"]["modes"]["currentModeId"], "ask",
+            "{session}"
+        );
+        let options = &session["result"]["configOptions"];
+        assert_eq!(options[0]["id"], "mode", "{session}");
+        assert_eq!(options[1]["currentValue"], "fake/test-model", "{session}");
+        assert_eq!(options[2]["category"], "thought_level", "{session}");
 
         agent.send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
             "params": {"sessionId": id, "prompt": [{"type": "text", "text": "what is the answer?"}]}}));
@@ -132,6 +141,11 @@ async fn acp_session_over_stdio() {
                         .is_some_and(|t| t.starts_with("[agent-smith]")))
             })
             .collect();
+        // The model list follows whenever the local servers have answered.
+        let (listed, updates): (Vec<&Value>, Vec<&Value>) = updates
+            .into_iter()
+            .partition(|u| u["sessionUpdate"] == "config_option_update");
+        assert!(listed.len() <= 1, "{listed:#?}");
         let kinds: Vec<&str> = updates
             .iter()
             .filter_map(|u| u["sessionUpdate"].as_str())

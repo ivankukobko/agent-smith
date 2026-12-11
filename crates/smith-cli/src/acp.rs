@@ -7,8 +7,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use smith_acp::{ClientIo, NewSession, SessionFactory};
+use futures_util::future::BoxFuture;
+use smith_acp::{ClientIo, NewSession, SessionControls, SessionFactory};
 use smith_config::LoadOptions;
+use smith_core::Session;
+use smith_tui::Host;
 
 use crate::setup::build_session;
 
@@ -55,6 +58,7 @@ impl SessionFactory for CliFactory {
             notices: built.notices,
             store: built.models.sessions.clone(),
             model: built.model,
+            controls: Some(Arc::new(Controls(built.models))),
         })
     }
 
@@ -65,6 +69,36 @@ impl SessionFactory for CliFactory {
     fn workspace_root(&self, cwd: &Path) -> std::path::PathBuf {
         let root = smith_core::find_workspace_root(cwd);
         dunce::canonicalize(&root).unwrap_or(root)
+    }
+}
+
+/// Model and mode switching for an editor: what `/model` and `/mode` do in the terminal UI.
+struct Controls(Arc<crate::models::Switcher>);
+
+impl std::fmt::Debug for Controls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Controls")
+    }
+}
+
+impl SessionControls for Controls {
+    fn models(&self) -> BoxFuture<'static, Vec<(String, String)>> {
+        let list = self.0.models();
+        Box::pin(async move {
+            list.await
+                .into_iter()
+                .map(|c| (c.label, c.detail))
+                .collect()
+        })
+    }
+
+    fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String> {
+        Host::switch_model(&*self.0, id, session)
+    }
+
+    fn set_mode(&self, mode: &str, session: &mut Session) -> Result<(), String> {
+        let mode = smith_tui::Mode::parse(mode).ok_or_else(|| format!("unknown mode {mode:?}"))?;
+        Host::set_mode(&*self.0, mode, session)
     }
 }
 

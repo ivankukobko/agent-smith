@@ -27,8 +27,11 @@ use smith_core::{
 };
 use smith_tools::{Editor, TerminalCommand, TerminalOutput};
 
+mod controls;
 mod prompt;
 
+use controls::Choices;
+pub use controls::{MODES, SessionControls};
 pub use prompt::{prompt_images, prompt_parts, prompt_text};
 
 /// Builds sessions for the adapter. The CLI loads config for the session's directory; tests script the model.
@@ -125,6 +128,8 @@ pub struct NewSession {
     pub store: Option<SessionStore>,
     /// The model, as `provider/model`, recorded with the saved conversation.
     pub model: String,
+    /// Model and mode switching for the client; `None` offers only the effort.
+    pub controls: Option<Arc<dyn SessionControls>>,
 }
 
 impl From<Session> for NewSession {
@@ -134,6 +139,7 @@ impl From<Session> for NewSession {
             notices: Vec::new(),
             store: None,
             model: String::new(),
+            controls: None,
         }
     }
 }
@@ -146,7 +152,7 @@ pub async fn serve_stdio(factory: Arc<dyn SessionFactory>) -> Result<(), Error> 
 /// The ACP agent, ready to connect to any transport (stdio in production, an in-memory client in tests).
 pub fn agent(factory: Arc<dyn SessionFactory>) -> impl ConnectTo<Client> {
     let shared = Arc::new(Shared::new(factory));
-    let [s1, s2, s3, s4, s5, s6, s7, s8, s9] = std::array::from_fn(|_| shared.clone());
+    let [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11] = std::array::from_fn(|_| shared.clone());
     Agent
         .v1()
         .name("agent-smith")
@@ -230,6 +236,20 @@ pub fn agent(factory: Arc<dyn SessionFactory>) -> impl ConnectTo<Client> {
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request(
+            async move |req: acp::SetSessionModeRequest,
+                        responder: Responder<acp::SetSessionModeResponse>,
+                        cx: ConnectionTo<Client>| { s10.set_mode(req, responder, &cx) },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: acp::SetSessionConfigOptionRequest,
+                        responder: Responder<acp::SetSessionConfigOptionResponse>,
+                        cx: ConnectionTo<Client>| {
+                s11.set_config_option(req, responder, &cx)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
 }
 
 /// How a session is being opened, with the reply to send once it is.
@@ -254,11 +274,27 @@ impl Open {
         }
     }
 
-    fn succeed(self, id: &acp::SessionId) -> Result<(), Error> {
+    fn succeed(self, id: &acp::SessionId, slot: &Slot) -> Result<(), Error> {
+        let choices = lock(&slot.choices);
+        let switching = slot.controls.is_some();
+        let modes = switching.then(|| choices.modes());
+        let options = choices.options(switching);
         match self {
-            Open::New(r) => r.respond(acp::NewSessionResponse::new(id.clone())),
-            Open::Load(r) => r.respond(acp::LoadSessionResponse::new()),
-            Open::Resume(r) => r.respond(acp::ResumeSessionResponse::new()),
+            Open::New(r) => r.respond(
+                acp::NewSessionResponse::new(id.clone())
+                    .modes(modes)
+                    .config_options(options),
+            ),
+            Open::Load(r) => r.respond(
+                acp::LoadSessionResponse::new()
+                    .modes(modes)
+                    .config_options(options),
+            ),
+            Open::Resume(r) => r.respond(
+                acp::ResumeSessionResponse::new()
+                    .modes(modes)
+                    .config_options(options),
+            ),
         }
     }
 }
@@ -292,14 +328,58 @@ struct Slot {
     terminals: Terminals,
     /// Edits in flight, by call id: their diff is shown again with the result.
     diffs: Diffs,
-    /// Where the conversation is saved (its file is named by the session id), what with, and since when.
+    /// Where the conversation is saved (its file is named by the session id), and since when.
     store: Option<SessionStore>,
-    model: String,
     created: u64,
+    /// Mode, model and effort, as the client sees them.
+    choices: Mutex<Choices>,
+    controls: Option<Arc<dyn SessionControls>>,
     /// The title last sent to the client.
     title: Mutex<String>,
     /// Closed or deleted: a prompt still finishing doesn't save it again.
     closed: AtomicBool,
+}
+
+impl Slot {
+    /// Sets config option `option` to `value`, once no prompt is running.
+    async fn choose(&self, option: &str, value: &str) -> Result<(), Error> {
+        let invalid = |message: String| error(ErrorCode::INVALID_PARAMS, message);
+        let mut session = self.session.lock().await;
+        match (option, &self.controls) {
+            (controls::MODE, Some(controls)) => {
+                if !MODES.iter().any(|(id, _, _)| *id == value) {
+                    return Err(invalid(format!("unknown mode {value:?}")));
+                }
+                controls
+                    .set_mode(value, &mut session)
+                    .map_err(|e| invalid(format!("cannot switch to {value}: {e}")))?;
+                lock(&self.choices).mode = value.to_owned();
+            }
+            (controls::MODEL, Some(controls)) => {
+                controls
+                    .switch_model(value, &mut session)
+                    .map_err(|e| invalid(format!("cannot switch to {value}: {e}")))?;
+                let mut choices = lock(&self.choices);
+                choices.model = value.to_owned();
+                // The new model's own setting.
+                choices.effort = session.config().effort;
+            }
+            (controls::EFFORT, _) => {
+                let effort = controls::parse_effort(value).map_err(invalid)?;
+                session.set_effort(effort);
+                lock(&self.choices).effort = effort;
+            }
+            _ => return Err(invalid(format!("unknown config option {option:?}"))),
+        }
+        Ok(())
+    }
+}
+
+fn unknown_session(id: &acp::SessionId) -> Error {
+    error(
+        ErrorCode::INVALID_PARAMS,
+        format!("unknown session {}", id.0),
+    )
 }
 
 type Terminals = Arc<Mutex<HashMap<String, acp::TerminalId>>>;
@@ -444,6 +524,7 @@ impl Shared {
                     notices,
                     store,
                     model,
+                    controls,
                 },
                 saved,
             ) = match created {
@@ -468,22 +549,27 @@ impl Shared {
             }
             let custom = session.custom_commands();
             let (created, title) = saved.unwrap_or_else(|| (smith_core::unix_now(), String::new()));
-            lock(&shared.sessions).insert(
-                id.0.clone(),
-                Arc::new(Slot {
-                    session: tokio::sync::Mutex::new(session),
-                    running: Mutex::new(None),
-                    prompts: AtomicU64::new(0),
-                    terminals,
-                    diffs: Diffs::default(),
-                    store,
-                    model,
-                    created,
-                    title: Mutex::new(title.clone()),
-                    closed: AtomicBool::new(false),
-                }),
-            );
-            open.succeed(&id)?;
+            let choices = Choices {
+                mode: session.approval().as_str().to_owned(),
+                model,
+                models: Vec::new(),
+                effort: session.config().effort,
+            };
+            let slot = Arc::new(Slot {
+                session: tokio::sync::Mutex::new(session),
+                running: Mutex::new(None),
+                prompts: AtomicU64::new(0),
+                terminals,
+                diffs: Diffs::default(),
+                store,
+                created,
+                title: Mutex::new(title.clone()),
+                closed: AtomicBool::new(false),
+                choices: Mutex::new(choices),
+                controls,
+            });
+            lock(&shared.sessions).insert(id.0.clone(), Arc::clone(&slot));
+            open.succeed(&id, &slot)?;
             if !title.is_empty() {
                 updates.send(acp::SessionUpdate::SessionInfoUpdate(
                     acp::SessionInfoUpdate::new().title(title),
@@ -532,6 +618,83 @@ impl Shared {
             }
             if let Some(skipped) = skipped {
                 updates.notice(&skipped);
+            }
+            // The models to switch to, once the host has listed them.
+            if let Some(controls) = &slot.controls {
+                let models = controls.models().await;
+                let options = {
+                    let mut choices = lock(&slot.choices);
+                    choices.models = models;
+                    choices.options(true)
+                };
+                updates.send(acp::SessionUpdate::ConfigOptionUpdate(
+                    acp::ConfigOptionUpdate::new(options),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// `session/set_mode`: the older way to pick a mode, kept for clients without config options.
+    fn set_mode(
+        &self,
+        req: acp::SetSessionModeRequest,
+        responder: Responder<acp::SetSessionModeResponse>,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        let Some(slot) = self.slot(&req.session_id) else {
+            return responder.respond_with_error(unknown_session(&req.session_id));
+        };
+        let notices = self.notices.load(Ordering::Relaxed);
+        let cx = cx.clone();
+        cx.clone().spawn(async move {
+            if let Err(e) = slot.choose(controls::MODE, &req.mode_id.0).await {
+                return responder.respond_with_error(e);
+            }
+            responder.respond(acp::SetSessionModeResponse::new())?;
+            let options = lock(&slot.choices).options(true);
+            Updates::bare(&cx, &req.session_id, notices).send(
+                acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
+            );
+            Ok(())
+        })
+    }
+
+    /// `session/set_config_option`: mode, model or effort. Waits for a running prompt to finish.
+    fn set_config_option(
+        &self,
+        req: acp::SetSessionConfigOptionRequest,
+        responder: Responder<acp::SetSessionConfigOptionResponse>,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        let Some(slot) = self.slot(&req.session_id) else {
+            return responder.respond_with_error(unknown_session(&req.session_id));
+        };
+        let Some(value) = req.value.as_value_id() else {
+            return responder.respond_with_error(error(
+                ErrorCode::INVALID_PARAMS,
+                format!("{} takes one of its listed values", req.config_id.0),
+            ));
+        };
+        let value = value.0.to_string();
+        let notices = self.notices.load(Ordering::Relaxed);
+        let cx = cx.clone();
+        cx.clone().spawn(async move {
+            if let Err(e) = slot.choose(&req.config_id.0, &value).await {
+                return responder.respond_with_error(e);
+            }
+            let (options, mode) = {
+                let choices = lock(&slot.choices);
+                (
+                    choices.options(slot.controls.is_some()),
+                    choices.mode.clone(),
+                )
+            };
+            responder.respond(acp::SetSessionConfigOptionResponse::new(options))?;
+            if &*req.config_id.0 == controls::MODE {
+                Updates::bare(&cx, &req.session_id, notices).send(
+                    acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(mode)),
+                );
             }
             Ok(())
         })
@@ -720,7 +883,7 @@ async fn save(slot: &Slot, session_id: &acp::SessionId, updates: &Updates<'_>) {
     if let Err(e) = store.save(
         &session_id.0,
         slot.created,
-        &slot.model,
+        &lock(&slot.choices).model.clone(),
         session.messages(),
         session.prompt_marks(),
     ) {
@@ -951,7 +1114,18 @@ struct Updates<'a> {
     diffs: Option<&'a Diffs>,
 }
 
-impl Updates<'_> {
+impl<'a> Updates<'a> {
+    /// For updates outside a prompt: no terminals or diffs to show.
+    fn bare(cx: &'a ConnectionTo<Client>, session_id: &'a acp::SessionId, notices: bool) -> Self {
+        Self {
+            cx,
+            session_id,
+            notices,
+            terminals: None,
+            diffs: None,
+        }
+    }
+
     fn send(&self, update: acp::SessionUpdate) {
         let notification = acp::SessionNotification::new(self.session_id.clone(), update);
         if let Err(e) = self.cx.send_notification(notification) {

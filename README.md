@@ -503,7 +503,10 @@ editor's buffers, unsaved changes included, instead of the file behind its back.
 smith first. Commands run in the editor's terminal and show there live, still inside the sandbox and with the
 same clean environment (smith starts them as `env -i … <sandbox> bash -c …`).
 
-Not yet: switching the model or approval mode from the editor (`session/set_config_option`, `session/set_mode`).
+The editor's pickers switch the mode (ask, auto-edit, auto, plan, read-only), the model (the ones `/model` would
+list: configured providers and what local servers have) and the effort, as ACP config options
+(`session/set_config_option`; the mode also through `session/set_mode` for editors without them). A change made
+while a prompt runs takes effect when it ends.
 
 ## MCP servers
 
