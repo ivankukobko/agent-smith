@@ -2,6 +2,11 @@
 
 use agent_client_protocol::v1::schema as acp;
 
+/// Maximum total bytes accepted across embedded `<context>` blocks per prompt (512 KiB).
+const MAX_CONTEXT_BYTES: usize = 512 * 1024;
+/// Maximum images accepted per prompt.
+const MAX_PROMPT_IMAGES: usize = 16;
+
 /// Flattens a prompt into `(typed_text, embedded_context)`.
 ///
 /// Slash commands (`/goal`, `/compact`, custom commands) must be parsed from `typed_text` alone so embedded
@@ -9,6 +14,7 @@ use agent_client_protocol::v1::schema as acp;
 pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> (String, String) {
     let mut text = String::new();
     let mut context = String::new();
+    let mut image_count = 0usize;
     for block in blocks {
         match block {
             acp::ContentBlock::Text(t) => text.push_str(&t.text),
@@ -22,9 +28,26 @@ pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> (String, String) {
                     let body = r.text.trim_end().replace("</context>", "<\\/context>");
                     text.push('@');
                     text.push_str(&label);
-                    context.push_str(&format!(
-                        "\n\n<context source=\"{label}\">\n{body}\n</context>"
-                    ));
+                    let remaining = MAX_CONTEXT_BYTES.saturating_sub(context.len());
+                    if remaining == 0 {
+                        text.push_str(" [context omitted: prompt context size limit reached]");
+                    } else {
+                        let snippet = if body.len() > remaining {
+                            let mut cut = remaining;
+                            while !body.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            format!(
+                                "{}\n[… truncated to fit prompt context limit]",
+                                &body[..cut]
+                            )
+                        } else {
+                            body
+                        };
+                        context.push_str(&format!(
+                            "\n\n<context source=\"{label}\">\n{snippet}\n</context>"
+                        ));
+                    }
                 }
                 acp::EmbeddedResourceResource::BlobResourceContents(r) => {
                     text.push_str(&format!(
@@ -35,8 +58,13 @@ pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> (String, String) {
                 _ => text.push_str("[attachment omitted: not supported]"),
             },
             acp::ContentBlock::Image(image) => {
-                if let Err(why) = image_block(image) {
-                    text.push_str(&format!("[image omitted: {why}]"));
+                if image_count >= MAX_PROMPT_IMAGES {
+                    text.push_str("[image omitted: too many images in one prompt]");
+                } else {
+                    match image_block(image) {
+                        Ok(_) => image_count += 1,
+                        Err(why) => text.push_str(&format!("[image omitted: {why}]")),
+                    }
                 }
             }
             acp::ContentBlock::Audio(_) => text.push_str("[audio omitted: not supported]"),
@@ -64,23 +92,12 @@ pub fn prompt_images(blocks: &[acp::ContentBlock]) -> Vec<smith_providers::Conte
             acp::ContentBlock::Image(image) => image_block(image).ok(),
             _ => None,
         })
+        .take(MAX_PROMPT_IMAGES)
         .collect()
 }
 
 fn image_block(image: &acp::ImageContent) -> Result<smith_providers::ContentBlock, String> {
-    if !matches!(
-        image.mime_type.as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    ) {
-        return Err(format!("{} isn't supported", image.mime_type));
-    }
-    if image.data.len() / 4 * 3 > smith_providers::MAX_IMAGE_BYTES {
-        return Err("too large".into());
-    }
-    Ok(smith_providers::ContentBlock::Image {
-        media_type: image.mime_type.clone(),
-        data: image.data.clone(),
-    })
+    smith_providers::ContentBlock::image_from_base64(&image.mime_type, &image.data)
 }
 
 /// A `file://` URI as a plain path (the tools accept absolute paths inside the workspace); other URIs as is.
@@ -130,6 +147,8 @@ mod tests {
 
     #[test]
     fn mentions_become_paths_and_embedded_files_become_context() {
+        // Valid PNG magic header ("\x89PNG\r\n\x1a\n") encoded as standard base64.
+        const PNG_B64: &str = "iVBORw0KGgo=";
         let prompt = [
             text("Compare "),
             acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
@@ -143,19 +162,21 @@ mod tests {
                 ),
             )),
             text("."),
+            acp::ContentBlock::Image(acp::ImageContent::new(PNG_B64, "image/png")),
+            acp::ContentBlock::Image(acp::ImageContent::new(PNG_B64, "image/tiff")),
             acp::ContentBlock::Image(acp::ImageContent::new("AAAA", "image/png")),
-            acp::ContentBlock::Image(acp::ImageContent::new("AAAA", "image/tiff")),
         ];
         assert_eq!(
             prompt_text(&prompt),
             "Compare @/work/my dir/a.rs with @/work/b.rs.[image omitted: image/tiff isn't supported]\
+             [image omitted: not a supported PNG, JPEG, GIF or WebP image]\
              \n\n<context source=\"/work/b.rs\">\nfn b() {}\n</context>"
         );
         assert_eq!(
             prompt_images(&prompt),
             [smith_providers::ContentBlock::Image {
                 media_type: "image/png".into(),
-                data: "AAAA".into()
+                data: PNG_B64.into()
             }]
         );
     }

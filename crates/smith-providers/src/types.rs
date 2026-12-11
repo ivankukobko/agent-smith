@@ -56,6 +56,38 @@ impl ContentBlock {
             data: base64::engine::general_purpose::STANDARD.encode(bytes),
         })
     }
+
+    /// Validates base64-encoded image bytes and their magic header against `claimed_mime`.
+    pub fn image_from_base64(claimed_mime: &str, data: &str) -> Result<Self, String> {
+        if !matches!(
+            claimed_mime,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return Err(format!("{claimed_mime} isn't supported"));
+        }
+        // Quick length check before decoding to avoid allocating huge buffers.
+        if data.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
+            return Err("too large".into());
+        }
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.trim())
+            .map_err(|_| "invalid base64".to_owned())?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err("too large".into());
+        }
+        let detected = image_type(&bytes)
+            .ok_or_else(|| "not a supported PNG, JPEG, GIF or WebP image".to_owned())?;
+        if detected != claimed_mime {
+            return Err(format!(
+                "data is {detected}, which does not match declared {claimed_mime}"
+            ));
+        }
+        Ok(Self::Image {
+            media_type: detected.to_owned(),
+            data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        })
+    }
 }
 
 /// The image type, from the file's first bytes.

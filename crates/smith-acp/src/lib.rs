@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ConnectionTo, Responder};
@@ -247,7 +247,7 @@ impl Shared {
     }
 
     fn new_session(
-        &self,
+        self: &Arc<Self>,
         req: acp::NewSessionRequest,
         responder: Responder<acp::NewSessionResponse>,
         cx: &ConnectionTo<Client>,
@@ -279,33 +279,45 @@ impl Shared {
             editor,
             mcp_servers,
         };
-        let NewSession { session, notices } = match self.factory.create(&req.cwd, client) {
-            Ok(created) => created,
-            Err(e) => {
-                return responder.respond_with_error(error(
-                    ErrorCode::INTERNAL_ERROR,
-                    format!("cannot start a session in {}: {e:#}", req.cwd.display()),
-                ));
-            }
-        };
-        let custom = session.custom_commands();
-        lock(&self.sessions).insert(
-            id.0.clone(),
-            Arc::new(Slot {
-                session: tokio::sync::Mutex::new(session),
-                running: Mutex::new(None),
-                prompts: AtomicU64::new(0),
-                terminals,
-            }),
-        );
-        responder.respond(acp::NewSessionResponse::new(id.clone()))?;
-        let updates = Updates {
-            cx,
-            session_id: &id,
-            notices: self.notices.load(Ordering::Relaxed),
-            terminals: None,
-        };
-        let mut commands = vec![
+        let shared = Arc::clone(self);
+        let factory = Arc::clone(&self.factory);
+        let cwd = req.cwd;
+        let cx = cx.clone();
+        // Run session/MCP startup off the JSON-RPC dispatch loop so other sessions and `session/cancel`
+        // keep flowing while servers start.
+        cx.clone().spawn(async move {
+            let cwd_for_create = cwd.clone();
+            let created = tokio::task::spawn_blocking(move || factory.create(&cwd_for_create, client))
+                .await
+                .map_err(|e| anyhow::anyhow!("session startup task failed: {e}"))
+                .and_then(|r| r);
+            let NewSession { session, notices } = match created {
+                Ok(created) => created,
+                Err(e) => {
+                    return responder.respond_with_error(error(
+                        ErrorCode::INTERNAL_ERROR,
+                        format!("cannot start a session in {}: {e:#}", cwd.display()),
+                    ));
+                }
+            };
+            let custom = session.custom_commands();
+            lock(&shared.sessions).insert(
+                id.0.clone(),
+                Arc::new(Slot {
+                    session: tokio::sync::Mutex::new(session),
+                    running: Mutex::new(None),
+                    prompts: AtomicU64::new(0),
+                    terminals,
+                }),
+            );
+            responder.respond(acp::NewSessionResponse::new(id.clone()))?;
+            let updates = Updates {
+                cx: &cx,
+                session_id: &id,
+                notices: shared.notices.load(Ordering::Relaxed),
+                terminals: None,
+            };
+            let mut commands = vec![
                 acp::AvailableCommand::new(
                     "goal",
                     "Keep working until the goal is met: --until \"<command>\" passes, the to-do list is done, and the agent says so",
@@ -320,36 +332,37 @@ impl Shared {
                 .input(acp::AvailableCommandInput::Unstructured(
                     acp::UnstructuredCommandInput::new("[what to keep especially]"),
                 )),
-        ];
-        // The custom commands of this workspace and the user's (`/goal` is built in).
-        commands.extend(
-            custom
-                .commands
-                .iter()
-                .filter(|c| c.name != "goal" && c.name != "compact")
-                .map(|c| {
-                    let command = acp::AvailableCommand::new(&c.name, &c.description);
-                    match &c.argument_hint {
-                        Some(hint) => command.input(acp::AvailableCommandInput::Unstructured(
-                            acp::UnstructuredCommandInput::new(hint),
-                        )),
-                        None => command,
-                    }
-                }),
-        );
-        updates.send(acp::SessionUpdate::AvailableCommandsUpdate(
-            acp::AvailableCommandsUpdate::new(commands),
-        ));
-        for problem in &custom.problems {
-            updates.notice(&format!("skipped a custom command: {problem}"));
-        }
-        for notice in &notices {
-            updates.notice(notice);
-        }
-        if let Some(skipped) = skipped {
-            updates.notice(&skipped);
-        }
-        Ok(())
+            ];
+            // The custom commands of this workspace and the user's (`/goal` and `/compact` are built in).
+            commands.extend(
+                custom
+                    .commands
+                    .iter()
+                    .filter(|c| c.name != "goal" && c.name != "compact")
+                    .map(|c| {
+                        let command = acp::AvailableCommand::new(&c.name, &c.description);
+                        match &c.argument_hint {
+                            Some(hint) => command.input(acp::AvailableCommandInput::Unstructured(
+                                acp::UnstructuredCommandInput::new(hint),
+                            )),
+                            None => command,
+                        }
+                    }),
+            );
+            updates.send(acp::SessionUpdate::AvailableCommandsUpdate(
+                acp::AvailableCommandsUpdate::new(commands),
+            ));
+            for problem in &custom.problems {
+                updates.notice(&format!("skipped a custom command: {problem}"));
+            }
+            for notice in &notices {
+                updates.notice(notice);
+            }
+            if let Some(skipped) = skipped {
+                updates.notice(&skipped);
+            }
+            Ok(())
+        })
     }
 
     fn prompt(
@@ -560,9 +573,10 @@ impl Updates<'_> {
                 title,
                 activity,
                 locations,
+                preview,
                 ..
-            } => acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(id, title)
+            } => {
+                let mut call = acp::ToolCall::new(id, title)
                     .kind(tool_kind(activity))
                     .status(acp::ToolCallStatus::InProgress)
                     .raw_input(input)
@@ -571,8 +585,14 @@ impl Updates<'_> {
                             .into_iter()
                             .map(acp::ToolCallLocation::new)
                             .collect(),
-                    ),
-            ),
+                    );
+                if let Some(preview) = preview {
+                    call = call.content(vec![acp::ToolCallContent::Content(acp::Content::new(
+                        text_block(fenced(&preview)),
+                    ))]);
+                }
+                acp::SessionUpdate::ToolCall(call)
+            }
             AgentEvent::ToolResult {
                 id,
                 is_error,
@@ -739,6 +759,8 @@ impl ClientEditor {
     }
 }
 
+const EDITOR_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Editor for ClientEditor {
     fn reads(&self) -> bool {
         self.reads
@@ -757,9 +779,9 @@ impl Editor for ClientEditor {
             .cx
             .send_request(acp::ReadTextFileRequest::new(self.session_id.clone(), path));
         Box::pin(async move {
-            request
-                .block_task()
+            tokio::time::timeout(EDITOR_RPC_TIMEOUT, request.block_task())
                 .await
+                .map_err(|_| "editor fs/read_text_file timed out".to_owned())?
                 .map(|r| r.content)
                 .map_err(|e| e.to_string())
         })
@@ -772,9 +794,9 @@ impl Editor for ClientEditor {
             text,
         ));
         Box::pin(async move {
-            request
-                .block_task()
+            tokio::time::timeout(EDITOR_RPC_TIMEOUT, request.block_task())
                 .await
+                .map_err(|_| "editor fs/write_text_file timed out".to_owned())?
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         })
@@ -791,12 +813,12 @@ impl Editor for ClientEditor {
                 .args(command.args)
                 .cwd(command.cwd)
                 .output_byte_limit(command.output_limit);
-            let terminal_id = cx
-                .send_request(create)
-                .block_task()
-                .await
-                .map_err(|e| e.to_string())?
-                .terminal_id;
+            let terminal_id =
+                tokio::time::timeout(EDITOR_RPC_TIMEOUT, cx.send_request(create).block_task())
+                    .await
+                    .map_err(|_| "editor terminal/create timed out".to_owned())?
+                    .map_err(|e| e.to_string())?
+                    .terminal_id;
             // Released however this ends, including when the call is dropped (timeout, cancellation):
             // releasing kills the command if it is still running.
             let _release = Release {
@@ -823,13 +845,18 @@ impl Editor for ClientEditor {
             let timed_out = exited.is_err();
             if timed_out {
                 let kill = acp::KillTerminalRequest::new(session_id.clone(), terminal_id.clone());
-                let _ = cx.send_request(kill).block_task().await;
+                let _ =
+                    tokio::time::timeout(EDITOR_RPC_TIMEOUT, cx.send_request(kill).block_task())
+                        .await;
             }
-            let output = cx
-                .send_request(acp::TerminalOutputRequest::new(session_id, terminal_id))
-                .block_task()
-                .await
-                .map_err(|e| e.to_string())?;
+            let output = tokio::time::timeout(
+                EDITOR_RPC_TIMEOUT,
+                cx.send_request(acp::TerminalOutputRequest::new(session_id, terminal_id))
+                    .block_task(),
+            )
+            .await
+            .map_err(|_| "editor terminal/output timed out".to_owned())?
+            .map_err(|e| e.to_string())?;
             let status = output
                 .exit_status
                 .or_else(|| exited.ok().and_then(Result::ok).map(|r| r.exit_status));
@@ -898,12 +925,24 @@ impl Approver for ClientApprover {
             self.always.clone(),
         );
         Box::pin(async move {
-            let tool_call = acp::ToolCallUpdate::new(
-                request.id,
-                acp::ToolCallUpdateFields::new()
-                    .title(request.title)
-                    .raw_input(request.input),
-            );
+            let mut content = Vec::new();
+            if !request.reason.is_empty() {
+                content.push(acp::ToolCallContent::Content(acp::Content::new(
+                    text_block(request.reason),
+                )));
+            }
+            if let Some(preview) = request.preview {
+                content.push(acp::ToolCallContent::Content(acp::Content::new(
+                    text_block(fenced(&preview)),
+                )));
+            }
+            let mut fields = acp::ToolCallUpdateFields::new()
+                .title(request.title)
+                .raw_input(request.input);
+            if !content.is_empty() {
+                fields = fields.content(content);
+            }
+            let tool_call = acp::ToolCallUpdate::new(request.id, fields);
             let mut options = vec![acp::PermissionOption::new(
                 ALLOW_ONCE,
                 "Allow",

@@ -82,6 +82,7 @@ pub(crate) fn build_session(
     let sandbox_note = sandbox.as_ref().map(|sb| sandbox_prompt(sb.spec().network));
     let mcp = start_mcp(&config, &workspace, sandbox.as_deref(), editor_servers);
     notices.extend(mcp.notices);
+    let sandbox_for_diff = sandbox.clone();
     let mut tools = smith_tools::default_tools(sandbox);
     let on_demand = match config.mcp.tool_loading {
         smith_config::ToolLoading::Eager => false,
@@ -113,6 +114,7 @@ pub(crate) fn build_session(
         model: std::sync::Mutex::new(model_ref.clone()),
         tool_names: tool_names.iter().map(|&n| n.to_owned()).collect(),
         sandbox_note,
+        sandbox: sandbox_for_diff,
         found: Arc::default(),
         sessions: state_dir().filter(|_| config.sessions.save).map(|state| {
             smith_core::SessionStore::new(&state, workspace.root(), config.sessions.keep)

@@ -338,7 +338,9 @@ pub(crate) async fn reload_model(
         async move {
             let response = request.send().await.map_err(|e| e.to_string())?;
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_bounded_text(response, MAX_LOCAL_API_BYTES)
+                .await
+                .unwrap_or_default();
             if status.is_success() {
                 Ok(serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
             } else {
@@ -524,12 +526,26 @@ async fn query_server(client: &reqwest::Client, base: &str) -> Result<Server, St
     Err(format!("{origin} isn't answering"))
 }
 
+/// Maximum response body read from a local model server API (4 MiB).
+const MAX_LOCAL_API_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_bounded_text(mut response: reqwest::Response, max_bytes: usize) -> Option<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 async fn get_json(client: &reqwest::Client, url: &str) -> Option<Value> {
     let response = client.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
-    serde_json::from_str(&response.text().await.ok()?).ok()
+    serde_json::from_str(&read_bounded_text(response, MAX_LOCAL_API_BYTES).await?).ok()
 }
 
 pub(crate) fn is_loopback(url: &str) -> bool {
@@ -633,14 +649,43 @@ pub(crate) fn with_default_model(existing: &str, found: &Found) -> Result<String
     Ok(doc.to_string())
 }
 
-/// Writes `text` to `path` in one step (a temporary file, then a rename).
+/// Writes `text` to `path` atomically with a private unique temp file (`0600` on Unix).
 pub(crate) fn write_config(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
+    let tmp = path.with_extension(format!(
+        "toml.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+    }
+    Ok(())
 }
 
 /// `/model` in the TUI: lists what [`find`] finds, and points the session at the chosen model.
@@ -654,6 +699,7 @@ pub(crate) struct Switcher {
     pub model: Mutex<String>,
     pub tool_names: Vec<String>,
     pub sandbox_note: Option<String>,
+    pub sandbox: Option<Arc<smith_sandbox::Sandbox>>,
     /// What the last listing found.
     pub found: Arc<Mutex<Vec<Found>>>,
     /// Where conversations are saved; `None` when saving is off or there's no state directory.
@@ -760,7 +806,11 @@ impl smith_tui::Host for Switcher {
     }
 
     fn diff(&self, session: &Session) -> Result<String, String> {
-        crate::gitdiff::workspace_diff(session.workspace().root())
+        crate::gitdiff::workspace_diff(
+            session.workspace().root(),
+            Some(session.workspace().guard()),
+            self.sandbox.as_deref(),
+        )
     }
 
     fn save_session(&self, session: &Session) -> Result<(), String> {
@@ -825,6 +875,7 @@ impl smith_tui::Host for Switcher {
             model: Mutex::new(lock(&self.model).clone()),
             tool_names: self.tool_names.clone(),
             sandbox_note: self.sandbox_note.clone(),
+            sandbox: self.sandbox.clone(),
             found: self.found.clone(),
             sessions: self.sessions.clone(),
             conversation: Mutex::new(new_conversation()),
@@ -863,7 +914,7 @@ pub(crate) fn save_default(path: &Path, found: &Found) -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let text = with_default_model(&existing, found)?;
-    toml::from_str::<Config>(&text).context("the result wouldn't be a valid config")?;
+    smith_config::validate_user_layer(&text).context("the result wouldn't be a valid config")?;
     write_config(path, &text)
 }
 

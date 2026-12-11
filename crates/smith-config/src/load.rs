@@ -220,6 +220,41 @@ impl FileLayer {
     }
 }
 
+/// Validates a user config file (`config.toml`) by merging it over [`Config::default()`] (just as [`load`]
+/// does), so partial overrides of built-in providers such as `providers.ollama` validate cleanly.
+pub fn validate_user_layer(text: &str) -> Result<Config, ConfigError> {
+    let path = PathBuf::from(CONFIG_FILE);
+    let table: Table = toml::from_str(text).map_err(|e| ConfigError::Parse {
+        path: path.clone(),
+        message: e.to_string(),
+    })?;
+    if let Some(found) = table.get("version").and_then(Value::as_integer)
+        && found > i64::from(CONFIG_VERSION)
+    {
+        return Err(ConfigError::TooNew {
+            path,
+            found,
+            supported: CONFIG_VERSION,
+        });
+    }
+    let mut merged = match Value::try_from(Config::default()).expect("default config is a table") {
+        Value::Table(t) => t,
+        _ => unreachable!(),
+    };
+    merge(&mut merged, table, false, true);
+    let config: Config = Value::Table(merged)
+        .try_into()
+        .map_err(|e: toml::de::Error| ConfigError::Parse {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
+    config.validate().map_err(|problems| ConfigError::Invalid {
+        path: Some(path),
+        problems,
+    })?;
+    Ok(config)
+}
+
 /// Recursive merge: tables merge, top-level `policy.*` arrays concatenate (without duplicates), everything
 /// else is replaced.
 fn merge(base: &mut Table, overlay: Table, in_policy: bool, at_root: bool) {

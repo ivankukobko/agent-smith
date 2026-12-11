@@ -206,9 +206,9 @@ fn choose_model(
         return Ok(false);
     };
     let chosen = &found[index];
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+    let (existing, existed) = match std::fs::read_to_string(&path) {
+        Ok(text) => (text, true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), false),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let text = models::with_default_model(&existing, chosen)?;
@@ -230,7 +230,7 @@ fn choose_model(
     models::save_default(&path, chosen)?;
     // A config that doesn't load is put back the way it was.
     if let Err(e) = smith_config::load(opts) {
-        if existing.is_empty() {
+        if !existed {
             let _ = std::fs::remove_file(&path);
         } else {
             models::write_config(&path, &existing)?;

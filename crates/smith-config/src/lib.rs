@@ -15,7 +15,7 @@ mod trust;
 pub use load::{
     CONFIG_FILE, CliOverrides, ENV_APPROVAL, ENV_CONFIG_DIR, ENV_MODEL, ENV_STATE_DIR, Layer,
     LayerKind, LoadOptions, LoadedConfig, PROJECT_DIR, ProjectInfo, default_state_dir,
-    default_system_file, default_user_dir, find_project, load,
+    default_system_file, default_user_dir, find_project, load, validate_user_layer,
 };
 pub use model::{
     ApprovalMode, AutoCompact, CONFIG_VERSION, CommandRules, CompactionConfig, Config, Effort,
