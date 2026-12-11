@@ -284,6 +284,7 @@ impl Shared {
                 ));
             }
         };
+        let custom = session.custom_commands();
         lock(&self.sessions).insert(
             id.0.clone(),
             Arc::new(Slot {
@@ -300,8 +301,7 @@ impl Shared {
             notices: self.notices.load(Ordering::Relaxed),
             terminals: None,
         };
-        updates.send(acp::SessionUpdate::AvailableCommandsUpdate(
-            acp::AvailableCommandsUpdate::new(vec![
+        let mut commands = vec![
                 acp::AvailableCommand::new(
                     "goal",
                     "Keep working until the goal is met: --until \"<command>\" passes, the to-do list is done, and the agent says so",
@@ -309,8 +309,29 @@ impl Shared {
                 .input(acp::AvailableCommandInput::Unstructured(
                     acp::UnstructuredCommandInput::new("what to achieve [--until \"<command>\"]"),
                 )),
-            ]),
+        ];
+        // The custom commands of this workspace and the user's (`/goal` is built in).
+        commands.extend(
+            custom
+                .commands
+                .iter()
+                .filter(|c| c.name != "goal")
+                .map(|c| {
+                    let command = acp::AvailableCommand::new(&c.name, &c.description);
+                    match &c.argument_hint {
+                        Some(hint) => command.input(acp::AvailableCommandInput::Unstructured(
+                            acp::UnstructuredCommandInput::new(hint),
+                        )),
+                        None => command,
+                    }
+                }),
+        );
+        updates.send(acp::SessionUpdate::AvailableCommandsUpdate(
+            acp::AvailableCommandsUpdate::new(commands),
         ));
+        for problem in &custom.problems {
+            updates.notice(&format!("skipped a custom command: {problem}"));
+        }
         for notice in &notices {
             updates.notice(notice);
         }
@@ -402,8 +423,25 @@ async fn run_prompt(
         notices,
         terminals: Some(&slot.terminals),
     };
-    // `/goal <text> [--until "<command>"]` runs goal mode (advertised as a command at session start).
-    let goal = match text.trim_start().strip_prefix("/goal") {
+    // `/goal <text> [--until "<command>"]` runs goal mode; `/<name>` a custom command's prompt. Both are
+    // advertised at session start.
+    let is_goal = |t: &str| {
+        t.trim_start()
+            .strip_prefix("/goal")
+            .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    };
+    let expanded = if is_goal(text) {
+        None
+    } else {
+        session.custom_commands().expand(text)
+    };
+    let text = expanded.as_deref().unwrap_or(text);
+    // A custom command's prompt runs as a prompt, even if it starts with "/goal" (as in the TUI and exec).
+    let goal = match expanded
+        .is_none()
+        .then(|| text.trim_start().strip_prefix("/goal"))
+        .flatten()
+    {
         Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
             Some(smith_core::Goal::parse(rest).map_err(|e| error(ErrorCode::INVALID_PARAMS, e))?)
         }

@@ -83,6 +83,8 @@ pub struct Session {
     /// Shared by sibling sessions (chats on one workspace): a prompt takes it before its first call that can
     /// change the workspace and keeps it to the end, so only one chat changes files or runs commands at a time.
     edit_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `<user config>/commands`, for custom commands (the project's are under the workspace).
+    user_commands: Option<std::path::PathBuf>,
     edit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// Where each prompt of the conversation starts, for rewinding.
     marks: Vec<PromptMark>,
@@ -102,6 +104,7 @@ pub struct SessionTemplate {
     config: SessionConfig,
     audit: Option<Arc<AuditLog>>,
     edit_lock: Arc<tokio::sync::Mutex<()>>,
+    user_commands: Option<std::path::PathBuf>,
 }
 
 impl SessionTemplate {
@@ -125,6 +128,7 @@ impl SessionTemplate {
                 .map(|w| ContextBudget::new(w, self.config.max_output_tokens)),
             audit: self.audit.clone(),
             edit_lock: self.edit_lock.clone(),
+            user_commands: self.user_commands.clone(),
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
@@ -167,6 +171,7 @@ impl Session {
             budget,
             audit: None,
             edit_lock: Arc::default(),
+            user_commands: None,
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
@@ -193,7 +198,20 @@ impl Session {
             config: self.config.clone(),
             audit: self.audit.clone(),
             edit_lock: self.edit_lock.clone(),
+            user_commands: self.user_commands.clone(),
         }
+    }
+
+    /// Reads the user's custom commands from `dir` (`<user config>/commands`).
+    #[must_use]
+    pub fn with_user_commands(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.user_commands = dir;
+        self
+    }
+
+    /// The custom slash commands for this workspace, read from disk now (so new files show up at once).
+    pub fn custom_commands(&self) -> crate::Commands {
+        crate::load_commands(self.workspace.root(), self.user_commands.as_deref())
     }
 
     /// Records every tool call's decision and outcome in `log`. A call whose decision can't be recorded

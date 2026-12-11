@@ -684,3 +684,37 @@ async fn exec_goal_runs_until_the_check_passes_or_the_model_is_blocked() {
         "{stderr}"
     );
 }
+
+/// `smith exec "/name args"` runs a custom command's prompt: the project's, or the user's from
+/// `<config>/commands`.
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_runs_custom_commands() {
+    let server = FakeServer::start(vec![Reply::sse(ANSWER), Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    let project = fx.work.join(".agent-smith/commands");
+    fs::create_dir_all(&project).expect("mkdir");
+    fs::write(project.join("greet.md"), "Say hello to $ARGUMENTS.").expect("write");
+    fs::create_dir_all(fx.user.join("commands/team")).expect("mkdir");
+    fs::write(
+        fx.user.join("commands/team/standup.md"),
+        "Summarise yesterday's commits.",
+    )
+    .expect("write");
+
+    let out = smith(&fx.work, &fx.user, &["exec", "/greet", "the", "team"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let out = smith(&fx.work, &fx.user, &["exec", "/team:standup"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let last_user = |n: usize| {
+        let body = server.requests()[n].json();
+        body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .map(|m| m["content"].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(last_user(0), "Say hello to the team.");
+    assert_eq!(last_user(1), "Summarise yesterday's commits.");
+}

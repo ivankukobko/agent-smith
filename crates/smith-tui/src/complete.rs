@@ -57,21 +57,25 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("quit", "leave smith"),
 ];
 
-/// The commands matching `query` (what's typed after `/`): the one it names exactly, then those starting with it,
-/// then fuzzy matches.
-pub fn commands(query: &str) -> Vec<(&'static str, &'static str)> {
+/// The commands matching `query`: the built-in ones, then `custom` (name, description). Exactly the name first,
+/// then prefix matches in that order, then the rest by score.
+pub fn commands(query: &str, custom: &[(String, String)]) -> Vec<(String, String)> {
     let query = query.to_lowercase();
-    let mut scored: Vec<(bool, i64, usize)> = COMMANDS
+    let all: Vec<(String, String)> = COMMANDS
+        .iter()
+        .map(|(n, d)| ((*n).to_owned(), (*d).to_owned()))
+        .chain(custom.iter().cloned())
+        .collect();
+    let mut scored: Vec<(bool, i64, usize)> = all
         .iter()
         .enumerate()
         .filter_map(|(i, (name, _))| {
-            let prefix = name.starts_with(&query);
+            let prefix = name.to_lowercase().starts_with(&query);
             score(&query, name).map(|s| (prefix, s, i))
         })
         .collect();
-    // Exactly the name, then prefix matches in the table's order, then the rest by score.
     scored.sort_by(|a, b| {
-        let (exact_a, exact_b) = (COMMANDS[a.2].0 == query, COMMANDS[b.2].0 == query);
+        let (exact_a, exact_b) = (all[a.2].0 == query, all[b.2].0 == query);
         if exact_a != exact_b {
             return exact_b.cmp(&exact_a);
         }
@@ -81,7 +85,7 @@ pub fn commands(query: &str) -> Vec<(&'static str, &'static str)> {
             b.1.cmp(&a.1).then(a.2.cmp(&b.2))
         })
     });
-    scored.into_iter().map(|(_, _, i)| COMMANDS[i]).collect()
+    scored.into_iter().map(|(_, _, i)| all[i].clone()).collect()
 }
 
 /// The `/command` being typed: the text after the `/` up to the cursor, when the input starts with `/` and the
@@ -219,7 +223,12 @@ mod tests {
 
     #[test]
     fn commands_match_by_prefix_then_fuzzily() {
-        let names = |q: &str| commands(q).iter().map(|c| c.0).collect::<Vec<_>>();
+        let names = |q: &str| {
+            commands(q, &[])
+                .into_iter()
+                .map(|c| c.0)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names("").len(), COMMANDS.len());
         assert_eq!(names("")[0], "model");
         assert_eq!(names("m")[..2], ["model", "mode"], "prefix matches first");

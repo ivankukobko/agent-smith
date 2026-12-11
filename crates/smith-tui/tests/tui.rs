@@ -1011,3 +1011,65 @@ async fn a_goal_runs_rounds_until_done() {
     );
     assert!(!app.busy);
 }
+
+/// A custom command from `.agent-smith/commands` sends its filled-in template; rewinding brings back what
+/// was typed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_command_sends_its_prompt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join(smith_core::PROJECT_COMMANDS_DIR);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("explain.md"),
+        "---\ndescription: Explain a file\nargument-hint: <file>\n---\nExplain $1 to a newcomer.\n",
+    )
+    .expect("write");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("it holds the answer")]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (Vec::new(), 200),
+        (keys("/explain README.md"), 0),
+        (Vec::new(), 400),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    let request = &provider.requests()[0];
+    let sent: String = request
+        .messages
+        .last()
+        .expect("message")
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            smith_providers::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, "Explain README.md to a newcomer.");
+    assert!(
+        app.entries
+            .iter()
+            .any(|e| matches!(e, Entry::User(u) if u == "/explain README.md"))
+    );
+    assert!(
+        app.entries
+            .iter()
+            .any(|e| matches!(e, Entry::Notice(n) if n.starts_with("/explain: the prompt from"))),
+        "{:#?}",
+        app.entries
+    );
+}

@@ -179,7 +179,7 @@ work. `/diff` shows the workspace's uncommitted changes (`git diff` against `HEA
 untracked files); `/undo` reverts the files the last prompt changed; `/rewind` goes back to before an
 earlier prompt (pick it, then whether the conversation, the files the agent changed since, or both go back;
 the prompt returns to the input to edit and send again); `/new` (or `/clear`) starts a new conversation;
-`/resume` picks up a saved one; `/goal` keeps the agent working until a goal is met (below); `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
+`/resume` picks up a saved one; `/goal` keeps the agent working until a goal is met (below); your own commands (below); `/help`; `/quit`. `/model` lists the models in your config, what local Ollama and LM Studio servers have (and
 whether each is loaded, with how much context), and Anthropic's models when `ANTHROPIC_API_KEY` is set.
 
 **Goal mode.** `/goal <what to achieve> [--until "<command>"]` keeps prompting the agent until the goal is met,
@@ -193,6 +193,27 @@ sandbox like the agent's commands, without asking (you typed it), and is written
 is a prompt, so `/rewind` works (the first one brings `/goal …` back), and in ask mode each edit and command
 still waits for you: use auto-edit or auto to let it run. `/goal` alone shows where it stands; the status line
 shows the round and the side panel the goal. Editors get it as a `/goal` command over ACP.
+
+**Custom commands.** A Markdown file in `.agent-smith/commands/` (the project's, shared with your team) or in
+`commands/` of your config directory (`~/.config/agent-smith/commands/`, yours in every project) becomes a slash
+command named after the file; a subdirectory makes a namespace (`git/commit.md` is `/git:commit`). The file's
+text is the prompt: `$ARGUMENTS` stands for everything typed after the name and `$1`…`$9` for the separate
+arguments (quotes group words); without them, what you type is added at the end.
+
+```markdown
+---
+description: Review a file against our checklist
+argument-hint: <file>
+---
+Review $1 against CHECKLIST.md. List problems by severity; don't edit anything.
+```
+
+`/review src/main.rs` then sends that prompt. Commands show in the `/` popup (with "project" or "yours") and in
+`/help`, and new files appear without restarting. A project's command wins over yours of the same name; a file
+named like a built-in command is skipped with a notice. They work in `smith exec "/review src/main.rs"` (also
+with `--goal`) and in editors over ACP. A command is only a
+prompt: what the agent does with it is approved like anything else, and a project's commands deserve the same
+trust as its `AGENTS.md`.
 
 **The side panel** (F2 or `/panel`, in windows at least 100 columns wide) starts with the model's to-do list
 when it keeps one for multi-step work (▶ in progress, ○ to do, ✓ done; with the panel hidden, the status line

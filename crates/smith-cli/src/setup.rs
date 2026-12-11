@@ -134,7 +134,8 @@ pub(crate) fn build_session(
             effort,
         },
     )
-    .with_deferred_tools(deferred);
+    .with_deferred_tools(deferred)
+    .with_user_commands(opts.user_dir.as_ref().map(|d| d.join("commands")));
     let session = match audit {
         Some(log) => session.with_audit(log),
         None => session,

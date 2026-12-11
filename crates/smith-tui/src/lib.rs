@@ -280,6 +280,8 @@ pub fn approvals() -> (Arc<dyn Approver>, Approvals) {
 enum Job {
     Prompt(String, CancellationToken),
     Goal(smith_core::Goal, CancellationToken),
+    /// Read the custom commands again (done after every job; this one does nothing else).
+    Commands,
     Undo,
     Clear,
     ListModels,
@@ -332,6 +334,7 @@ enum Report {
     Resumed(Vec<Entry>, String),
     RewindPoints(Vec<smith_core::RewindPoint>),
     Todos(Vec<smith_core::Todo>),
+    Commands(smith_core::Commands),
     /// The conversation now (when it went back), whether files went back, and what happened.
     Rewound(Result<(Option<Vec<Entry>>, bool, smith_core::Rewound), String>),
     /// A `!command` finished.
@@ -354,12 +357,35 @@ async fn worker(
     // Saving is reported once, not after every prompt.
     let mut save_failed = false;
     let mut shells = 0u32;
+    let _ = out.send(Report::Commands(session.custom_commands()));
     while let Some(job) = jobs.recv().await {
         let prompt = matches!(job, Job::Prompt(..) | Job::Shell(..) | Job::Goal(..));
         match job {
             Job::Prompt(prompt, cancel) => {
+                // A custom command: its template, filled in; rewinding brings back what was typed.
+                let commands = session.custom_commands();
+                let (prompt, typed) = match commands.expand(&prompt) {
+                    Some(expanded) => {
+                        if let Some(command) = prompt
+                            .trim_start()
+                            .strip_prefix('/')
+                            .and_then(|r| r.split_whitespace().next())
+                            .and_then(|name| commands.get(name))
+                        {
+                            let _ = out.send(Report::Note(format!(
+                                "/{}: the prompt from {}",
+                                command.name,
+                                command.path.display()
+                            )));
+                        }
+                        (expanded, Some(prompt))
+                    }
+                    None => (prompt, None),
+                };
                 let (sent, attached) = attach_mentions(&session, &prompt);
-                if !attached.is_empty() {
+                if let Some(typed) = &typed {
+                    session.label_next_prompt(typed);
+                } else if !attached.is_empty() {
                     // Rewinding brings back what was typed, not the attached files.
                     session.label_next_prompt(&prompt);
                 }
@@ -402,6 +428,7 @@ async fn worker(
                     )));
                 }
             }
+            Job::Commands => {}
             Job::Undo => {
                 let _ = out.send(undo(&session));
             }
@@ -550,6 +577,8 @@ async fn worker(
         *template.lock().unwrap_or_else(PoisonError::into_inner) = session.template();
         // The to-do list follows the conversation: resumed, rewound or cleared.
         let _ = out.send(Report::Todos(session.todos()));
+        // Custom commands are read again after every job, so new and changed files show up.
+        let _ = out.send(Report::Commands(session.custom_commands()));
         if !prompt {
             let _ = out.send(Report::JobDone);
         }
@@ -1024,6 +1053,7 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
         Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
         Report::RewindPoints(points) => app.open_rewind(points),
         Report::Todos(items) => app.todos = items,
+        Report::Commands(commands) => app.set_commands(commands),
         Report::Rewound(Ok((entries, files, rewound))) => app.rewound(entries, files, &rewound),
         Report::Rewound(Err(e)) => app.entries.push(Entry::Error(format!("can't rewind: {e}"))),
         Report::Resumed(entries, note) => {
@@ -1127,7 +1157,12 @@ where
             event = input.next(), if input_open => match event {
                 Some(Ok(Event::Key(key))) => {
                     let action = chats[active].app.handle_key(key);
-                    dispatch(&mut chats[active], action)
+                    let chat = &mut chats[active];
+                    // The `/` popup opened: read the custom commands again (a running prompt's end does it).
+                    if std::mem::take(&mut chat.app.wants_commands) && !chat.app.busy {
+                        chat.send(Job::Commands);
+                    }
+                    dispatch(chat, action)
                 }
                 Some(Ok(Event::Paste(text))) => {
                     chats[active].app.paste(&text);

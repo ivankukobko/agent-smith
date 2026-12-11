@@ -214,7 +214,13 @@ Rules that hold the shape together:
       reasons. It stops on `GOAL: BLOCKED`, `STALL_ROUNDS` rounds without progress, `max_goal_rounds`, or a
       round that stops early. `AgentEvent::Goal` reports each step; the TUI (`/goal`), `smith exec --goal
       [--until]` and ACP (`/goal`, advertised as an available command) share it.
-  11. Next: custom commands from `.agent-smith/commands/*.md`.
+  11. *(done)* Custom slash commands. `smith_core::load_commands` reads `<workspace>/.agent-smith/commands/*.md`
+      and `<user config>/commands/*.md` (a subdirectory is a `dir:` namespace; the project's replace the user's;
+      front matter gives `description` and `argument-hint`). `Commands::expand` fills `$ARGUMENTS` and `$1`–`$9`
+      (or appends the arguments). Files are read again after every prompt and when the `/` popup opens. The TUI
+      lists them in the popup and `/help` (never over a built-in name) and labels the prompt with what was typed,
+      so `/rewind` brings the command back; `smith exec "/name args"` and ACP expand them too, and ACP
+      advertises them. A command only makes a prompt: everything it leads to goes through the policy.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

@@ -12,6 +12,7 @@ use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
 
+mod commands;
 mod context;
 mod goal;
 mod prompt;
@@ -21,6 +22,7 @@ mod store;
 mod stuck;
 mod tool_search;
 
+pub use commands::{CommandSource, Commands, CustomCommand, PROJECT_COMMANDS_DIR, load_commands};
 pub use goal::{BLOCKED_MARK, DONE_MARK, Goal, GoalOutcome, GoalReport, GoalState, STALL_ROUNDS};
 pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
 pub use rewind::{PromptMark, RewindPoint, Rewound};

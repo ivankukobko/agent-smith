@@ -64,6 +64,12 @@ async fn acp_session_over_stdio() {
     fs::create_dir_all(work.join(".git")).expect("mkdir");
     fs::create_dir_all(&user).expect("mkdir");
     fs::write(work.join("README.md"), "The answer is 42.\n").expect("write");
+    fs::create_dir_all(work.join(".agent-smith/commands")).expect("mkdir");
+    fs::write(
+        work.join(".agent-smith/commands/explain.md"),
+        "---\ndescription: Explain a file\nargument-hint: <file>\n---\nExplain $1.\n",
+    )
+    .expect("write");
     fs::write(
         user.join("config.toml"),
         format!(
@@ -138,9 +144,24 @@ async fn acp_session_over_stdio() {
             ],
             "{updates:#?}"
         );
+        let offered: Vec<(&str, &str)> = updates[0]["availableCommands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .map(|c| {
+                (
+                    c["name"].as_str().unwrap_or_default(),
+                    c["input"]["hint"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
         assert_eq!(
-            updates[0]["availableCommands"][0]["name"], "goal",
-            "/goal is offered to the editor"
+            offered,
+            [
+                ("goal", "what to achieve [--until \"<command>\"]"),
+                ("explain", "<file>")
+            ],
+            "/goal and the project's commands are offered to the editor"
         );
         assert_eq!(updates[1]["title"], "Read README.md");
         assert_eq!(updates[1]["kind"], "read");

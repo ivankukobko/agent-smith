@@ -22,10 +22,6 @@ pub(crate) fn run(
     goal: Option<Option<String>>,
 ) -> Result<ExitCode> {
     let prompt = read_prompt(prompt)?;
-    let goal = goal.map(|check| Goal {
-        text: prompt.trim().to_owned(),
-        check,
-    });
     let Built {
         mut session,
         model,
@@ -34,6 +30,16 @@ pub(crate) fn run(
         notices,
         ..
     } = build_session(opts, Arc::new(DenyApprovals), None, Vec::new())?;
+    // `/name args` for a custom command runs its prompt (as a goal, with --goal).
+    let commands = session.custom_commands();
+    for problem in &commands.problems {
+        eprintln!("smith: skipped a custom command: {problem}");
+    }
+    let prompt = commands.expand(&prompt).unwrap_or(prompt);
+    let goal = goal.map(|check| Goal {
+        text: prompt.trim().to_owned(),
+        check,
+    });
     for notice in notices {
         eprintln!("smith: {notice}");
     }

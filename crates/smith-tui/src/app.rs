@@ -249,6 +249,12 @@ pub struct App {
     pub rewind_points: Vec<smith_core::RewindPoint>,
     /// The model's to-do list in this chat, newest version.
     pub todos: Vec<smith_core::Todo>,
+    /// Custom slash commands (from `.agent-smith/commands` and the user's), as last read.
+    pub custom: Vec<smith_core::CustomCommand>,
+    /// The problems last reported about custom command files, so each shows once.
+    custom_problems: Vec<String>,
+    /// The `/` popup just opened: the custom commands should be read again.
+    pub wants_commands: bool,
     /// The latest `/goal` in this chat, while it runs and after.
     pub goal: Option<GoalView>,
     /// A saved conversation to resume as the app starts.
@@ -324,6 +330,18 @@ impl App {
         if completion.kind == complete::Kind::Command {
             let name = completion.matches[completion.selected].clone();
             match key.code {
+                // A custom command that takes arguments: Enter puts it in the input to type them.
+                KeyCode::Enter
+                    if key.modifiers.is_empty()
+                        && self
+                            .custom
+                            .iter()
+                            .any(|c| c.name == name && c.argument_hint.is_some()) =>
+                {
+                    self.completion = None;
+                    self.set_input(format!("/{name} "));
+                    return Some(Action::None);
+                }
                 KeyCode::Enter if key.modifiers.is_empty() => {
                     self.completion = None;
                     self.set_input(format!("/{name}"));
@@ -368,10 +386,15 @@ impl App {
             if self.dismissed == Some(0) {
                 return;
             }
-            let (matches, details) = complete::commands(&query)
-                .into_iter()
-                .map(|(name, what)| (name.to_owned(), what.to_owned()))
-                .unzip();
+            if query.is_empty() && self.completion.is_none() {
+                self.wants_commands = true;
+            }
+            let custom: Vec<(String, String)> = self
+                .custom
+                .iter()
+                .map(|c| (c.name.clone(), custom_detail(c)))
+                .collect();
+            let (matches, details) = complete::commands(&query, &custom).into_iter().unzip();
             let selected = match &self.completion {
                 Some(c) if c.kind == complete::Kind::Command && c.query == query => c.selected,
                 _ => 0,
@@ -688,7 +711,16 @@ impl App {
             return match command {
                 "quit" | "exit" | "q" => Action::Quit,
                 "help" | "?" => {
-                    self.entries.push(Entry::Notice(HELP.to_owned()));
+                    let mut help = HELP.to_owned();
+                    if !self.custom.is_empty() {
+                        let names: Vec<String> =
+                            self.custom.iter().map(|c| format!("/{}", c.name)).collect();
+                        help.push_str(&format!(
+                            "\ncustom commands (.agent-smith/commands and your config's commands/): {}",
+                            names.join(" · ")
+                        ));
+                    }
+                    self.entries.push(Entry::Notice(help));
                     Action::None
                 }
                 "model" | "undo" | "clear" | "new" | "resume" | "rewind" | "effort"
@@ -758,6 +790,10 @@ impl App {
                 },
                 "resume" if arg.is_empty() => Action::Sessions,
                 "resume" => Action::Resume(arg.to_owned()),
+                // A custom command: sent like a prompt (queued while busy); the session fills in its template.
+                other if self.custom.iter().any(|c| c.name == other) => {
+                    self.send_prompt(text.clone())
+                }
                 other => {
                     self.entries
                         .push(Entry::Error(format!("unknown command /{other}; try /help")));
@@ -765,6 +801,11 @@ impl App {
                 }
             };
         }
+        self.send_prompt(text)
+    }
+
+    /// Sends `text` as a prompt: now, or queued while one runs.
+    fn send_prompt(&mut self, text: String) -> Action {
         self.history.push(text.clone());
         self.history_pos = None;
         self.set_input(String::new());
@@ -777,6 +818,38 @@ impl App {
             return Action::None;
         }
         Action::Submit(self.start_prompt(text))
+    }
+
+    /// The custom commands read from disk: keeps those that don't shadow a built-in command, and says once what
+    /// was wrong with any file.
+    pub fn set_commands(&mut self, commands: smith_core::Commands) {
+        let mut problems = commands.problems;
+        let builtin = |name: &str| {
+            complete::COMMANDS.iter().any(|(n, _)| *n == name)
+                || matches!(name, "quit" | "exit" | "q" | "help")
+        };
+        let (custom, shadowed): (Vec<_>, Vec<_>) = commands
+            .commands
+            .into_iter()
+            .partition(|c| !builtin(&c.name));
+        problems.extend(shadowed.iter().map(|c| {
+            format!(
+                "{}: /{} is a built-in command; rename the file to use it",
+                c.path.display(),
+                c.name
+            )
+        }));
+        if problems != self.custom_problems {
+            for problem in &problems {
+                if !self.custom_problems.contains(problem) {
+                    self.entries.push(Entry::Notice(format!(
+                        "skipped a custom command: {problem}"
+                    )));
+                }
+            }
+            self.custom_problems = problems;
+        }
+        self.custom = custom;
     }
 
     /// Shows `text` as the user's prompt and marks the app busy; returns it, to send.
@@ -1391,6 +1464,18 @@ fn rewind_choices(files: usize) -> Vec<(&'static str, &'static str, bool, bool)>
     }
 }
 
+/// How the `/` popup describes a custom command: what it does, whose it is, and its arguments.
+fn custom_detail(c: &smith_core::CustomCommand) -> String {
+    let whose = match c.source {
+        smith_core::CommandSource::Project => "project",
+        smith_core::CommandSource::User => "yours",
+    };
+    match &c.argument_hint {
+        Some(hint) => format!("{} · {whose} · /{} {hint}", c.description, c.name),
+        None => format!("{} · {whose}", c.description),
+    }
+}
+
 /// A goal's state in a few words.
 pub(crate) fn goal_state(state: &smith_core::GoalState) -> String {
     use smith_core::GoalState;
@@ -1525,6 +1610,61 @@ mod tests {
         typed(&mut app, "!pwd");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.input, "!pwd");
+    }
+
+    fn custom(name: &str, hint: Option<&str>) -> smith_core::CustomCommand {
+        smith_core::CustomCommand {
+            name: name.into(),
+            description: format!("does {name}"),
+            argument_hint: hint.map(str::to_owned),
+            template: "x".into(),
+            source: smith_core::CommandSource::Project,
+            path: format!(".agent-smith/commands/{name}.md").into(),
+        }
+    }
+
+    #[test]
+    fn custom_commands_complete_run_and_never_shadow_built_ins() {
+        let mut app = App::default();
+        let commands = smith_core::Commands {
+            commands: vec![
+                custom("review", Some("<file>")),
+                custom("standup", None),
+                custom("model", None),
+            ],
+            problems: vec!["bad.md: the prompt is empty".into()],
+        };
+        app.set_commands(commands.clone());
+        let names: Vec<&str> = app.custom.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["review", "standup"]);
+        let notices = app.entries.len();
+        assert_eq!(
+            notices, 2,
+            "the empty file and the shadowed /model: {:#?}",
+            app.entries
+        );
+        app.set_commands(commands);
+        assert_eq!(app.entries.len(), notices, "each problem shows once");
+
+        // The popup lists them with whose they are; Enter on one that takes arguments puts it in the input.
+        typed(&mut app, "/rev");
+        let completion = app.completion.clone().expect("popup");
+        assert_eq!(completion.matches[0], "review");
+        assert_eq!(
+            completion.details[0],
+            "does review · project · /review <file>"
+        );
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input, "/review ");
+        typed(&mut app, "src/lib.rs");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Submit("/review src/lib.rs".into())
+        );
+        // Without arguments, Enter in the popup runs it; while busy it queues like a prompt.
+        typed(&mut app, "/stand");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.queued.front().map(String::as_str), Some("/standup"));
     }
 
     #[test]
