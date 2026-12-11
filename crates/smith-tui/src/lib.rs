@@ -559,7 +559,7 @@ async fn worker(
                 let result = match &models {
                     Some(host) => tokio::select! {
                         biased;
-                        () = cancel.cancelled() => Err("cancelled".into()),
+                        () = cancel.cancelled() => Err(RELOAD_CANCELLED.into()),
                         res = host.reload_model(tokens) => res,
                     },
                     None => Err("reloading the model isn't available here".into()),
@@ -727,6 +727,10 @@ async fn worker(
 }
 
 /// Switches `session` to `id`; what to tell the UI.
+/// Stopping `/reload` halfway can leave LM Studio without the model, or still loading it.
+const RELOAD_CANCELLED: &str = "cancelled. LM Studio may have unloaded the model already, or still be loading \
+it (`lms ps` shows which): /reload again, or the next prompt loads it with LM Studio's own settings";
+
 async fn run_prompt_job(
     session: &mut Session,
     models: &Option<Arc<dyn Host>>,
