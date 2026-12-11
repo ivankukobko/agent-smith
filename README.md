@@ -220,6 +220,21 @@ from what the agent finds in it (or improves the one there), and **`/review`** r
 the file, commit or range you name (`/review main..HEAD`), reporting problems by severity without editing
 anything.
 
+**Skills.** A skill is a folder with a `SKILL.md` (the Agent Skills format) holding instructions, and
+optionally scripts or reference files, for a kind of task. The agent sees each skill's name and description and
+loads the instructions only when a task matches (or when you say "use the release skill"), so unused skills cost
+little context. Put the project's in `.agent-smith/skills/<name>/`, your own in `<config dir>/skills/<name>/`;
+a project skill replaces one of yours with the same name. Skills are read again at every prompt.
+
+```markdown
+---
+name: release
+description: How to cut a release of this project
+---
+1. Bump the version in Cargo.toml and run `cargo check`.
+2. Add the changes to CHANGELOG.md (see `template.md` in this skill).
+```
+
 **Subagents.** The agent can hand a self-contained task ("find where X is handled", a well-defined change) to
 a helper with a fresh context, through its `subagent` tool: the helper has the same tools, rules and approvals
 (but can't start helpers itself), and only its final report comes back, so the main conversation stays small.

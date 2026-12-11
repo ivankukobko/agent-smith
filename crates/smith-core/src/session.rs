@@ -88,6 +88,10 @@ pub struct Session {
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     /// `<user config>/commands`, for custom commands (the project's are under the workspace).
     user_commands: Option<std::path::PathBuf>,
+    /// `<user config>/skills`, for the user's skills (the project's are under the workspace).
+    user_skills: Option<std::path::PathBuf>,
+    /// The skills found when the current prompt started.
+    skills: Arc<crate::Skills>,
     hooks: Arc<crate::Hooks>,
     /// Offer the `subagent` tool (never to a subagent).
     subagents: bool,
@@ -111,6 +115,7 @@ pub struct SessionTemplate {
     audit: Option<Arc<AuditLog>>,
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     user_commands: Option<std::path::PathBuf>,
+    user_skills: Option<std::path::PathBuf>,
     hooks: Arc<crate::Hooks>,
     subagents: bool,
 }
@@ -137,6 +142,8 @@ impl SessionTemplate {
             audit: self.audit.clone(),
             edit_lock: self.edit_lock.clone(),
             user_commands: self.user_commands.clone(),
+            user_skills: self.user_skills.clone(),
+            skills: Arc::default(),
             hooks: self.hooks.clone(),
             subagents: self.subagents,
             edit_guard: None,
@@ -182,6 +189,8 @@ impl Session {
             audit: None,
             edit_lock: Arc::default(),
             user_commands: None,
+            user_skills: None,
+            skills: Arc::default(),
             hooks: Arc::default(),
             subagents: false,
             edit_guard: None,
@@ -211,6 +220,7 @@ impl Session {
             audit: self.audit.clone(),
             edit_lock: self.edit_lock.clone(),
             user_commands: self.user_commands.clone(),
+            user_skills: self.user_skills.clone(),
             hooks: self.hooks.clone(),
             subagents: self.subagents,
         }
@@ -221,6 +231,18 @@ impl Session {
     pub fn with_user_commands(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.user_commands = dir;
         self
+    }
+
+    /// Where the user's skills are (`<user config>/skills`); the project's are always read.
+    #[must_use]
+    pub fn with_user_skills(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.user_skills = dir;
+        self
+    }
+
+    /// The skills the model can load (read again at the start of every prompt).
+    pub fn skills(&self) -> crate::Skills {
+        crate::load_skills(self.workspace.root(), self.user_skills.as_deref())
     }
 
     /// Offers the `subagent` tool: the model can hand self-contained tasks to a helper with a fresh context.
@@ -1075,6 +1097,7 @@ impl Session {
         if self.subagents {
             defs.push(crate::subagent::tool_def());
         }
+        defs.extend(self.skills.tool_def());
         defs
     }
 
@@ -1213,6 +1236,15 @@ impl Session {
         cancel: &CancellationToken,
     ) -> Result<TurnReport, CoreError> {
         self.compact_if_full(prompt, on_event, cancel).await;
+        let skills = self.skills();
+        for problem in &skills.problems {
+            if !self.skills.problems.contains(problem) {
+                on_event(AgentEvent::Notice {
+                    message: format!("skill left out: {problem}"),
+                });
+            }
+        }
+        self.skills = Arc::new(skills);
         let started = Instant::now();
         let deadline = started
             .checked_add(Duration::from_secs(self.config.limits.max_duration_secs))
@@ -1509,6 +1541,14 @@ impl Session {
                     }
                     let subagent = if name == crate::SUBAGENT_TOOL && self.subagents {
                         Some(self.run_subagent(&id, &input, on_event, cancel).await)
+                    } else if name == crate::SKILL_TOOL
+                        && self.find_tool(&name).is_none()
+                        && !self.skills.skills.is_empty()
+                    {
+                        Some(match self.skills.call(&input) {
+                            Ok(text) => (text, false),
+                            Err(e) => (e, true),
+                        })
                     } else {
                         None
                     };
@@ -1736,6 +1776,14 @@ impl Session {
     }
 
     fn summarize(&self, name: &str, input: &Value) -> smith_tools::CallSummary {
+        if name == crate::SKILL_TOOL && self.find_tool(name).is_none() {
+            let skill = input.get("name").and_then(Value::as_str).unwrap_or("?");
+            let title = match input.get("file").and_then(Value::as_str) {
+                Some(file) => format!("Skill {skill}: {file}"),
+                None => format!("Skill {skill}"),
+            };
+            return smith_tools::CallSummary::new(title, smith_tools::Activity::Read);
+        }
         if name == crate::SUBAGENT_TOOL && self.subagents {
             let what = crate::subagent::parse(input).map_or_else(|_| "?".to_owned(), |(d, _)| d);
             return smith_tools::CallSummary::new(

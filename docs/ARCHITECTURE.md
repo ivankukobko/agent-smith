@@ -244,6 +244,10 @@ Rules that hold the shape together:
       approver, hooks; no `subagent` tool; a note added to the system prompt), runs the task, and returns its
       final text. Usage and tool-call counts carry over both ways, its checkpoints join the parent's prompt
       mark, the parent lets go of the edit lock first, and its tool calls are forwarded with `<call id>/` ids.
+  14. *(done)* Skills (`smith_core::skills`): `load_skills` reads `<user config>/skills/*/SKILL.md` and
+      `.agent-smith/skills/*/SKILL.md` at the start of each prompt; with any, the session offers a `skill` tool
+      whose description lists them. It's handled by the session (like `subagent`): it returns the instructions
+      and the list of the skill's other files, or one of them.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

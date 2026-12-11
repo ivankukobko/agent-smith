@@ -1672,3 +1672,45 @@ async fn a_subagent_does_a_task_in_a_fresh_context() {
         "the parent's history has only the call and its report"
     );
 }
+
+/// The project's skills are listed in the `skill` tool, and loading one gives the model its instructions.
+#[tokio::test]
+async fn the_model_loads_a_skill_when_a_task_matches() {
+    let fx = fixture(ApprovalMode::Ask);
+    let dir = fx
+        .ws
+        .root()
+        .join(smith_core::PROJECT_SKILLS_DIR)
+        .join("release");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: release\ndescription: How to cut a release\n---\nBump the version, then tag it.\n",
+    )
+    .expect("write");
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("k1", "skill", json!({"name": "release"})),
+        Step::text("Bumped and tagged."),
+    ]));
+    let mut s = session(&fx, provider.clone(), Limits::default());
+    let (report, events) = run(&mut s, "cut a release").await;
+    assert_eq!(report.text, "Bumped and tagged.");
+    let requests = provider.requests();
+    let tool = requests[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "skill")
+        .expect("skill tool");
+    assert!(tool.description.contains("- release: How to cut a release"));
+    let result = requests[1]
+        .messages
+        .last()
+        .and_then(|m| m.content.iter().find_map(result_text))
+        .expect("result");
+    assert_eq!(
+        result,
+        "<skill name=\"release\">\nBump the version, then tag it.\n</skill>"
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        AgentEvent::ToolCall { title, .. } if title == "Skill release")));
+}

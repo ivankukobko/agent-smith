@@ -346,7 +346,7 @@ fn read_command(
 }
 
 /// The front matter between `---` lines at the start, and the rest. No front matter: `("", text)`.
-fn front_matter(text: &str) -> (&str, &str) {
+pub(crate) fn front_matter(text: &str) -> (&str, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some(rest) = text
         .strip_prefix("---\n")

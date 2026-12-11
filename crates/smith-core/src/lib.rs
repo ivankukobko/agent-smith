@@ -20,6 +20,7 @@ mod hooks;
 mod prompt;
 mod rewind;
 mod session;
+mod skills;
 mod store;
 mod stuck;
 mod subagent;
@@ -32,6 +33,7 @@ pub use hooks::{Hooks, MAX_PROMPT_END_RETRIES};
 pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
 pub use rewind::{PromptMark, RewindPoint, Rewound};
 pub use session::{Price, Session, SessionConfig, SessionTemplate};
+pub use skills::{PROJECT_SKILLS_DIR, SKILL_TOOL, Skill, Skills, load_skills};
 pub use smith_providers::Usage;
 pub use store::{
     SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, unix_now,
