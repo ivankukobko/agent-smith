@@ -77,6 +77,12 @@ deny = [["git", "push", "--force"], ["sudo"]]
 [policy.paths]
 read_deny = ["~/Documents/private/**"]
 
+# Domains for the web_fetch tool: allowed ones are fetched without asking (subdomains included), denied ones
+# never; any other asks first. deny = ["*"] turns web fetching off.
+[policy.web]
+allow = ["docs.rs", "doc.rust-lang.org"]
+deny = []
+
 # How MCP tools reach the model: past `lazy_over` tools they load on demand through a `tool_search` tool.
 # Servers that an editor passes over ACP start too (sandboxed, no network) unless `editor_servers = false`.
 [mcp]

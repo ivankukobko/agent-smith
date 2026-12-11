@@ -235,6 +235,20 @@ description: How to cut a release of this project
 2. Add the changes to CHANGELOG.md (see `template.md` in this skill).
 ```
 
+**Web pages.** The agent can read a web page (docs, an issue, an API reference) with its `web_fetch` tool:
+HTML comes back as Markdown, without scripts, navigation and footers, with the page title on top; long pages
+come in parts. Each fetch asks first, in every mode (not at all in `read-only`), unless you allow the domain:
+
+```toml
+[policy.web]
+allow = ["docs.rs", "rust-lang.org"]   # fetch without asking; subdomains included
+deny = ["pastebin.com"]               # never; "*" turns web_fetch off
+```
+
+A project can add `deny` entries, but its `allow` entries are ignored. Host names that point to private or
+local addresses aren't reached (`localhost` and an IP address written in the URL are, after you approve them).
+A redirect to another host isn't followed: the agent gets the new URL and fetches it as a new call.
+
 **Subagents.** The agent can hand a self-contained task ("find where X is handled", a well-defined change) to
 a helper with a fresh context, through its `subagent` tool: the helper has the same tools, rules and approvals
 (but can't start helpers itself), and only its final report comes back, so the main conversation stays small.

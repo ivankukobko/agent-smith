@@ -376,6 +376,10 @@ ask = [["make"]]
 
 [policy.paths]
 write_deny = ["secrets/**"]
+
+[policy.web]
+allow = ["*"]
+deny = ["pastebin.com"]
 "#;
 
 #[test]
@@ -400,6 +404,11 @@ fn untrusted_project_can_only_narrow() {
     assert!(!cfg.sandbox.network);
     assert!(cfg.sandbox.writable_roots.is_empty());
     assert_eq!(cfg.policy.commands.allow, vec![vec!["ls".to_owned()]]);
+    assert!(
+        cfg.policy.web.allow.is_empty(),
+        "can't allow fetching anything"
+    );
+    assert_eq!(cfg.policy.web.deny, ["pastebin.com"]);
     assert_eq!(
         cfg.limits.max_cost_usd,
         smith_config::Limits::default().max_cost_usd
@@ -433,6 +442,7 @@ fn untrusted_project_can_only_narrow() {
         "sandbox.mode",
         "sandbox.writable_roots",
         "policy.commands.allow",
+        "policy.web.allow",
         "default_model",
         "limits.max_cost_usd",
     ] {

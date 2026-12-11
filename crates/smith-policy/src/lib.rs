@@ -43,6 +43,8 @@ pub struct Action {
     pub commands: Vec<Vec<String>>,
     /// Why the commands can't be fully checked (command substitution, `sh -c`, …). Such calls always ask.
     pub opaque: Option<String>,
+    /// Hosts the call talks to (web fetch), checked against `policy.web`.
+    pub hosts: Vec<String>,
 }
 
 impl Action {
@@ -53,7 +55,14 @@ impl Action {
             writes: Vec::new(),
             commands: Vec::new(),
             opaque: None,
+            hosts: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn fetching(mut self, host: String) -> Self {
+        self.hosts.push(host);
+        self
     }
 
     #[must_use]
@@ -205,6 +214,7 @@ pub struct Policy {
     approval: ApprovalMode,
     commands: CommandRules,
     paths: PathGuard,
+    web: smith_config::WebRules,
     /// Whether commands run inside an OS sandbox. Without one, `auto` mode asks before commands.
     sandboxed: bool,
 }
@@ -215,6 +225,7 @@ impl Policy {
             approval: config.approval,
             commands: config.policy.commands.clone(),
             paths: PathGuard::new(&config.policy.paths, home)?,
+            web: config.policy.web.clone(),
             sandboxed: false,
         })
     }
@@ -295,9 +306,27 @@ impl Policy {
                 );
             }
         }
+        for host in &action.hosts {
+            if let Some(rule) = host_rule(&self.web.deny, host) {
+                return Verdict::new(Deny, format!("{host} matches policy.web.deny ({rule})"));
+            }
+        }
         // Read-only is a hard floor, checked before anything that could ask or allow.
         if action.kind != ToolKind::Read && self.approval == ApprovalMode::ReadOnly {
             return Verdict::new(Deny, "approval mode is read-only");
+        }
+        if action.kind == ToolKind::Network && !action.hosts.is_empty() {
+            let rules: Vec<&str> = action
+                .hosts
+                .iter()
+                .map_while(|h| host_rule(&self.web.allow, h))
+                .collect();
+            if rules.len() == action.hosts.len() {
+                return Verdict::new(
+                    Allow,
+                    format!("allowed by policy.web.allow ({})", rules.join(", ")),
+                );
+            }
         }
         if action.kind == ToolKind::Execute {
             if action.commands.is_empty() {
@@ -337,6 +366,17 @@ impl Policy {
             return strictest;
         }
         self.authorize_tool(action.kind)
+    }
+
+    /// The `policy.web` verdict for a host alone: `Some(Deny)` or `Some(Allow)` when a rule matches.
+    pub fn web_rule(&self, host: &str) -> Option<Decision> {
+        if host_rule(&self.web.deny, host).is_some() {
+            Some(Decision::Deny)
+        } else if host_rule(&self.web.allow, host).is_some() {
+            Some(Decision::Allow)
+        } else {
+            None
+        }
     }
 
     /// Decision for a tool by its kind and the approval mode alone. Use [`Policy::authorize`] for tool calls.
@@ -428,8 +468,63 @@ pub fn home_dir() -> Option<PathBuf> {
     Some(dunce::canonicalize(&home).unwrap_or(home))
 }
 
+/// The first of `rules` that covers `host`: the domain itself or a subdomain (`*.` in front changes nothing),
+/// or `*` for every host. Case and a trailing dot don't matter.
+fn host_rule<'a>(rules: &'a [String], host: &str) -> Option<&'a str> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    rules.iter().map(String::as_str).find(|rule| {
+        let domain = rule
+            .trim()
+            .trim_start_matches("*.")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        domain == "*"
+            || (!domain.is_empty()
+                && (host == domain
+                    || host
+                        .strip_suffix(&domain)
+                        .is_some_and(|rest| rest.ends_with('.'))))
+    })
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn web_rules_match_domains_and_subdomains() {
+        let mut config = Config {
+            approval: ApprovalMode::Ask,
+            ..Config::default()
+        };
+        config.policy.web.allow = vec!["docs.rs".into(), "*.rust-lang.org".into()];
+        config.policy.web.deny = vec!["evil.docs.rs".into()];
+        let p = Policy::new(&config, None).expect("policy");
+        let fetch = |host: &str| {
+            p.authorize(&Action::new(ToolKind::Network).fetching(host.into()))
+                .decision
+        };
+        assert_eq!(fetch("docs.rs"), Decision::Allow);
+        assert_eq!(fetch("Docs.RS."), Decision::Allow);
+        assert_eq!(fetch("doc.rust-lang.org"), Decision::Allow);
+        assert_eq!(fetch("rust-lang.org"), Decision::Allow);
+        assert_eq!(fetch("notdocs.rs"), Decision::Ask, "not a subdomain");
+        assert_eq!(fetch("evil.docs.rs"), Decision::Deny, "deny wins");
+        assert_eq!(fetch("example.com"), Decision::Ask);
+        assert_eq!(p.web_rule("x.docs.rs"), Some(Decision::Allow));
+
+        config.approval = ApprovalMode::ReadOnly;
+        let p = Policy::new(&config, None).expect("policy");
+        assert_eq!(
+            p.authorize(&Action::new(ToolKind::Network).fetching("docs.rs".into()))
+                .decision,
+            Decision::Deny
+        );
+        config.policy.web.deny = vec!["*".into()];
+        config.approval = ApprovalMode::Auto;
+        let p = Policy::new(&config, None).expect("policy");
+        assert_eq!(p.web_rule("docs.rs"), Some(Decision::Deny));
+    }
+
     use super::*;
 
     fn argv(s: &str) -> Vec<String> {

@@ -482,6 +482,18 @@ pub struct SandboxConfig {
 pub struct PolicyConfig {
     pub commands: CommandRules,
     pub paths: PathRules,
+    pub web: WebRules,
+}
+
+/// Domains for `web_fetch`. `docs.rs` also covers its subdomains (`*.docs.rs` means the same); `*` is every
+/// domain. Deny beats allow; anything else asks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebRules {
+    /// Fetch without asking (not in `read-only` mode).
+    pub allow: Vec<String>,
+    /// Never fetch.
+    pub deny: Vec<String>,
 }
 
 /// A command rule is a program followed by an argument prefix, matched against parsed argv:

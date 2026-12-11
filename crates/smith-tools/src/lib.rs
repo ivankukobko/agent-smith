@@ -20,6 +20,7 @@ mod read;
 mod search;
 mod shell;
 mod todo;
+mod web;
 mod workspace;
 
 pub use audit::{AuditEntry, AuditEvent, AuditLog, error_head};
@@ -31,6 +32,7 @@ pub use read::ReadFile;
 pub use search::{GlobTool, GrepTool};
 pub use shell::{Shell, command_action, command_env, kill_process_tree};
 pub use todo::{TODO_TOOL, Todo, TodoStatus, TodoWrite, parse_todos, todo_progress};
+pub use web::{WebFetch, is_public};
 pub use workspace::{MAX_FILE_BYTES, Workspace};
 
 /// Errors are returned to the model as the tool result, so their text should help it recover.
@@ -145,7 +147,7 @@ pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(ReadFile), Arc::new(GlobTool), Arc::new(GrepTool)]
 }
 
-/// The read tools, the editing tools and `shell` (inside `sandbox`, if any). Whether edits and commands run,
+/// The read tools, the editing tools, `shell` (inside `sandbox`, if any) and `web_fetch`. Whether edits and commands run,
 /// ask or are refused is up to the policy.
 pub fn default_tools(sandbox: Option<Arc<smith_sandbox::Sandbox>>) -> Vec<Arc<dyn Tool>> {
     let mut tools = read_only_tools();
@@ -153,6 +155,9 @@ pub fn default_tools(sandbox: Option<Arc<smith_sandbox::Sandbox>>) -> Vec<Arc<dy
     tools.push(Arc::new(EditFile));
     tools.push(Arc::new(Shell::detect(sandbox)));
     tools.push(Arc::new(TodoWrite));
+    if let Ok(fetch) = WebFetch::new() {
+        tools.push(Arc::new(fetch));
+    }
     tools
 }
 

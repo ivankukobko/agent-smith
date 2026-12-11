@@ -315,7 +315,7 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                 let section =
                     |name: &str| policy.and_then(|p| p.get(name)).and_then(Value::as_table);
                 for pk in policy.into_iter().flat_map(Table::keys) {
-                    if pk != "commands" && pk != "paths" {
+                    if pk != "commands" && pk != "paths" && pk != "web" {
                         ignored.push(format!("policy.{pk}"));
                     }
                 }
@@ -325,6 +325,14 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                         "deny" => extend_unique(&mut config.policy.commands.deny, &rules.deny),
                         "ask" => extend_unique(&mut config.policy.commands.ask, &rules.ask),
                         _ => ignored.push(format!("policy.commands.{ck}")),
+                    }
+                }
+                for wk in section("web").into_iter().flat_map(Table::keys) {
+                    match wk.as_str() {
+                        "deny" => {
+                            extend_unique(&mut config.policy.web.deny, &project.policy.web.deny)
+                        }
+                        _ => ignored.push(format!("policy.web.{wk}")),
                     }
                 }
                 for pk in section("paths").into_iter().flat_map(Table::keys) {

@@ -91,6 +91,10 @@
             "**/.git",
             "**/.agent-smith/**"
           ]
+        },
+        "web": {
+          "allow": [],
+          "deny": []
         }
       }
     },
@@ -452,6 +456,13 @@
               "**/.agent-smith/**"
             ]
           }
+        },
+        "web": {
+          "$ref": "#/$defs/WebRules",
+          "default": {
+            "allow": [],
+            "deny": []
+          }
         }
       },
       "additionalProperties": false
@@ -533,6 +544,29 @@
             "**/.git",
             "**/.agent-smith/**"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "WebRules": {
+      "description": "Domains for `web_fetch`. `docs.rs` also covers its subdomains (`*.docs.rs` means the same); `*` is every\ndomain. Deny beats allow; anything else asks.",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Fetch without asking (not in `read-only` mode).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "deny": {
+          "description": "Never fetch.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "additionalProperties": false
