@@ -86,7 +86,11 @@ runs on Linux (Landlock ABI 8 in Docker) and macOS and must not skip in CI.
 Side effects of the Linux approach: directories on the way to a denied path (`/`, `/home`, your home) can't be
 listed by commands, though everything in them that isn't denied can be opened. If no backend is available
 (old kernel, `sandbox.mode = "none"`, the not-yet-implemented `"container"` mode), commands always ask unless an
-allow rule matches, and `smith` says so at startup.
+allow rule matches, and `smith` says so at startup. The same holds for a workspace on a filesystem where
+Landlock rules don't take effect: on Docker Desktop's file sharing (`fakeowner`, what a macOS or Windows folder
+mounted into a container is on) the files a command opens aren't the inodes a rule was put on, so every existing
+file of the project would be refused. At startup a sandboxed `ls` of the workspace detects that, and the sandbox
+is reported unavailable there instead. Docker volumes and Docker on a Linux host aren't affected.
 
 On Windows v1 an allow rule means "run this **without asking and without a sandbox**". `smith doctor` and the
 approval UI must say that plainly. Keep Windows allowlists to read-only commands, or use the container/WSL backend.

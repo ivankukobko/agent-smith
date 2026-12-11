@@ -215,7 +215,16 @@ pub(crate) fn command_sandbox(
         &writable,
         config.sandbox.network,
     );
-    (Some(Arc::new(Sandbox::new(backend, spec, helper))), None)
+    let sandbox = Sandbox::new(backend, spec, helper);
+    if let Err(why) = sandbox.check_dir(workspace.root()) {
+        return (
+            None,
+            Some(format!(
+                "warning: {why}, so commands always ask unless an allow rule matches, and run with your full permissions"
+            )),
+        );
+    }
+    (Some(Arc::new(sandbox)), None)
 }
 
 /// The configured MCP servers, ready to start: enabled ones, with secret references in `env` and `headers`

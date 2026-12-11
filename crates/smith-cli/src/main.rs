@@ -300,7 +300,8 @@ fn sandbox(
     let workspace = std::sync::Arc::new(setup::open_workspace(&root, &policy)?);
     let (sandbox, notice) = setup::command_sandbox(&config, &workspace, &policy);
     let Some(sandbox) = sandbox else {
-        bail!("{}", notice.unwrap_or_else(|| "no sandbox".into()));
+        let notice = notice.unwrap_or_else(|| "no sandbox".into());
+        bail!("{}", notice.strip_prefix("warning: ").unwrap_or(&notice));
     };
     let Some(SandboxCommand::Run { command }) = command else {
         let spec = sandbox.spec();

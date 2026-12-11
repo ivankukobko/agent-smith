@@ -142,7 +142,8 @@ started is stopped. Whether a command runs is decided by the policy:
   `echo x > .git/hooks/pre-commit` are refused outright;
 - otherwise the approval mode decides: `auto` runs commands without asking, but only where a sandbox is active.
 
-On Linux (Landlock + seccomp; kernel 5.13+, also inside Docker) and macOS (Seatbelt), every command runs in a
+On Linux (Landlock + seccomp; kernel 5.13+, also inside Docker, but not for a project on Docker Desktop's file
+sharing, which Landlock can't see into: smith then warns and asks) and macOS (Seatbelt), every command runs in a
 sandbox: it can write only in the workspace, temp directories and build caches, can't read `~/.ssh`, `~/.aws`
 and the other `read_deny` paths, has no network, and can't see the agent's environment. macOS also keeps it out of
 `.env` files and `.git/hooks` inside the workspace; Linux can't (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).

@@ -168,6 +168,41 @@ impl Sandbox {
         &self.spec
     }
 
+    /// Whether sandboxed commands can use `dir` (the workspace). Landlock attaches its rules to inodes, and on
+    /// some filesystems the files a command opens aren't the inodes a rule was put on: Docker Desktop's file
+    /// sharing (`fakeowner`) is one, where every existing file of the project is then refused. So on Linux this
+    /// lists `dir` once through the sandbox; when that fails but works outside it, the sandbox can't be used here.
+    /// Other backends, and a `dir` this process can't list either, pass.
+    pub fn check_dir(&self, dir: &Path) -> Result<(), String> {
+        if self.backend != Backend::LinuxLandlock || std::fs::read_dir(dir).is_err() {
+            return Ok(());
+        }
+        let (program, args) =
+            self.wrap(Path::new("ls"), &["-a".into(), dir.as_os_str().to_owned()]);
+        let status = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match status {
+            Ok(status) if !status.success() => {
+                let fs = fs_type(dir).map_or_else(String::new, |t| format!(" (a {t} filesystem)"));
+                let hint = if fs.contains("fakeowner") {
+                    "; Docker Desktop's file sharing does this, a Docker volume or Docker on a Linux host doesn't"
+                } else {
+                    ""
+                };
+                Err(format!(
+                    "the sandbox can't give commands access to {}{fs}: Landlock rules don't apply there{hint}",
+                    dir.display()
+                ))
+            }
+            // Ran fine, or `ls` couldn't be started: nothing learned, so nothing to report.
+            _ => Ok(()),
+        }
+    }
+
     /// The program and arguments that run `program args` inside the sandbox.
     pub fn wrap(&self, program: &Path, args: &[OsString]) -> (PathBuf, Vec<OsString>) {
         let mut out: Vec<OsString> = Vec::new();
@@ -206,6 +241,50 @@ pub fn run_helper_if_requested() {
     }
 }
 
+/// The type of the filesystem `dir` is on (`ext4`, `overlay`, `fakeowner`, …), from `/proc/self/mountinfo`.
+fn fs_type(dir: &Path) -> Option<String> {
+    let dir = dir.canonicalize().ok()?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    mount_fs_type(&mountinfo, &dir)
+}
+
+/// The filesystem type of the deepest mount in `mountinfo` that contains `dir`.
+fn mount_fs_type(mountinfo: &str, dir: &Path) -> Option<String> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let mount_point = unescape_mount(fields.get(4)?);
+            let dash = fields.iter().position(|f| *f == "-")?;
+            let fs = fields.get(dash + 1)?;
+            dir.starts_with(&mount_point)
+                .then(|| (mount_point.as_os_str().len(), (*fs).to_owned()))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, fs)| fs)
+}
+
+/// Mount points in mountinfo write space, tab, newline and backslash as octal escapes (`\040`).
+fn unescape_mount(field: &str) -> PathBuf {
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let code: String = chars.by_ref().take(3).collect();
+            match u8::from_str_radix(&code, 8) {
+                Ok(b) => out.push(b as char),
+                Err(_) => {
+                    out.push('\\');
+                    out.push_str(&code);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    PathBuf::from(out)
+}
+
 /// The literal directory a glob starts with (`/home/u/.ssh` for `/home/u/.ssh/**`), if it is absolute.
 pub fn literal_prefix(pattern: &str) -> Option<PathBuf> {
     if !pattern.starts_with('/') {
@@ -224,6 +303,30 @@ pub fn literal_prefix(pattern: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_deepest_mount_decides_the_filesystem() {
+        let mountinfo = "\
+1 0 0:1 / / rw - overlay overlay rw
+2 1 0:2 / /Users/me/my\\040project rw,nosuid - fakeowner /run/host_mark/Users rw
+3 2 0:3 / /Users/me/my\\040project/target rw - ext4 /dev/vda1 rw
+";
+        let fs = |p: &str| mount_fs_type(mountinfo, Path::new(p));
+        assert_eq!(fs("/usr/bin").as_deref(), Some("overlay"));
+        assert_eq!(
+            fs("/Users/me/my project/.git").as_deref(),
+            Some("fakeowner")
+        );
+        assert_eq!(
+            fs("/Users/me/my project/target/debug").as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(
+            fs("/Users/me/my projects").as_deref(),
+            Some("overlay"),
+            "a prefix by component"
+        );
+    }
 
     #[test]
     fn literal_prefixes() {
