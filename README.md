@@ -220,6 +220,28 @@ from what the agent finds in it (or improves the one there), and **`/review`** r
 the file, commit or range you name (`/review main..HEAD`), reporting problems by severity without editing
 anything.
 
+**Hooks.** Commands you configure run at points of the agent's work, in the command sandbox, without asking
+(you wrote them), shown in the conversation and recorded in the audit log:
+
+```toml
+[[hooks]]
+event = "after_edit"              # after the agent changes files; {files} is them, quoted
+command = "rustfmt --edition 2024 {files}"
+paths = ["*.rs"]                  # only for these files (optional)
+
+[[hooks]]
+event = "before_command"          # before an agent command; {command} is it. Failing blocks it
+command = "./scripts/allowed.sh {command}"
+
+[[hooks]]
+event = "prompt_end"              # when the agent says it's done. Failing sends it back to work
+command = "cargo test -q"
+```
+
+A failing hook's output goes to the model: with the edit's result, as why the command was blocked, or as what
+to fix before finishing (`prompt_end` does that at most 3 times a prompt). When an `after_edit` hook changes a
+file, the model is told to read it again. A project's hooks run only once you trust the workspace.
+
 **Compacting.** `/compact` replaces the conversation with the model's summary of it (what you asked, what was
 done, where things stand, what's next), freeing the context window for more work; `/compact the API design` says
 what to keep especially. The to-do list stays; prompts before it can't be rewound to. It also happens on its

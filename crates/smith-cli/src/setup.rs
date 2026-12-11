@@ -137,7 +137,11 @@ pub(crate) fn build_session(
         },
     )
     .with_deferred_tools(deferred)
-    .with_user_commands(opts.user_dir.as_ref().map(|d| d.join("commands")));
+    .with_user_commands(opts.user_dir.as_ref().map(|d| d.join("commands")))
+    .with_hooks(smith_core::Hooks::new(&config.hooks).unwrap_or_else(|e| {
+        notices.push(format!("hooks are off: {e}"));
+        smith_core::Hooks::default()
+    }));
     let session = match audit {
         Some(log) => session.with_audit(log),
         None => session,

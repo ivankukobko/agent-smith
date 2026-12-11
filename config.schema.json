@@ -132,6 +132,13 @@
         "auto": "remote",
         "at_percent": 80
       }
+    },
+    "hooks": {
+      "description": "Commands run at points of the agent's work (an untrusted project's are ignored).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/HookConfig"
+      }
     }
   },
   "additionalProperties": false,
@@ -736,6 +743,50 @@
         "remote",
         "always",
         "never"
+      ]
+    },
+    "HookConfig": {
+      "description": "A command smith runs at a point of the agent's work: in the command sandbox, without asking (you wrote it),\nunder the tool timeout, recorded in the audit log and shown in the conversation.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/HookEvent"
+        },
+        "command": {
+          "description": "Run by the shell tool's shell. `{files}` becomes the edited files (`after_edit`), `{command}` the\ncommand about to run (`before_command`), each quoted for the shell.",
+          "type": "string"
+        },
+        "paths": {
+          "description": "For `after_edit`: only when an edited file matches one of these globs (`*.rs`, `src/**/*.ts`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "event",
+        "command"
+      ]
+    },
+    "HookEvent": {
+      "oneOf": [
+        {
+          "description": "After the agent changed files. Failing (a non-zero exit) gives its output to the model with the edit's\nresult.",
+          "type": "string",
+          "const": "after_edit"
+        },
+        {
+          "description": "Before a command of the agent's runs. Failing blocks the command and gives the output to the model.",
+          "type": "string",
+          "const": "before_command"
+        },
+        {
+          "description": "When the agent says it's done. Failing gives the output to the model to go on working, up to 3 times\na prompt.",
+          "type": "string",
+          "const": "prompt_end"
+        }
       ]
     }
   }

@@ -88,6 +88,7 @@ pub struct Session {
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     /// `<user config>/commands`, for custom commands (the project's are under the workspace).
     user_commands: Option<std::path::PathBuf>,
+    hooks: Arc<crate::Hooks>,
     edit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// Where each prompt of the conversation starts, for rewinding.
     marks: Vec<PromptMark>,
@@ -108,6 +109,7 @@ pub struct SessionTemplate {
     audit: Option<Arc<AuditLog>>,
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     user_commands: Option<std::path::PathBuf>,
+    hooks: Arc<crate::Hooks>,
 }
 
 impl SessionTemplate {
@@ -132,6 +134,7 @@ impl SessionTemplate {
             audit: self.audit.clone(),
             edit_lock: self.edit_lock.clone(),
             user_commands: self.user_commands.clone(),
+            hooks: self.hooks.clone(),
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
@@ -175,6 +178,7 @@ impl Session {
             audit: None,
             edit_lock: Arc::default(),
             user_commands: None,
+            hooks: Arc::default(),
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
@@ -202,6 +206,7 @@ impl Session {
             audit: self.audit.clone(),
             edit_lock: self.edit_lock.clone(),
             user_commands: self.user_commands.clone(),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -209,6 +214,13 @@ impl Session {
     #[must_use]
     pub fn with_user_commands(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.user_commands = dir;
+        self
+    }
+
+    /// Runs `hooks` (from `[[hooks]]`) at their points of the agent's work.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: crate::Hooks) -> Self {
+        self.hooks = Arc::new(hooks);
         self
     }
 
@@ -457,14 +469,36 @@ impl Session {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> Option<(String, bool)> {
+        self.run_user_command(
+            command,
+            format!("goal-check-{round}"),
+            format!("goal check: {command}"),
+            "the goal's --until command, given by the user",
+            on_event,
+            cancel,
+        )
+        .await
+    }
+
+    /// Runs a command the user configured or typed (a goal check, a hook) with the shell tool, in its sandbox,
+    /// without asking, audited and shown as a tool call. The output and whether it exited 0; `None` when
+    /// cancelled or there's no shell tool.
+    async fn run_user_command(
+        &self,
+        command: &str,
+        id: String,
+        title: String,
+        reason: &str,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Option<(String, bool)> {
         let tool = self.find_tool("shell")?.clone();
-        let id = format!("goal-check-{round}");
         let input = serde_json::json!({ "command": command });
         on_event(AgentEvent::ToolCall {
             id: id.clone(),
             name: "shell".into(),
             input: input.clone(),
-            title: format!("goal check: {command}"),
+            title,
             activity: smith_tools::Activity::Execute,
             locations: Vec::new(),
             preview: None,
@@ -473,7 +507,7 @@ impl Session {
             let event = AuditEvent::Decision {
                 input: input.clone(),
                 decision: "allow".into(),
-                reason: "the goal's --until command, given by the user".into(),
+                reason: reason.into(),
                 approved: None,
             };
             if let Err(e) = audit.record(&id, "shell", event) {
@@ -490,12 +524,16 @@ impl Session {
                 return Some((output, false));
             }
         }
-        // Like any command: one chat changes the workspace at a time.
-        let lock = self.edit_lock.clone();
-        let _guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return None,
-            guard = lock.lock_owned() => guard,
+        // Like any command: one chat changes the workspace at a time (inside a prompt it may hold the lock already).
+        let _guard = if self.edit_guard.is_none() {
+            let lock = self.edit_lock.clone();
+            Some(tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                guard = lock.lock_owned() => guard,
+            })
+        } else {
+            None
         };
         let timeout = Duration::from_secs(self.config.limits.tool_timeout_secs);
         let started = Instant::now();
@@ -562,6 +600,125 @@ impl Session {
 
     pub fn config(&self) -> &SessionConfig {
         &self.config
+    }
+
+    /// Runs one hook command.
+    async fn run_hook(
+        &self,
+        event: &str,
+        command: &str,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Option<(String, bool)> {
+        let n = crate::hooks::next_run();
+        self.run_user_command(
+            command,
+            format!("hook-{n}"),
+            format!("{event} hook: {command}"),
+            "a [[hooks]] command from the user's config",
+            on_event,
+            cancel,
+        )
+        .await
+    }
+
+    /// `before_command` hooks for a shell call: what blocks it, when one fails.
+    async fn before_command_hooks(
+        &self,
+        input: &Value,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let command = input.get("command").and_then(Value::as_str)?;
+        for hook in &self.hooks.before_command {
+            let expanded = hook.expand(&[], command);
+            let (output, passed) = self
+                .run_hook("before_command", &expanded, on_event, cancel)
+                .await?;
+            if !passed {
+                return Some(format!(
+                    "blocked by the user's before_command hook `{}`:\n{}",
+                    hook.command,
+                    tail(&output, crate::hooks::FEEDBACK_LINES)
+                ));
+            }
+        }
+        None
+    }
+
+    /// `after_edit` hooks for the files an edit changed: what to add to the edit's result (a failure's output,
+    /// or that the hook changed the files).
+    async fn after_edit_hooks(
+        &self,
+        paths: &[String],
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> String {
+        let files: Vec<String> = paths
+            .iter()
+            .filter_map(|p| self.workspace.relative(p).ok())
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let mut notes = String::new();
+        for hook in &self.hooks.after_edit {
+            let matched = hook.files(&files);
+            if matched.is_empty() {
+                continue;
+            }
+            let read =
+                |f: &String| std::fs::read(self.workspace.absolute(std::path::Path::new(f))).ok();
+            let before: Vec<_> = matched.iter().map(|f| read(f)).collect();
+            let expanded = hook.expand(&matched, "");
+            let Some((output, passed)) = self
+                .run_hook("after_edit", &expanded, on_event, cancel)
+                .await
+            else {
+                break;
+            };
+            if !passed {
+                notes.push_str(&format!(
+                    "\n\n[the user's after_edit hook `{}` failed:]\n{}",
+                    hook.command,
+                    tail(&output, crate::hooks::FEEDBACK_LINES)
+                ));
+            }
+            let changed: Vec<&str> = matched
+                .iter()
+                .zip(&before)
+                .filter(|(f, was)| read(f) != **was)
+                .map(|(f, _)| f.as_str())
+                .collect();
+            if !changed.is_empty() {
+                notes.push_str(&format!(
+                    "\n\n[the user's after_edit hook `{}` changed {}; read again before editing]",
+                    hook.command,
+                    changed.join(", ")
+                ));
+            }
+        }
+        notes
+    }
+
+    /// `prompt_end` hooks when the model says it's done: what to send it back to work with, when one fails.
+    async fn prompt_end_hooks(
+        &self,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        for hook in &self.hooks.prompt_end {
+            let (output, passed) = self
+                .run_hook("prompt_end", &hook.command, on_event, cancel)
+                .await?;
+            if !passed {
+                return Some(format!(
+                    "The user's prompt_end hook `{}` failed, so the work isn't done yet. Fix what it reports, \
+                     then finish:\n{}",
+                    hook.command,
+                    tail(&output, crate::hooks::FEEDBACK_LINES)
+                ));
+            }
+        }
+        None
     }
 
     /// Replaces the conversation with the model's summary of it, to free the context window; `focus` says
@@ -971,6 +1128,7 @@ impl Session {
         let mut calls_this_prompt = 0u64;
         let mut last_text = String::new();
         let mut nudged_for_answer = false;
+        let mut prompt_end_retries = 0u32;
 
         let stop = 'run: loop {
             if cancel.is_cancelled() {
@@ -1160,6 +1318,20 @@ impl Session {
                         ),
                     });
                 }
+                if !self.hooks.prompt_end.is_empty() {
+                    if prompt_end_retries >= crate::MAX_PROMPT_END_RETRIES {
+                        on_event(AgentEvent::Notice {
+                            message: format!(
+                                "the prompt_end hooks still fail after {} tries; stopping",
+                                crate::MAX_PROMPT_END_RETRIES
+                            ),
+                        });
+                    } else if let Some(feedback) = self.prompt_end_hooks(on_event, cancel).await {
+                        prompt_end_retries += 1;
+                        self.push_user_text(&feedback);
+                        continue;
+                    }
+                }
                 break StopReason::EndTurn;
             }
 
@@ -1220,10 +1392,31 @@ impl Session {
                             }
                         };
                     }
-                    let executed = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => None,
-                        r = self.execute(&id, &name, &summary.title, input.clone(), preview, bounds) => Some(r),
+                    let blocked = if name == "shell" && !self.hooks.before_command.is_empty() {
+                        self.before_command_hooks(&input, on_event, cancel).await
+                    } else {
+                        None
+                    };
+                    let executed = match blocked {
+                        Some(why) => Some((why, true)),
+                        None => tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => None,
+                            r = self.execute(&id, &name, &summary.title, input.clone(), preview, bounds) => Some(r),
+                        },
+                    };
+                    let executed = match executed {
+                        Some((output, false))
+                            if !self.hooks.after_edit.is_empty()
+                                && self.find_tool(&name).map(|t| t.kind())
+                                    == Some(ToolKind::Edit) =>
+                        {
+                            let notes = self
+                                .after_edit_hooks(&summary.paths, on_event, cancel)
+                                .await;
+                            Some((output + &notes, false))
+                        }
+                        other => other,
                     };
                     let Some((mut output, is_error)) = executed else {
                         stop_after = Some(StopReason::Cancelled);

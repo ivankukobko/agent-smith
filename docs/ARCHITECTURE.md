@@ -233,6 +233,12 @@ Rules that hold the shape together:
       advertises them. A command only makes a prompt: everything it leads to goes through the policy.
       `/init` (write or update `AGENTS.md`) and `/review` (review uncommitted changes or a named target,
       without editing) ship as `builtin_commands`, replaced by a file of the same name.
+  12. *(done)* Hooks (`[[hooks]]`, `smith_core::Hooks`): `after_edit` (after a successful `ToolKind::Edit` call,
+      matched by `paths` globs, `{files}` filled in; failures and changed files are appended to the result),
+      `before_command` (before a `shell` call, `{command}` filled in; failing blocks it), `prompt_end` (when the
+      model ends without tool calls; failing pushes the output as a user message, at most
+      `MAX_PROMPT_END_RETRIES` times). They run through `Session::run_user_command`, shared with the goal check:
+      the shell tool, sandboxed, unapproved, audited, under the edit lock unless the prompt holds it.
 - **Phase 6:** Windows sandbox / WSL backend, compaction, advanced stuck detection, session resume, VS Code extension,
   eval harness, `dist` releases with signing + notarization.
 

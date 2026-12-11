@@ -40,6 +40,36 @@ pub struct Config {
     pub sessions: SessionsConfig,
     pub notifications: NotificationsConfig,
     pub compaction: CompactionConfig,
+    /// Commands run at points of the agent's work (an untrusted project's are ignored).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookConfig>,
+}
+
+/// A command smith runs at a point of the agent's work: in the command sandbox, without asking (you wrote it),
+/// under the tool timeout, recorded in the audit log and shown in the conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HookConfig {
+    pub event: HookEvent,
+    /// Run by the shell tool's shell. `{files}` becomes the edited files (`after_edit`), `{command}` the
+    /// command about to run (`before_command`), each quoted for the shell.
+    pub command: String,
+    /// For `after_edit`: only when an edited file matches one of these globs (`*.rs`, `src/**/*.ts`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    /// After the agent changed files. Failing (a non-zero exit) gives its output to the model with the edit's
+    /// result.
+    AfterEdit,
+    /// Before a command of the agent's runs. Failing blocks the command and gives the output to the model.
+    BeforeCommand,
+    /// When the agent says it's done. Failing gives the output to the model to go on working, up to 3 times
+    /// a prompt.
+    PromptEnd,
 }
 
 /// Replacing the conversation with a summary when it fills the context window (`/compact` does it on demand).
@@ -182,6 +212,7 @@ impl Default for Config {
             sessions: SessionsConfig::default(),
             notifications: NotificationsConfig::default(),
             compaction: CompactionConfig::default(),
+            hooks: Vec::new(),
         }
     }
 }
