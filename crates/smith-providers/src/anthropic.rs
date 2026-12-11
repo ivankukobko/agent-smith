@@ -106,7 +106,9 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
                     ContentBlock::RedactedThinking { data } if m.role == Role::Assistant => {
                         Some(json!({"type": "redacted_thinking", "data": data}))
                     }
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => None,
+                    ContentBlock::Thinking { .. }
+                    | ContentBlock::RedactedThinking { .. }
+                    | ContentBlock::Reasoning { .. } => None,
                 })
                 .collect();
             // Anthropic rejects a message whose `content` array is empty.

@@ -1,0 +1,240 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_e4116b5717c883811f4498690cd93ce3a813c25cf8a1efdb","object":"response","created_at":1797025118,"completed_at":null,"status":"in_progress","incomplete_details":null,"model":"google/gemma-4-e4b","previous_response_id":null,"instructions":"Use tools when needed.","output":[],"error":null,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false,"description":"Read a file"}],"tool_choice":"auto","truncation":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"top_p":0.95,"presence_penalty":0,"frequency_penalty":1.1,"top_logprobs":0,"temperature":1,"reasoning":{"summary":null,"effort":null},"usage":null,"max_output_tokens":300,"max_tool_calls":null,"store":false,"background":false,"service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null},"sequence_number":0}
+
+event: response.in_progress
+data: {"type":"response.in_progress","response":{"id":"resp_e4116b5717c883811f4498690cd93ce3a813c25cf8a1efdb","object":"response","created_at":1797025118,"completed_at":null,"status":"in_progress","incomplete_details":null,"model":"google/gemma-4-e4b","previous_response_id":null,"instructions":"Use tools when needed.","output":[],"error":null,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false,"description":"Read a file"}],"tool_choice":"auto","truncation":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"top_p":0.95,"presence_penalty":0,"frequency_penalty":1.1,"top_logprobs":0,"temperature":1,"reasoning":{"summary":null,"effort":null},"usage":null,"max_output_tokens":300,"max_tool_calls":null,"store":false,"background":false,"service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null},"sequence_number":1}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_84xv1narxrxh2v9e9zi2oq","type":"reasoning","status":"in_progress","summary":[],"content":[]},"sequence_number":2}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""},"sequence_number":3}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"\n","sequence_number":4}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"The","sequence_number":5}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" user","sequence_number":6}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" asked","sequence_number":7}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" me","sequence_number":8}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" to","sequence_number":9}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" read","sequence_number":10}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" the","sequence_number":11}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" file","sequence_number":12}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" `","sequence_number":13}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"README","sequence_number":14}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":".","sequence_number":15}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"md","sequence_number":16}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"`.","sequence_number":17}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" I","sequence_number":18}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" have","sequence_number":19}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" successfully","sequence_number":20}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" called","sequence_number":21}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" `","sequence_number":22}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"read","sequence_number":23}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"_","sequence_number":24}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"file","sequence_number":25}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"`","sequence_number":26}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" with","sequence_number":27}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" that","sequence_number":28}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" path","sequence_number":29}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" and","sequence_number":30}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" received","sequence_number":31}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" the","sequence_number":32}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" content","sequence_number":33}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":":","sequence_number":34}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" \"","sequence_number":35}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"The","sequence_number":36}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" answer","sequence_number":37}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" is","sequence_number":38}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" ","sequence_number":39}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"4","sequence_number":40}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":"2","sequence_number":41}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":".\".","sequence_number":42}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" Now","sequence_number":43}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" I","sequence_number":44}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" need","sequence_number":45}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" to","sequence_number":46}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" present","sequence_number":47}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" this","sequence_number":48}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" information","sequence_number":49}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" to","sequence_number":50}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" the","sequence_number":51}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":" user","sequence_number":52}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"delta":".","sequence_number":53}
+
+event: response.reasoning_text.done
+data: {"type":"response.reasoning_text.done","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"text":"\nThe user asked me to read the file `README.md`. I have successfully called `read_file` with that path and received the content: \"The answer is 42.\". Now I need to present this information to the user.","sequence_number":54}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","item_id":"rs_84xv1narxrxh2v9e9zi2oq","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"\nThe user asked me to read the file `README.md`. I have successfully called `read_file` with that path and received the content: \"The answer is 42.\". Now I need to present this information to the user."},"sequence_number":55}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_84xv1narxrxh2v9e9zi2oq","type":"reasoning","status":"completed","summary":[],"content":[{"type":"reasoning_text","text":"\nThe user asked me to read the file `README.md`. I have successfully called `read_file` with that path and received the content: \"The answer is 42.\". Now I need to present this information to the user."}]},"sequence_number":56}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_so2dibsg3hkn2ywgw93fx","type":"message","status":"in_progress","content":[],"role":"assistant"},"sequence_number":57}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]},"sequence_number":58}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":"The","logprobs":[],"sequence_number":59}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" file","logprobs":[],"sequence_number":60}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" README","logprobs":[],"sequence_number":61}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":".","logprobs":[],"sequence_number":62}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":"md","logprobs":[],"sequence_number":63}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" contains","logprobs":[],"sequence_number":64}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" the","logprobs":[],"sequence_number":65}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" text","logprobs":[],"sequence_number":66}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":":","logprobs":[],"sequence_number":67}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" \"","logprobs":[],"sequence_number":68}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":"The","logprobs":[],"sequence_number":69}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" answer","logprobs":[],"sequence_number":70}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" is","logprobs":[],"sequence_number":71}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":" ","logprobs":[],"sequence_number":72}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":"4","logprobs":[],"sequence_number":73}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":"2","logprobs":[],"sequence_number":74}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"delta":".\"","logprobs":[],"sequence_number":75}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"text":"The file README.md contains the text: \"The answer is 42.\"","logprobs":[],"sequence_number":76}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","item_id":"msg_so2dibsg3hkn2ywgw93fx","output_index":1,"content_index":0,"part":{"type":"output_text","text":"The file README.md contains the text: \"The answer is 42.\"","annotations":[],"logprobs":[]},"sequence_number":77}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_so2dibsg3hkn2ywgw93fx","type":"message","status":"completed","content":[{"type":"output_text","text":"The file README.md contains the text: \"The answer is 42.\"","annotations":[],"logprobs":[]}],"role":"assistant"},"sequence_number":78}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_e4116b5717c883811f4498690cd93ce3a813c25cf8a1efdb","object":"response","created_at":1797025118,"completed_at":1797025121,"status":"completed","incomplete_details":null,"model":"google/gemma-4-e4b","previous_response_id":null,"instructions":"Use tools when needed.","output":[{"id":"rs_84xv1narxrxh2v9e9zi2oq","type":"reasoning","status":"completed","summary":[],"content":[{"type":"reasoning_text","text":"\nThe user asked me to read the file `README.md`. I have successfully called `read_file` with that path and received the content: \"The answer is 42.\". Now I need to present this information to the user."}]},{"id":"msg_so2dibsg3hkn2ywgw93fx","type":"message","status":"completed","content":[{"type":"output_text","text":"The file README.md contains the text: \"The answer is 42.\"","annotations":[],"logprobs":[]}],"role":"assistant"}],"error":null,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false,"description":"Read a file"}],"tool_choice":"auto","truncation":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"top_p":0.95,"presence_penalty":0,"frequency_penalty":1.1,"top_logprobs":0,"temperature":1,"reasoning":{"summary":null,"effort":null},"usage":{"input_tokens":115,"output_tokens":67,"total_tokens":182,"input_tokens_details":{"cached_tokens":70},"output_tokens_details":{"reasoning_tokens":50}},"max_output_tokens":300,"max_tool_calls":null,"store":false,"background":false,"service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null},"sequence_number":79}
+

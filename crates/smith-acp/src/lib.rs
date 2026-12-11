@@ -931,6 +931,19 @@ fn replay(session: &Session, updates: &Updates<'_>) {
                         thinking.clone(),
                     )))
                 }
+                (_, ContentBlock::Reasoning { item }) => {
+                    // Its readable part: a summary, or a local model's plain reasoning.
+                    let text: Vec<&str> = ["summary", "content"]
+                        .iter()
+                        .flat_map(|k| item[*k].as_array().into_iter().flatten())
+                        .filter_map(|part| part["text"].as_str())
+                        .collect();
+                    let text = text.join("\n");
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(text_block(text)))
+                }
                 (_, ContentBlock::ToolUse { id, name, input }) => {
                     let (title, activity, locations) = session.describe_call(name, input);
                     acp::SessionUpdate::ToolCall(

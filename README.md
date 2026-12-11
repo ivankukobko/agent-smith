@@ -120,6 +120,18 @@ The parser is forgiving: a code fence around the call, `parameters` instead of `
 and Gemma's own `<|tool_call>call:name{…}` syntax all work. A call it can't read goes back to the model as an error
 that shows the format, so it can try again.
 
+**The Responses API.** OpenAI providers (and OpenAI-compatible servers that serve `/v1/responses`: LM Studio,
+vLLM, Ollama) can use OpenAI's newer API instead of Chat Completions. The model's reasoning then comes back as
+items smith sends with the next request, so a reasoning model keeps its train of thought across tool calls
+(OpenAI's arrives encrypted; nothing is stored on OpenAI's side):
+
+```toml
+[providers.openai]
+kind = "openai"
+api_key = "${env:OPENAI_API_KEY}"
+api = "responses"
+```
+
 `smith exec` prints the answer on stdout and progress on stderr. Exit codes: `0` finished, `1` error,
 `3` a limit was reached, `4` the agent got stuck, `130` cancelled (Ctrl-C). With `--goal` (and optionally
 `--until "<command>"`) the prompt is a goal, worked on as `/goal` does below: `0` means it was met, `3` the
@@ -633,7 +645,9 @@ list models and, with `localhost` swapped for `host.docker.internal`, as the con
 On macOS, Docker has no Metal GPU access, so Ollama in the container is CPU-only. For real use, run Ollama natively.
 
 Tests need no network or API keys: the agent loop runs against a scripted model (`smith_providers::mock`), and the
-provider adapters against a fake HTTP server (`smith-testkit`) replaying SSE in each API's wire format.
+provider adapters against a fake HTTP server (`smith-testkit`) replaying SSE in each API's wire format: streams
+written from the APIs' documentation, and streams recorded from LM Studio (`scripts/record-fixtures.sh` records
+them again).
 
 ## License
 

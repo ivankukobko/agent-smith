@@ -56,12 +56,14 @@ impl NewProvider {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(LMSTUDIO_URL.to_owned()),
                 api_key: None,
+                api: None,
                 models: BTreeMap::new(),
             },
             NewProvider::Anthropic => ProviderConfig {
                 kind: ProviderKind::Anthropic,
                 base_url: None,
                 api_key: Some(SecretRef::Env("ANTHROPIC_API_KEY".to_owned())),
+                api: None,
                 models: BTreeMap::new(),
             },
         }
@@ -1019,6 +1021,7 @@ mod tests {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(format!("{}/v1", lm.url)),
                 api_key: None,
+                api: None,
                 models: BTreeMap::from([("gemma".to_owned(), smith_config::ModelInfo::default())]),
             },
         );
@@ -1042,6 +1045,7 @@ mod tests {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(format!("{url}/v1")),
                 api_key: None,
+                api: None,
                 models: BTreeMap::new(),
             },
         );

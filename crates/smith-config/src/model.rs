@@ -210,6 +210,7 @@ impl Default for Config {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some("http://localhost:11434/v1".to_owned()),
                 api_key: None,
+                api: None,
                 models: BTreeMap::new(),
             },
         );
@@ -323,9 +324,24 @@ pub struct ProviderConfig {
     /// API key reference. Literal keys are rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<SecretRef>,
+    /// Which OpenAI API to use, for `openai` and `openai-compatible`: `chat-completions` (the default) or
+    /// `responses`, which keeps the model's reasoning across tool calls (OpenAI's reasoning models; LM Studio,
+    /// vLLM and Ollama serve it too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<WireApi>,
     /// Per-model capabilities and prices, overriding built-in knowledge.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelInfo>,
+}
+
+/// An OpenAI wire format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireApi {
+    /// `/chat/completions`.
+    ChatCompletions,
+    /// `/responses`.
+    Responses,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -724,6 +740,16 @@ impl Config {
             }
         }
         for (name, p) in &self.providers {
+            if p.api.is_some()
+                && !matches!(
+                    p.kind,
+                    ProviderKind::Openai | ProviderKind::OpenaiCompatible
+                )
+            {
+                problems.push(format!(
+                    "providers.{name}.api is for openai and openai-compatible providers"
+                ));
+            }
             if p.kind == ProviderKind::OpenaiCompatible && p.base_url.is_none() {
                 problems.push(format!(
                     "providers.{name}: openai-compatible needs base_url"

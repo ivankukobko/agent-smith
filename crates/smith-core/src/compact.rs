@@ -67,7 +67,9 @@ pub(crate) fn transcript(messages: &[Message]) -> String {
                 }
                 ContentBlock::Image { .. } => out.push_str("User attached an image.\n\n"),
                 // The summary is about what was said and done; reasoning blocks are the model's own.
-                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+                ContentBlock::Thinking { .. }
+                | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::Reasoning { .. } => {}
                 ContentBlock::ToolResult {
                     content, is_error, ..
                 } => {

@@ -25,7 +25,7 @@ pub use model::{
     HookConfig, HookEvent, Limits, McpConfig, McpOAuthConfig, McpServerConfig, ModelInfo,
     NotificationsConfig, NotifyMethod, NotifyWhen, PathRules, PolicyConfig, ProviderConfig,
     ProviderKind, SandboxConfig, SandboxLimits, SandboxMode, SessionsConfig, ToolLoading, WebRules,
-    mcp_url_allowed,
+    WireApi, mcp_url_allowed,
 };
 pub use secret::{Secret, SecretError, SecretRef, expand_secrets};
 pub use trust::{TRUST_FILE, TrustStore, TrustedWorkspace, sha256_hex};

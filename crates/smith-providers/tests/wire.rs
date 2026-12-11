@@ -1,4 +1,5 @@
-//! Provider adapters against a fake HTTP server replaying SSE in the documented wire formats.
+//! Provider adapters against a fake HTTP server replaying SSE: hand-written from the documented wire formats, and
+//! recorded from LM Studio (`fixtures/lmstudio`).
 
 use futures_util::StreamExt;
 use serde_json::json;
@@ -16,10 +17,20 @@ fn key(_: &SecretRef) -> Result<Secret, SecretError> {
 }
 
 fn provider(kind: ProviderKind, url: &str, with_key: bool) -> std::sync::Arc<dyn LlmProvider> {
+    provider_with_api(kind, url, with_key, None)
+}
+
+fn provider_with_api(
+    kind: ProviderKind,
+    url: &str,
+    with_key: bool,
+    api: Option<smith_config::WireApi>,
+) -> std::sync::Arc<dyn LlmProvider> {
     let cfg = ProviderConfig {
         kind,
         base_url: Some(url.to_owned()),
         api_key: with_key.then(|| SecretRef::Env("K".into())),
+        api,
         models: Default::default(),
     };
     let opts = HttpOptions {
@@ -355,6 +366,7 @@ async fn connection_refused_is_a_network_error() {
         kind: ProviderKind::OpenaiCompatible,
         base_url: Some(url),
         api_key: None,
+        api: None,
         models: Default::default(),
     };
     let opts = HttpOptions {
@@ -380,6 +392,7 @@ fn build_requires_keys_for_hosted_providers() {
             kind,
             base_url: None,
             api_key: None,
+            api: None,
             models: Default::default(),
         };
         let err = build_provider("x", &cfg, HttpOptions::default(), key).expect_err("needs key");
@@ -392,6 +405,7 @@ fn build_requires_keys_for_hosted_providers() {
         kind: ProviderKind::OpenaiCompatible,
         base_url: None,
         api_key: None,
+        api: None,
         models: Default::default(),
     };
     assert!(
@@ -403,6 +417,7 @@ fn build_requires_keys_for_hosted_providers() {
         kind: ProviderKind::Anthropic,
         base_url: None,
         api_key: Some(SecretRef::Env("K".into())),
+        api: None,
         models: Default::default(),
     };
     let err = build_provider("x", &cfg, HttpOptions::default(), missing).expect_err("unresolved");
@@ -444,6 +459,7 @@ async fn a_server_that_never_answers_times_out_without_retrying() {
         kind: ProviderKind::OpenaiCompatible,
         base_url: Some(server.url.clone()),
         api_key: None,
+        api: None,
         models: Default::default(),
     };
     let opts = HttpOptions {
@@ -584,5 +600,251 @@ async fn anthropic_thinking_is_kept_and_sent_back() {
         body["messages"][2]["content"].as_array().map(Vec::len),
         Some(1),
         "no reasoning in a user turn"
+    );
+}
+
+/// A recording, sent in pieces that still split its events (7-byte pieces, as for the short streams, would take
+/// seconds).
+fn recorded(sse: &str) -> Reply {
+    Reply {
+        chunk: Some(509),
+        ..Reply::sse(sse)
+    }
+}
+
+fn answer(events: &[StreamEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::TextDelta(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn the_call(events: &[StreamEvent]) -> (String, String, serde_json::Value) {
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ToolCall { id, name, input } => {
+                Some((id.clone(), name.clone(), input.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1, "{events:?}");
+    calls[0].clone()
+}
+
+/// What every recorded turn has: some reasoning, usage, and the finish reason last.
+fn assert_turn(events: &[StreamEvent], finish: FinishReason) {
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ReasoningDelta(t) if !t.is_empty())),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, StreamEvent::Usage(u) if u.input_tokens > 0 && u.output_tokens > 0)
+        ),
+        "{events:?}"
+    );
+    assert_eq!(events.last(), Some(&StreamEvent::Finish(finish)));
+}
+
+/// Gemma 4 on LM Studio over Chat Completions, as recorded: a reasoned tool call, then a reasoned answer.
+#[tokio::test]
+async fn lm_studio_chat_completions_recordings_replay() {
+    let server = FakeServer::start(vec![
+        recorded(include_str!("fixtures/lmstudio/chat-tool.sse")),
+        recorded(include_str!("fixtures/lmstudio/chat-text.sse")),
+    ])
+    .await
+    .expect("server");
+    let p = provider(
+        ProviderKind::OpenaiCompatible,
+        &format!("{}/v1", server.url),
+        false,
+    );
+    let first = ok(collect(p.stream(request())).await);
+    assert_turn(&first, FinishReason::ToolUse);
+    let (id, name, input) = the_call(&first);
+    assert!(!id.is_empty());
+    assert_eq!(
+        (name.as_str(), input),
+        ("read_file", json!({"path": "README.md"}))
+    );
+    let second = ok(collect(p.stream(request())).await);
+    assert_turn(&second, FinishReason::EndTurn);
+    assert!(answer(&second).contains("The answer is 42."), "{second:?}");
+}
+
+/// The same over the Responses API: the reasoning also comes back as an item to send with the next request.
+#[tokio::test]
+async fn lm_studio_responses_recordings_replay() {
+    let server = FakeServer::start(vec![
+        recorded(include_str!("fixtures/lmstudio/responses-tool.sse")),
+        recorded(include_str!("fixtures/lmstudio/responses-text.sse")),
+    ])
+    .await
+    .expect("server");
+    let p = provider_with_api(
+        ProviderKind::OpenaiCompatible,
+        &format!("{}/v1", server.url),
+        false,
+        Some(smith_config::WireApi::Responses),
+    );
+    let first = ok(collect(p.stream(request())).await);
+    assert_turn(&first, FinishReason::ToolUse);
+    let (call_id, name, input) = the_call(&first);
+    assert_eq!(
+        (name.as_str(), input.clone()),
+        ("read_file", json!({"path": "README.md"}))
+    );
+    let reasoning = first
+        .iter()
+        .find_map(|e| match e {
+            StreamEvent::Thinking(block @ ContentBlock::Reasoning { item }) => {
+                assert_eq!(item["type"], "reasoning");
+                assert!(
+                    item.get("id").is_none() && item.get("status").is_none(),
+                    "{item}"
+                );
+                assert!(
+                    item["content"][0]["text"]
+                        .as_str()
+                        .is_some_and(|t| !t.is_empty())
+                );
+                Some(block.clone())
+            }
+            _ => None,
+        })
+        .expect("a reasoning item");
+
+    // The next request carries the turn as it happened: reasoning, then the call, then its result.
+    let mut req = request();
+    req.messages = vec![
+        Message::user_text("Read the file README.md"),
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                reasoning.clone(),
+                ContentBlock::ToolUse {
+                    id: call_id.clone(),
+                    name,
+                    input,
+                },
+            ],
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: call_id.clone(),
+                content: "The answer is 42.".into(),
+                is_error: false,
+            }],
+        },
+    ];
+    let second = ok(collect(p.stream(req)).await);
+    assert_turn(&second, FinishReason::EndTurn);
+    assert!(answer(&second).contains("The answer is 42."), "{second:?}");
+
+    let sent = server.requests();
+    assert_eq!(sent[1].path, "/v1/responses");
+    let body = sent[1].json();
+    assert_eq!(body["instructions"], "be brief");
+    assert_eq!(body["store"], false);
+    assert!(
+        body.get("include").is_none(),
+        "only OpenAI encrypts reasoning"
+    );
+    let input = body["input"].as_array().expect("input");
+    let ContentBlock::Reasoning { item } = &reasoning else {
+        unreachable!()
+    };
+    assert_eq!(
+        input[0],
+        json!({"role": "user", "content": [{"type": "input_text", "text": "Read the file README.md"}]})
+    );
+    assert_eq!(&input[1], item);
+    assert_eq!(input[2]["type"], "function_call");
+    assert_eq!(input[2]["arguments"], "{\"path\":\"README.md\"}");
+    assert_eq!(
+        input[3],
+        json!({"type": "function_call_output", "call_id": call_id, "output": "The answer is 42."})
+    );
+    assert_eq!(body["tools"][0]["name"], "read_file");
+}
+
+const OPENAI_RESPONSES_SSE: &str = concat!(
+    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"gAAAA-secret\"}}\n\n",
+    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Not streamed\"}]}}\n\n",
+    "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\":50}}}\n\n",
+);
+
+/// OpenAI's reasoning comes encrypted, asked for only from reasoning models; text that didn't stream as deltas
+/// still arrives; failures and cut streams are errors.
+#[tokio::test]
+async fn openai_responses_keep_encrypted_reasoning() {
+    let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n";
+    let cut = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{}}\n\n";
+    let server = FakeServer::start(vec![
+        Reply::sse(OPENAI_RESPONSES_SSE),
+        Reply::sse(OPENAI_RESPONSES_SSE),
+        Reply::sse(failed),
+        Reply::sse(cut),
+    ])
+    .await
+    .expect("server");
+    let p = provider_with_api(
+        ProviderKind::Openai,
+        &format!("{}/v1", server.url),
+        true,
+        Some(smith_config::WireApi::Responses),
+    );
+    let mut req = request();
+    req.model = "gpt-5.2".into();
+    req.effort = Some(smith_config::Effort::Off);
+    let events = ok(collect(p.stream(req.clone())).await);
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::Thinking(ContentBlock::Reasoning {
+                item: json!({"type": "reasoning", "summary": [], "encrypted_content": "gAAAA-secret"})
+            }),
+            StreamEvent::TextDelta("Not streamed".into()),
+            StreamEvent::Usage(Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                cached_input_tokens: 80
+            }),
+            StreamEvent::Finish(FinishReason::MaxTokens),
+        ],
+        "a reasoning item with nothing in it is not kept"
+    );
+    let body = server.requests()[0].json();
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(body["reasoning"], json!({"effort": "none"}));
+    assert_eq!(
+        server.requests()[0].header("authorization"),
+        Some("Bearer test-key")
+    );
+
+    req.model = "gpt-4.1".into();
+    collect(p.stream(req.clone())).await;
+    assert!(server.requests()[1].json().get("include").is_none());
+
+    let failed = collect(p.stream(req.clone())).await;
+    assert!(
+        matches!(failed.last(), Some(Err(ProviderError::Api(m))) if m == "boom"),
+        "{failed:?}"
+    );
+    let cut = collect(p.stream(req)).await;
+    assert!(
+        matches!(cut.last(), Some(Err(ProviderError::Protocol(_)))),
+        "{cut:?}"
     );
 }

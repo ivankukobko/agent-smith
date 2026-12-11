@@ -184,6 +184,19 @@ fn literal_api_key_is_rejected() {
 }
 
 #[test]
+fn the_wire_api_is_for_openai_providers_only() {
+    let f = Fixture::new();
+    f.user("[providers.x]\nkind = \"openai\"\napi = \"responses\"");
+    assert_eq!(
+        f.load().config.providers["x"].api,
+        Some(smith_config::WireApi::Responses)
+    );
+    f.user("[providers.x]\nkind = \"anthropic\"\napi = \"responses\"");
+    let msg = load(&f.opts()).expect_err("must fail").to_string();
+    assert!(msg.contains("providers.x.api is for openai"), "{msg}");
+}
+
+#[test]
 fn env_reference_round_trips_and_resolves() {
     let f = Fixture::new();
     f.user("[providers.x]\nkind = \"openai\"\napi_key = \"${env:SMITH_TEST_KEY}\"");

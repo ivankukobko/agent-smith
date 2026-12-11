@@ -1,0 +1,147 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_6830c6be712afdecd921a04a2f04ac1abef9863750e08eda","object":"response","created_at":1797025116,"completed_at":null,"status":"in_progress","incomplete_details":null,"model":"google/gemma-4-e4b","previous_response_id":null,"instructions":"Use tools when needed.","output":[],"error":null,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false,"description":"Read a file"}],"tool_choice":"auto","truncation":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"top_p":0.95,"presence_penalty":0,"frequency_penalty":1.1,"top_logprobs":0,"temperature":1,"reasoning":{"summary":null,"effort":null},"usage":null,"max_output_tokens":300,"max_tool_calls":null,"store":false,"background":false,"service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null},"sequence_number":0}
+
+event: response.in_progress
+data: {"type":"response.in_progress","response":{"id":"resp_6830c6be712afdecd921a04a2f04ac1abef9863750e08eda","object":"response","created_at":1797025116,"completed_at":null,"status":"in_progress","incomplete_details":null,"model":"google/gemma-4-e4b","previous_response_id":null,"instructions":"Use tools when needed.","output":[],"error":null,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false,"description":"Read a file"}],"tool_choice":"auto","truncation":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"top_p":0.95,"presence_penalty":0,"frequency_penalty":1.1,"top_logprobs":0,"temperature":1,"reasoning":{"summary":null,"effort":null},"usage":null,"max_output_tokens":300,"max_tool_calls":null,"store":false,"background":false,"service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null},"sequence_number":1}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_s21oqixlmb7iddmo5hu4f","type":"reasoning","status":"in_progress","summary":[],"content":[]},"sequence_number":2}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""},"sequence_number":3}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"\n","sequence_number":4}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"The","sequence_number":5}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" user","sequence_number":6}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" wants","sequence_number":7}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" to","sequence_number":8}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" read","sequence_number":9}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" a","sequence_number":10}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" specific","sequence_number":11}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" file","sequence_number":12}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" named","sequence_number":13}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" \"","sequence_number":14}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"README","sequence_number":15}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":".","sequence_number":16}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"md","sequence_number":17}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"\".","sequence_number":18}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" I","sequence_number":19}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" need","sequence_number":20}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" to","sequence_number":21}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" use","sequence_number":22}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" the","sequence_number":23}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" `","sequence_number":24}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"read","sequence_number":25}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"_","sequence_number":26}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"file","sequence_number":27}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"`","sequence_number":28}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" tool","sequence_number":29}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" and","sequence_number":30}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" pass","sequence_number":31}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" `\"","sequence_number":32}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"README","sequence_number":33}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":".","sequence_number":34}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"md","sequence_number":35}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":"\"`","sequence_number":36}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" as","sequence_number":37}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" the","sequence_number":38}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" path","sequence_number":39}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":" argument","sequence_number":40}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"delta":".","sequence_number":41}
+
+event: response.reasoning_text.done
+data: {"type":"response.reasoning_text.done","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"text":"\nThe user wants to read a specific file named \"README.md\". I need to use the `read_file` tool and pass `\"README.md\"` as the path argument.","sequence_number":42}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","item_id":"rs_s21oqixlmb7iddmo5hu4f","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"\nThe user wants to read a specific file named \"README.md\". I need to use the `read_file` tool and pass `\"README.md\"` as the path argument."},"sequence_number":43}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_s21oqixlmb7iddmo5hu4f","type":"reasoning","status":"completed","summary":[],"content":[{"type":"reasoning_text","text":"\nThe user wants to read a specific file named \"README.md\". I need to use the `read_file` tool and pass `\"README.md\"` as the path argument."}]},"sequence_number":44}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_fxv0uceq71tdxu3lpeukwa","type":"function_call","status":"in_progress","arguments":"","call_id":"call_1391907204380001","name":"read_file"},"sequence_number":45}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"fc_fxv0uceq71tdxu3lpeukwa","output_index":1,"arguments":"{\"path\":\"README.md\"}","sequence_number":46}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"fc_fxv0uceq71tdxu3lpeukwa","type":"function_call","status":"completed","arguments":"{\"path\":\"README.md\"}","call_id":"call_1391907204380001","name":"read_file"},"sequence_number":47}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_6830c6be712afdecd921a04a2f04ac1abef9863750e08eda","object":"response","created_at":1797025116,"completed_at":1797025118,"status":"completed","incomplete_details":null,"model":"google/gemma-4-e4b","previous_response_id":null,"instructions":"Use tools when needed.","output":[{"id":"rs_s21oqixlmb7iddmo5hu4f","type":"reasoning","status":"completed","summary":[],"content":[{"type":"reasoning_text","text":"\nThe user wants to read a specific file named \"README.md\". I need to use the `read_file` tool and pass `\"README.md\"` as the path argument."}]},{"id":"fc_fxv0uceq71tdxu3lpeukwa","type":"function_call","status":"completed","arguments":"{\"path\":\"README.md\"}","call_id":"call_1391907204380001","name":"read_file"}],"error":null,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false,"description":"Read a file"}],"tool_choice":"auto","truncation":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"top_p":0.95,"presence_penalty":0,"frequency_penalty":1.1,"top_logprobs":0,"temperature":1,"reasoning":{"summary":null,"effort":null},"usage":{"input_tokens":67,"output_tokens":38,"total_tokens":105,"input_tokens_details":{"cached_tokens":66},"output_tokens_details":{"reasoning_tokens":38}},"max_output_tokens":300,"max_tool_calls":null,"store":false,"background":false,"service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null},"sequence_number":48}
+

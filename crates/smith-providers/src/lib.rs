@@ -1,25 +1,27 @@
 //! LLM provider adapters.
 //!
-//! Every provider turns a [`ChatRequest`] into a stream of [`StreamEvent`]s. Two wire formats cover everything in
-//! Phase 1: Anthropic Messages, and OpenAI Chat Completions — which also serves OpenAI itself, Gemini (its
-//! OpenAI-compatible endpoint) and local servers (Ollama, LM Studio, llama.cpp, vLLM). See ADR 0006.
+//! Every provider turns a [`ChatRequest`] into a stream of [`StreamEvent`]s. Three wire formats: Anthropic
+//! Messages; OpenAI Chat Completions, which also serves Gemini (its OpenAI-compatible endpoint) and local servers
+//! (Ollama, LM Studio, llama.cpp, vLLM); and OpenAI Responses (`api = "responses"`). See ADR 0006.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::BoxStream;
-use smith_config::{ProviderConfig, ProviderKind, Secret, SecretError, SecretRef};
+use smith_config::{ProviderConfig, ProviderKind, Secret, SecretError, SecretRef, WireApi};
 
 mod anthropic;
 mod http;
 pub mod mock;
 mod openai;
+mod responses;
 mod sse;
 mod text_tools;
 mod types;
 
 pub use anthropic::AnthropicProvider;
 pub use openai::{OpenAiFlavor, OpenAiProvider};
+pub use responses::ResponsesProvider;
 pub use sse::{SseEvent, SseParser};
 pub use text_tools::{TextTools, TextToolsMode, rejects_tools, to_text_request};
 pub use types::{
@@ -123,6 +125,15 @@ pub fn build_provider(
             key(true)?,
             http,
         )),
+        ProviderKind::Openai if config.api == Some(WireApi::Responses) => {
+            Arc::new(ResponsesProvider::new(
+                name,
+                base(Some(OPENAI_URL))?,
+                key(true)?,
+                OpenAiFlavor::OpenAi,
+                http,
+            ))
+        }
         ProviderKind::Openai => Arc::new(OpenAiProvider::new(
             name,
             base(Some(OPENAI_URL))?,
@@ -137,6 +148,15 @@ pub fn build_provider(
             OpenAiFlavor::Compatible,
             http,
         )),
+        ProviderKind::OpenaiCompatible if config.api == Some(WireApi::Responses) => {
+            Arc::new(ResponsesProvider::new(
+                name,
+                base(None)?,
+                key(false)?,
+                OpenAiFlavor::Compatible,
+                http,
+            ))
+        }
         ProviderKind::OpenaiCompatible => Arc::new(OpenAiProvider::new(
             name,
             base(None)?,

@@ -218,6 +218,7 @@ fn message_bytes(m: &Message) -> usize {
                     signature,
                 } => thinking.len() + signature.len(),
                 ContentBlock::RedactedThinking { data } => data.len(),
+                ContentBlock::Reasoning { item } => item.to_string().len(),
             })
             .sum::<usize>()
 }

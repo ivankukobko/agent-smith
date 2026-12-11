@@ -53,23 +53,11 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn stream(&self, request: ChatRequest) -> EventStream {
-        let mut headers = HeaderMap::new();
+        let mut headers = match bearer_headers(&self.name, self.api_key.as_ref()) {
+            Ok(headers) => headers,
+            Err(err) => return Box::pin(futures_util::stream::iter([Err(err)])),
+        };
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        if let Some(key) = &self.api_key {
-            match HeaderValue::from_str(&format!("Bearer {}", key.expose())) {
-                Ok(mut v) => {
-                    v.set_sensitive(true);
-                    headers.insert(AUTHORIZATION, v);
-                }
-                Err(_) => {
-                    let err = ProviderError::Config(format!(
-                        "providers.{}: API key is not a valid header value",
-                        self.name
-                    ));
-                    return Box::pin(futures_util::stream::iter([Err(err)]));
-                }
-            }
-        }
         let url = format!("{}/chat/completions", self.base_url);
         self.http.stream(
             url,
@@ -78,6 +66,24 @@ impl LlmProvider for OpenAiProvider {
             OpenAiDecoder::default(),
         )
     }
+}
+
+/// `Authorization: Bearer <key>`, when there is a key.
+pub(crate) fn bearer_headers(
+    provider: &str,
+    key: Option<&Secret>,
+) -> Result<HeaderMap, ProviderError> {
+    let mut headers = HeaderMap::new();
+    if let Some(key) = key {
+        let mut v = HeaderValue::from_str(&format!("Bearer {}", key.expose())).map_err(|_| {
+            ProviderError::Config(format!(
+                "providers.{provider}: API key is not a valid header value"
+            ))
+        })?;
+        v.set_sensitive(true);
+        headers.insert(AUTHORIZATION, v);
+    }
+    Ok(headers)
 }
 
 /// Builds the JSON body. Public within the crate for tests.

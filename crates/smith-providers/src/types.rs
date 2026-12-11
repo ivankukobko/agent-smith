@@ -42,6 +42,11 @@ pub enum ContentBlock {
     RedactedThinking {
         data: String,
     },
+    /// A Responses API reasoning item (OpenAI's encrypted, or a local server's plain text), sent back as it
+    /// came.
+    Reasoning {
+        item: serde_json::Value,
+    },
 }
 
 impl ContentBlock {
@@ -49,7 +54,9 @@ impl ContentBlock {
     pub fn is_thinking(&self) -> bool {
         matches!(
             self,
-            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+            ContentBlock::Thinking { .. }
+                | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::Reasoning { .. }
         )
     }
 }
