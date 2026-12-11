@@ -251,3 +251,46 @@ async fn protected_paths_in_commands_are_denied() {
         Decision::Deny
     );
 }
+
+#[tokio::test]
+async fn command_changes_are_checkpointed_and_undone() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join("src")).expect("mkdir");
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write");
+    fs::write(root.join("notes.txt"), "keep me\n").expect("write");
+    fs::write(root.join(".gitignore"), "target/\n").expect("write");
+    let root = dunce::canonicalize(&root).expect("canonical");
+    let store = smith_tools::CheckpointStore::new(&tmp.path().join("state"), &root);
+    let guard = PathGuard::new(&PathRules::default(), None).expect("guard");
+    let ws = Arc::new(
+        Workspace::open(&root, guard)
+            .expect("workspace")
+            .with_checkpoints(store.clone()),
+    );
+    ws.begin_checkpoint("format and clean up");
+    let out = Shell::detect(None)
+        .call(
+            ws.clone(),
+            json!({"command": "echo 'fn main() { }' > src/main.rs; rm notes.txt; echo new > added.txt; \
+                    mkdir -p target && echo build > target/out"}),
+        )
+        .await
+        .expect("shell");
+    assert!(!out.contains("agent-smith:"), "{out}");
+    let undone = store.undo_latest(&ws).expect("undo").expect("a checkpoint");
+    assert_eq!(undone.label, "format and clean up");
+    assert_eq!(
+        fs::read_to_string(root.join("src/main.rs")).expect("read"),
+        "fn main() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("notes.txt")).expect("read"),
+        "keep me\n"
+    );
+    assert!(!root.join("added.txt").exists());
+    assert!(
+        root.join("target/out").exists(),
+        "ignored files are not checkpointed"
+    );
+}

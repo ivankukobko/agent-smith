@@ -16,6 +16,7 @@ mod checkpoint;
 mod diff;
 mod edit;
 mod editor;
+mod file_cache;
 mod read;
 mod redact;
 mod search;
@@ -29,6 +30,7 @@ pub use checkpoint::{Checkpoint, CheckpointStore, Entry, Manifest, Undone, works
 pub use diff::unified_diff;
 pub use edit::{EditFile, WriteFile};
 pub use editor::{Editor, TerminalCommand, TerminalOutput};
+pub use file_cache::Before;
 pub use read::ReadFile;
 pub use redact::Redactor;
 pub use search::{GlobTool, GrepTool};

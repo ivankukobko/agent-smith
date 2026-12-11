@@ -14,6 +14,7 @@ use smith_policy::PathGuard;
 use crate::ToolError;
 use crate::checkpoint::{CheckpointStore, Recorder};
 use crate::editor::Editor;
+use crate::file_cache::{Before, FileCache};
 
 /// Files larger than this are refused by `read_file` and skipped by `grep`.
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -31,6 +32,8 @@ pub struct Workspace {
     seen: Mutex<HashMap<PathBuf, u64>>,
     checkpoints: Option<CheckpointStore>,
     recorder: Mutex<Option<Recorder>>,
+    /// Contents of the workspace's files, so a command's changes can be checkpointed (shared by siblings).
+    file_cache: Arc<Mutex<Option<FileCache>>>,
     /// The editor doing file and terminal I/O for the agent, and the runtime its requests run on.
     editor: Option<(Arc<dyn Editor>, tokio::runtime::Handle)>,
 }
@@ -46,6 +49,7 @@ impl Workspace {
             seen: Mutex::new(HashMap::new()),
             checkpoints: None,
             recorder: Mutex::new(None),
+            file_cache: Arc::default(),
             editor: None,
         })
     }
@@ -60,6 +64,7 @@ impl Workspace {
             seen: Mutex::new(HashMap::new()),
             checkpoints: self.checkpoints.clone(),
             recorder: Mutex::new(None),
+            file_cache: self.file_cache.clone(),
             editor: self.editor.clone(),
         })
     }
@@ -109,6 +114,62 @@ impl Workspace {
     }
 
     /// Canonical absolute root.
+    /// Before a command: brings the cache of file contents up to date, so [`Workspace::after_command`] can
+    /// checkpoint what the command changes. `None` when nothing is being checkpointed (no store, or no prompt
+    /// started one) or the workspace has too many files.
+    pub fn before_command(&self) -> Option<Before> {
+        let store = self.checkpoints.as_ref()?;
+        lock(&self.recorder).as_ref()?;
+        let files = self.walk_files(&self.root);
+        let mut cache = lock(&self.file_cache);
+        let cache = cache.get_or_insert_with(|| FileCache::new(store.dir().join("files")));
+        cache.before(&self.root, &files).ok().flatten()
+    }
+
+    /// After a command: saves the original of every file it changed, removed or created in the prompt's
+    /// checkpoint. Returns notes for the command's output about what couldn't be saved.
+    pub fn after_command(&self, before: &Before) -> Vec<String> {
+        let files = self.walk_files(&self.root);
+        let changes = match lock(&self.file_cache).as_ref() {
+            Some(cache) => cache.changes(&self.root, before, &files),
+            None => return Vec::new(),
+        };
+        let mut recorder = lock(&self.recorder);
+        let Some(recorder) = recorder.as_mut() else {
+            return Vec::new();
+        };
+        let mut lost = Vec::new();
+        let mut failed = None;
+        for (rel, original) in &changes.changed {
+            match original {
+                Some(bytes) => {
+                    if let Err(e) = recorder.record(rel, Some(bytes)) {
+                        failed = Some(e);
+                    }
+                }
+                None => lost.push(Self::display(rel)),
+            }
+        }
+        for rel in &changes.created {
+            if let Err(e) = recorder.record(rel, None) {
+                failed = Some(e);
+            }
+        }
+        let mut notes = Vec::new();
+        if !lost.is_empty() {
+            notes.push(format!(
+                "undo can't restore {} (too big to keep a copy of)",
+                lost.join(", ")
+            ));
+        }
+        if let Some(e) = failed {
+            notes.push(format!(
+                "some of the command's changes have no checkpoint: {e}"
+            ));
+        }
+        notes
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

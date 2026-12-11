@@ -216,12 +216,14 @@ In an editor, "Always allow" covers the program and its subcommand for the sessi
 `cargo`), and is not offered for lines that can't be checked, that matched an `ask` rule, that write a file
 through a redirect, that run `rm`, `mv`, `cp`, `ln`, `chmod`, `tee` and the like, or whose program comes with
 options instead of a subcommand (`git --no-pager log`; simple read-only tools such as `ls -la` excepted). For
-web pages it covers the one host. Changes made by
-commands are not in checkpoints; only edits made with the edit tools can be undone.
+web pages it covers the one host.
 
 Before the first change in each prompt, the original of every file it touches is saved to a checkpoint in
 `~/.local/state/agent-smith/checkpoints/` (`$XDG_STATE_HOME` or `$AGENT_SMITH_STATE_DIR` if set). Undo restores
-those originals and deletes files the agent created; edits you made to those files afterwards are overwritten.
+those originals and deletes files the agent created; edits you made to those files afterwards are overwritten. Commands are covered too: before each one smith notes the state of the
+workspace's files and keeps a private copy of their contents, and afterwards checkpoints every file the command
+changed, removed or created. Left out: `.gitignore`d files (build output), `.git`, `read_deny` paths such as
+`.env`, and the content of files over 8 MiB (the command's output says when one can't be restored).
 
 ## Terminal UI
 

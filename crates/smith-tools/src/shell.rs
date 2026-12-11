@@ -232,13 +232,30 @@ impl Tool for Shell {
                 None => (program, argv.to_vec()),
             };
             let guard = sandbox.as_ref().and_then(|sb| sb.guard());
+            // Stat'ing (and on the first command, reading) the workspace is blocking work.
+            let before = {
+                let ws = ws.clone();
+                tokio::task::spawn_blocking(move || ws.before_command())
+                    .await
+                    .ok()
+                    .flatten()
+            };
             let result = match ws.editor().filter(|e| e.runs() && cfg!(unix)) {
                 Some(editor) => {
                     run_in_editor(editor.as_ref(), &program, &argv, &dir, timeout).await
                 }
                 None => run(&program, &argv, &dir, timeout).await,
             };
-            let notes = guard.map(|g| g.restore()).unwrap_or_default();
+            // Protected paths first, so a hook the command planted (and smith removed) isn't checkpointed.
+            let mut notes = guard.map(|g| g.restore()).unwrap_or_default();
+            if let Some(before) = before {
+                let ws = ws.clone();
+                notes.extend(
+                    tokio::task::spawn_blocking(move || ws.after_command(&before))
+                        .await
+                        .unwrap_or_default(),
+                );
+            }
             if notes.is_empty() {
                 return result;
             }

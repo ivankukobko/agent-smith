@@ -44,7 +44,7 @@ allowed the domain, network-capable MCP servers are behind policy, and secrets a
 | Environment allowlist for commands (`PATH`, `HOME`, locale, toolchain and proxy variables; never provider keys or tokens); closed stdin; process group killed on exit, timeout and cancellation | Keys leaking via `env`; commands waiting for input; background processes outliving the call | all OSes (process groups: Unix; Windows: `taskkill /T`) |
 | Command lines parsed into simple commands; opaque lines (`$(…)`, subshells, here-documents, `sh -c`, `xargs`, `env`, `find -exec`, `git -c`) always ask; redirect targets and file arguments checked against path rules | Auto-approving a line whose real effect can't be seen; `cat .env`, `> .git/hooks/x` | all OSes |
 | Capability-based file access (`cap-std` / `openat2 RESOLVE_BENEATH`) for built-in tools; `read_deny` checked on the path as given and after resolving symlinks; only regular files are read | `..`, symlink, junction and TOCTOU escapes; `notes.txt -> .env`; FIFOs that block | all OSes |
-| Workspace checkpoints: the original of every file an edit tool changes is saved per prompt, outside the workspace; `smith undo` restores them | Damage inside the workspace by the edit tools (shell commands are not checkpointed yet) | all OSes |
+| Workspace checkpoints: the original of every file an edit tool or a command changes, removes or creates is saved per prompt, outside the workspace (for commands: files not ignored by `.gitignore`, not `read_deny`, up to 8 MiB each, from a private cache of file contents taken before each command); `smith undo`, `/undo` and `/rewind` restore them | Damage inside the workspace by the agent | all OSes |
 | Edit tools: `write_deny` (default `.git`, `.agent-smith` and everything in `read_deny`) checked on the path and on where symlinks lead; no change to a file the agent hasn't read or that changed since; atomic replace keeping permissions | Planting git hooks or `core.fsmonitor`, editing its own config, clobbering the user's concurrent edits | all OSes |
 | Resource limits (`[sandbox.limits]`): process count over the user's current one (default +4096), file size (4 GiB), opt-in memory and CPU time per process; set by the sandbox helper with `setrlimit` before the command starts, so it can't raise them. Timeouts, process-tree kill | Fork bombs, runaway processes, disk-filling files, hangs | Linux, macOS (memory: Linux only); container backend: `--pids-limit` |
 | Session limits (turns, tool calls, tokens, cost, time), stuck detection | Runaway spend, loops | all OSes |
@@ -131,7 +131,8 @@ the sandbox; on Windows v1 it does not.
 - Seatbelt (`sandbox-exec`) is deprecated by Apple, though still functional and widely used.
 - A trusted workspace's config is fully trusted.
 - Inside the sandbox, commands still run the project's own code (`cargo test` runs build scripts and tests)
-  with full access to the workspace: they can change any file there (not checkpointed), and on Linux read
+  with full access to the workspace: they can change any file there (checkpointed, except `.gitignore`d files such as
+  build output and files over 8 MiB), and on Linux read
   `.env` (redaction hides recognizable keys, not every secret). On Linux `.git/hooks` and `.git/config` are put
   back after each command, but a background process started with `setsid` can write them later, and a planted
   hook runs outside the sandbox when *you* run git. Review `git status` after letting an agent run commands in an
