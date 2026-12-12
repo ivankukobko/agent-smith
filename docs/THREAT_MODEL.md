@@ -66,6 +66,7 @@ allowed the domain, network-capable MCP servers are behind policy, and secrets a
 | Best-effort secret redaction of every tool result (built-in, MCP, subagent, hook) before the model, the audit log or a frontend sees it: known token formats (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Google, Stripe, Hugging Face, npm, PyPI, JWTs, private-key blocks) and the values of smith's own secret-looking environment variables; `policy.redact_secrets` (on; an untrusted project can only turn it on) | Accidental secret exposure to the model/provider, e.g. `cat .env` where the sandbox can't deny it (Linux) | all OSes |
 | Audit log of every tool call: input (long strings as length + hash), decision, reason, approval, outcome; `0600`, appended per line; no decision record, no call | Undetected misuse; not knowing what an agent did | all OSes |
 | cargo-deny / cargo-audit / pinned toolchain / signed, attested releases | Supply chain | build |
+| `smith update` installs only over a binary the release installer put there; the archive must match the release's SHA-256 (which only catches damage: it comes from the same release) and, when `gh` is installed, its GitHub build attestation, checked before anything is unpacked; the new binary must report the expected version before it's renamed into place | A tampered or broken release download replacing smith | all OSes (attestation needs `gh`) |
 
 ## Guarantees by platform
 

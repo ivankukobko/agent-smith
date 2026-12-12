@@ -42,4 +42,10 @@ Each of these needs an account or a secret only the maintainer has.
   (`ssldotcom-windows-sign`).
 - **Homebrew.** Add `"homebrew"` to `installers`, set `tap = "ivankukobko/homebrew-tap"` and
   `publish-jobs = ["homebrew"]`, create that repository, and add a `HOMEBREW_TAP_TOKEN` secret that can push to it.
-- **Other channels** (Scoop/winget, `cargo binstall`, AUR, Nix) and a self-updater (`install-updater = true`).
+- **Other channels** (Scoop/winget, `cargo binstall`, AUR, Nix).
+
+`smith update` (`crates/smith-cli/src/update.rs`) relies on the release layout above: the archive
+`smith-cli-<target>.<tar.xz|zip>`, its `.sha256`, the attestation, and the installer's receipt
+(`~/.config/smith-cli/smith-cli-receipt.json`, `%LOCALAPPDATA%\smith-cli\` on Windows). Changing archive
+names or targets in `dist-workspace.toml` means changing it too. dist's own updater (`install-updater`) stays
+off: it reruns the installer, which doesn't check attestations.

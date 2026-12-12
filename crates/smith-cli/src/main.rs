@@ -16,6 +16,7 @@ mod gitdiff;
 mod models;
 mod setup;
 mod tui;
+mod update;
 mod worktree;
 
 #[derive(Debug, Parser)]
@@ -95,6 +96,21 @@ enum Command {
         keep: bool,
         /// Only these tasks.
         tasks: Vec<String>,
+    },
+    /// Replace this smith with the latest release (when the release installer put it here).
+    ///
+    /// The download is checked against the release's SHA-256 and, when the GitHub CLI (gh) is installed, its
+    /// GitHub build attestation.
+    Update {
+        /// Only say whether there is a newer release.
+        #[arg(long)]
+        check: bool,
+        /// Install this version (say, 0.5.0) instead of the latest.
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Install even though gh can't check the build attestation.
+        #[arg(long)]
+        skip_attestation: bool,
     },
     /// Serve the Agent Client Protocol (v1) on stdio, for editors such as Zed and Neovim.
     ///
@@ -212,6 +228,18 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
+    if let Some(Command::Update {
+        check,
+        version,
+        skip_attestation,
+    }) = cli.command
+    {
+        return update::run(update::Args {
+            check,
+            version,
+            skip_attestation,
+        });
+    }
     let cwd = match cli.cwd {
         Some(dir) => dir,
         None => std::env::current_dir().context("cannot determine current directory")?,
@@ -297,7 +325,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Undo { list }) => undo(&mut out, &opts, list)?,
         Some(Command::Audit { lines, json }) => audit(&mut out, &opts, lines, json)?,
         Some(Command::Sandbox { command }) => return sandbox(&mut out, &opts, command),
-        Some(Command::Exec { .. } | Command::Acp | Command::Eval { .. }) => {
+        Some(
+            Command::Exec { .. } | Command::Acp | Command::Eval { .. } | Command::Update { .. },
+        ) => {
             unreachable!("handled above")
         }
         Some(Command::Doctor { offline }) => return doctor::doctor(&mut out, &opts, offline),

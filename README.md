@@ -45,6 +45,12 @@ archive from the [releases page](https://github.com/ivankukobko/agent-smith/rele
 `PATH`. The macOS binaries aren't notarized yet: the installer's download isn't quarantined, but one downloaded
 in a browser is, and needs `xattr -d com.apple.quarantine smith` before macOS will run it.
 
+To update, run `smith update` (`--check` only looks; `--version 0.5.0` installs that release instead). It
+replaces the binary the installer put in place, after checking the download against the release's SHA-256 and,
+if the GitHub CLI is installed and signed in, its build attestation (a failed check installs nothing;
+`--skip-attestation` skips it). A `smith` you built or installed some other way is left alone. Running sessions
+and editors keep the old version until they start `smith` again.
+
 `smith doctor` then checks the setup: config, the model and each provider's key (it contacts them; `--offline`
 doesn't), the sandbox, MCP server commands and the workspace, with what to do about each problem.
 
