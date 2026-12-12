@@ -398,7 +398,7 @@ mod tests {
         );
         assert!(
             a.path
-                .starts_with(state.path().canonicalize().expect("canon"))
+                .starts_with(dunce::canonicalize(state.path()).expect("canon"))
         );
         assert!(a.path.join("a.txt").is_file());
         let mut listed: Vec<String> = list(repo.path(), state.path())
