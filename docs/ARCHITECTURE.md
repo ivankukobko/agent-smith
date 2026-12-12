@@ -204,7 +204,13 @@ Rules that hold the shape together:
      share an edit lock: a prompt takes it before its first Edit / Execute / External call and holds it to the
      end, so changes take turns; a waiting chat gets a notice. In the TUI each chat has its own `App`, worker
      and approval queue, tagged into one event loop; `Host::fork` gives each its own model, mode and saved
-     conversation. Per-chat git worktrees (parallel edits) can come later.
+     conversation. Since: a chat can work in its own git worktree (`/worktree new`), for parallel edits:
+     `smith-cli/src/worktree.rs` adds it under `<state>/worktrees/<repo>-<hash>/<name>` on branch
+     `smith/<name>`, and `Host::worktree_chat` builds a whole new session there (`build_session` with the
+     worktree as the working directory: its own policy, sandbox, edit lock, checkpoints and audit log), then
+     moves it to the opening chat's model and mode. The agent can't commit (the main `.git` is outside the
+     sandbox); `/worktree commit` and `/worktree remove` run git as the user, through the git directory recorded
+     when the worktree was made rather than the worktree's `.git` file, with hooks and fsmonitor off.
   7. *(done)* Smaller wins. `@file` completion (fuzzy, over `Workspace::walk_files` minus `read_deny`) and
      attachment, which marks the file as read; `!command` runs in the user's shell (`Session::add_context`
      hands the output to the next prompt); queued prompts; Ctrl+O for a call's whole output; a context gauge
@@ -281,7 +287,7 @@ Rules that hold the shape together:
   *(done)* `smith eval`: tasks in `evals/` (`task.toml` + `files/`), each run in a fresh temporary git
   repository and judged by a check command run in the sandbox.
   Open: a native Windows sandbox (AppContainer) or a WSL backend; a VS Code extension of its own; signing and
-  notarizing releases (needs the maintainer's accounts); per-chat git worktrees for parallel edits.
+  notarizing releases (needs the maintainer's accounts).
 
 ## Limits
 

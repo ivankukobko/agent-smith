@@ -177,6 +177,10 @@ pub enum Action {
     },
     /// Open a new chat on the same workspace (with this name, if given) and switch to it.
     NewChat(Option<String>),
+    /// Open a new chat in a new git worktree (named after this, if given) and switch to it.
+    NewWorktreeChat(Option<String>),
+    /// `/worktree` in this chat.
+    Worktree(WorktreeCommand),
     /// Switch to the chat at this index.
     SelectChat(usize),
     /// Switch to the next chat (`true`) or the previous one.
@@ -185,6 +189,17 @@ pub enum Action {
     CloseChat,
     /// Show or hide the side panel.
     TogglePanel,
+}
+
+/// What `/worktree` asks of the chat it's typed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeCommand {
+    /// Where the chat works, and its changes; or smith's worktrees of the repository.
+    Status,
+    /// Commit everything in the chat's worktree to its branch, with this message (empty: a default one).
+    Commit(String),
+    /// Delete the chat's worktree and close the chat; with `force`, even with uncommitted changes.
+    Remove { force: bool },
 }
 
 /// An approval waiting for the user.
@@ -294,7 +309,8 @@ Enter while a prompt runs queues the next one · @path attaches a file (Tab comp
 in your shell and shows the model its output\n\
 /mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /goal <goal> [--until \"<command>\"] keeps working until it's met · /compact [what to keep] replaces the conversation with a summary · /reload [tokens] loads the model again in LM Studio with that context (default: context_window) · /new (or /clear) starts \
 a new conversation · /resume picks up a saved one\n\
-Ctrl+N opens another chat on this workspace · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
+Ctrl+N opens another chat on this workspace · /worktree new [name] opens one in its own git worktree, to edit \
+alongside this one · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
 · /help · /quit";
 
 impl App {
@@ -768,6 +784,7 @@ impl App {
                 "diff" => Action::Diff,
                 "panel" => Action::TogglePanel,
                 "chat" => self.chat_command(arg),
+                "worktree" => self.worktree_command(arg),
                 "model" if arg.is_empty() => Action::Models,
                 "model" => Action::SwitchModel {
                     id: arg.to_owned(),
@@ -1058,6 +1075,31 @@ impl App {
                     Action::None
                 }
             },
+        }
+    }
+
+    /// `/worktree`: where this chat works; `new [name]`; `commit [message]`; `remove [--force]`.
+    fn worktree_command(&mut self, arg: &str) -> Action {
+        let (word, rest) = arg.split_once(' ').unwrap_or((arg, ""));
+        let rest = rest.trim();
+        match word {
+            "" => Action::Worktree(WorktreeCommand::Status),
+            "new" => {
+                Action::NewWorktreeChat(Some(rest).filter(|r| !r.is_empty()).map(str::to_owned))
+            }
+            "commit" => Action::Worktree(WorktreeCommand::Commit(rest.to_owned())),
+            "remove" if rest.is_empty() || rest == "--force" => {
+                Action::Worktree(WorktreeCommand::Remove {
+                    force: rest == "--force",
+                })
+            }
+            _ => {
+                self.entries.push(Entry::Error(
+                    "/worktree · /worktree new [name] · /worktree commit [message] · /worktree remove [--force]"
+                        .into(),
+                ));
+                Action::None
+            }
         }
     }
 
@@ -1999,11 +2041,34 @@ mod tests {
         );
         assert_eq!(command("/chat 2"), Action::SelectChat(1));
         assert_eq!(command("/chat close"), Action::CloseChat);
+        assert_eq!(
+            command("/worktree new Fix parser"),
+            Action::NewWorktreeChat(Some("Fix parser".into()))
+        );
+        assert_eq!(command("/worktree new"), Action::NewWorktreeChat(None));
+        assert_eq!(
+            command("/worktree"),
+            Action::Worktree(WorktreeCommand::Status)
+        );
+        assert_eq!(
+            command("/worktree commit fix the parser"),
+            Action::Worktree(WorktreeCommand::Commit("fix the parser".into()))
+        );
+        assert_eq!(
+            command("/worktree remove --force"),
+            Action::Worktree(WorktreeCommand::Remove { force: true })
+        );
         assert_eq!(command("/chat 3"), Action::None);
         assert_eq!(command("/chat"), Action::None);
         assert!(
             matches!(&app.entries[..], [Entry::Error(e), Entry::Notice(list)]
             if e.contains("no chat \"3\"") && list.contains("1 ") && list.contains("(this one)"))
+        );
+        app.input = "/worktree delete".into();
+        app.cursor = app.input.chars().count();
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("/worktree new [name]"))
         );
     }
 

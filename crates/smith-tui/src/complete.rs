@@ -60,6 +60,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "chat",
         "list chats · /chat new [name] · /chat <n> · /chat close",
     ),
+    (
+        "worktree",
+        "a chat in its own git worktree · /worktree new [name] · /worktree commit [message] · /worktree remove",
+    ),
     ("panel", "show or hide the side panel (F2)"),
     ("help", "keys and commands"),
     ("quit", "leave smith"),

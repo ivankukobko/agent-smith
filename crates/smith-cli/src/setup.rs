@@ -120,6 +120,9 @@ pub(crate) fn build_session(
             smith_core::SessionStore::new(&state, workspace.root(), config.sessions.keep)
         }),
         conversation: std::sync::Mutex::new(crate::models::new_conversation()),
+        load: opts.clone(),
+        root: workspace.root().to_path_buf(),
+        worktree: state_dir().and_then(|state| crate::worktree::detect(workspace.root(), &state)),
     });
 
     let audit = state_dir().map(|state| Arc::new(AuditLog::new(&state, workspace.root())));

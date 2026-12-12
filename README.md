@@ -438,6 +438,22 @@ first prompt to edit a file or run a command holds the workspace until it finish
 waits for it (and says so). `/chat` lists the chats, `/chat close` closes this one. `/undo` reverts the latest
 prompt's changes, from whichever chat made them.
 
+**Chats in their own worktree.** To have two chats change files at the same time, `/worktree new [name]` opens a
+chat in a new git worktree: a separate checkout of the repository, on a new branch `smith/<name>` from the
+current commit (uncommitted changes in your checkout aren't in it), kept under the state directory
+(`~/.local/state/agent-smith/worktrees/`). That chat has its own sandbox, checkpoints and audit log, and never
+waits for the others. Its agent can't commit (the repository's `.git` is outside its sandbox); you do:
+
+- `/worktree` shows where the chat works and what it changed (in the main checkout: smith's worktrees of the
+  repository);
+- `/worktree commit [message]` commits everything in the worktree to its branch; merge it from your checkout
+  (`git merge smith/<name>`) when you're happy with it;
+- `/worktree remove` deletes the worktree and closes the chat, keeping the branch (`--force` even with
+  uncommitted changes).
+
+Quitting smith leaves worktrees as they are: `cd` into one and run `smith --continue` to carry on there. A
+trusted project config is trusted in its worktrees too, as long as it's the same file.
+
 **Saved conversations.** Each conversation is saved after every prompt, under the state directory
 (`~/.local/state/agent-smith/sessions/`, one folder per workspace). `/resume` lists this workspace's, newest
 first (editor chats over ACP too); `smith --continue` (`-c`) starts with the latest and `smith --resume <id>` with a given one. Resuming

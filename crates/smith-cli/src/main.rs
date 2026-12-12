@@ -16,6 +16,7 @@ mod gitdiff;
 mod models;
 mod setup;
 mod tui;
+mod worktree;
 
 #[derive(Debug, Parser)]
 #[command(

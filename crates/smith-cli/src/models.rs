@@ -708,7 +708,18 @@ pub(crate) struct Switcher {
     pub sessions: Option<SessionStore>,
     /// The conversation being saved to: its id and when it started.
     pub conversation: Mutex<(String, u64)>,
+    /// What the session was loaded from, to load it again in a worktree.
+    pub load: smith_config::LoadOptions,
+    /// The session's workspace root.
+    pub root: PathBuf,
+    /// The git worktree the session works in, when it is one of smith's.
+    pub worktree: Option<crate::worktree::Worktree>,
 }
+
+/// Told to the model in a worktree chat.
+const WORKTREE_NOTE: &str = "\n\nThis workspace is a git worktree of its own, on a branch for this conversation; \
+other conversations work in the main checkout. You can't commit here (the repository's .git is outside your \
+sandbox): leave the changes uncommitted, and the user commits them.";
 
 /// A new conversation's id and start time.
 pub(crate) fn new_conversation() -> (String, u64) {
@@ -720,6 +731,26 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Switcher {
+    /// The same settings, for another chat: its own mode, model and conversation from here on.
+    fn copy(&self) -> Self {
+        Self {
+            config: Mutex::new(lock(&self.config).clone()),
+            env: self.env.clone(),
+            user_file: self.user_file.clone(),
+            mode: Mutex::new(*lock(&self.mode)),
+            model: Mutex::new(lock(&self.model).clone()),
+            tool_names: self.tool_names.clone(),
+            sandbox_note: self.sandbox_note.clone(),
+            sandbox: self.sandbox.clone(),
+            found: self.found.clone(),
+            sessions: self.sessions.clone(),
+            conversation: Mutex::new(new_conversation()),
+            load: self.load.clone(),
+            root: self.root.clone(),
+            worktree: self.worktree.clone(),
+        }
+    }
+
     fn found(&self, id: &str) -> Option<Found> {
         lock(&self.found).iter().find(|f| f.id == id).cloned()
     }
@@ -869,19 +900,82 @@ impl smith_tui::Host for Switcher {
     }
 
     fn fork(&self) -> Option<Arc<dyn smith_tui::Host>> {
-        Some(Arc::new(Self {
-            config: Mutex::new(lock(&self.config).clone()),
-            env: self.env.clone(),
-            user_file: self.user_file.clone(),
-            mode: Mutex::new(*lock(&self.mode)),
-            model: Mutex::new(lock(&self.model).clone()),
-            tool_names: self.tool_names.clone(),
-            sandbox_note: self.sandbox_note.clone(),
-            sandbox: self.sandbox.clone(),
-            found: self.found.clone(),
-            sessions: self.sessions.clone(),
-            conversation: Mutex::new(new_conversation()),
-        }))
+        Some(Arc::new(self.copy()))
+    }
+
+    fn worktree_chat(
+        &self,
+        name: Option<String>,
+        approver: Arc<dyn smith_core::Approver>,
+    ) -> BoxFuture<'static, Result<Box<smith_tui::NewChat>, String>> {
+        let load = self.load.clone();
+        // From a worktree chat, another worktree of the same repository.
+        let from = match &self.worktree {
+            Some(w) => w
+                .main
+                .join(w.workspace.strip_prefix(&w.path).unwrap_or(Path::new(""))),
+            None => self.root.clone(),
+        };
+        let config = lock(&self.config).clone();
+        let found = lock(&self.found).clone();
+        let model = lock(&self.model).clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                open_worktree_chat(&load, &from, name, approver, config, found, &model)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn worktree(
+        &self,
+        command: smith_tui::WorktreeCommand,
+    ) -> BoxFuture<'static, Result<(String, bool), String>> {
+        use smith_tui::WorktreeCommand;
+        let (worktree, root) = (self.worktree.clone(), self.root.clone());
+        let user_dir = self.load.user_dir.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || match (command, worktree) {
+                (WorktreeCommand::Status, Some(w)) => Ok((w.describe(), false)),
+                (WorktreeCommand::Status, None) => {
+                    let listed = crate::setup::state_dir()
+                        .map(|state| crate::worktree::list(&root, &state))
+                        .unwrap_or_default();
+                    let list: Vec<String> = listed
+                        .iter()
+                        .map(|(path, branch)| format!("  {branch}  {}", path.display()))
+                        .collect();
+                    let have = if list.is_empty() {
+                        "smith has no worktrees of this repository".to_owned()
+                    } else {
+                        format!(
+                            "smith's worktrees of this repository (cd there and run smith to continue in one):\n{}",
+                            list.join("\n")
+                        )
+                    };
+                    Ok((
+                        format!(
+                            "this chat works in the main checkout; /worktree new [name] opens a chat in a new worktree\n{have}"
+                        ),
+                        false,
+                    ))
+                }
+                (WorktreeCommand::Commit(message), Some(w)) => {
+                    w.commit(&message).map(|t| (t, false))
+                }
+                (WorktreeCommand::Remove { force }, Some(w)) => {
+                    let text = w.remove(force)?;
+                    crate::worktree::drop_trust(user_dir.as_deref(), &w);
+                    Ok((text, true))
+                }
+                (_, None) => Err(
+                    "this chat isn't in a worktree: /worktree new [name] opens one".to_owned(),
+                ),
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
     }
 
     fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
@@ -918,6 +1012,62 @@ pub(crate) fn save_default(path: &Path, found: &Found) -> Result<()> {
     let text = with_default_model(&existing, found)?;
     smith_config::validate_user_layer(&text).context("the result wouldn't be a valid config")?;
     write_config(path, &text)
+}
+
+/// Makes a worktree of the repository `from` is in and a session there, on the model the opening chat uses
+/// (`config` and `found` are its, with providers it found along the way).
+fn open_worktree_chat(
+    load: &smith_config::LoadOptions,
+    from: &Path,
+    name: Option<String>,
+    approver: Arc<dyn smith_core::Approver>,
+    config: Config,
+    found: Vec<Found>,
+    model: &str,
+) -> Result<Box<smith_tui::NewChat>, String> {
+    let state = crate::setup::state_dir()
+        .ok_or("no state directory for worktrees (set HOME or AGENT_SMITH_STATE_DIR)")?;
+    let worktree = crate::worktree::create(from, &state, name.as_deref())?;
+    crate::worktree::carry_trust(load.user_dir.as_deref(), from, &worktree.workspace);
+    let mut opts = load.clone();
+    opts.cwd = worktree.workspace.clone();
+    let built = match crate::setup::build_session(&opts, approver, None, Vec::new()) {
+        Ok(built) => built,
+        Err(e) => {
+            let _ = worktree.remove(true);
+            crate::worktree::drop_trust(load.user_dir.as_deref(), &worktree);
+            return Err(format!("can't start a chat in the worktree: {e:#}"));
+        }
+    };
+    let crate::setup::Built {
+        mut session,
+        models,
+        notices,
+        ..
+    } = built;
+    let mut host = models.copy();
+    *lock(&host.config) = config;
+    host.found = Arc::new(Mutex::new(found));
+    host.sandbox_note = Some(host.sandbox_note.unwrap_or_default() + WORKTREE_NOTE);
+    host.worktree = Some(worktree.clone());
+    let mut told = vec![format!(
+        "a new chat in its own git worktree, on branch {}: {}\nit starts from the last commit (uncommitted changes in \
+         the main checkout aren't in it); /worktree shows its changes, /worktree commit commits them",
+        worktree.branch,
+        worktree.path.display()
+    )];
+    if *lock(&host.model) != model
+        && let Err(e) = smith_tui::Host::switch_model(&host, model, &mut session)
+    {
+        told.push(format!("still on {}: {e}", lock(&host.model)));
+    }
+    told.extend(notices);
+    Ok(Box::new(smith_tui::NewChat {
+        session,
+        host: Some(Arc::new(host)),
+        name: Some(worktree.name),
+        notices: told,
+    }))
 }
 
 #[cfg(test)]

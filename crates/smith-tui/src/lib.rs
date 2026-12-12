@@ -31,7 +31,7 @@ use smith_core::{
 use smith_providers::{ContentBlock, Role};
 use tokio::sync::{mpsc, oneshot};
 
-pub use app::{App, Entry, Mode, Status, ToolState};
+pub use app::{App, Entry, Mode, Status, ToolState, WorktreeCommand};
 pub use panel::{LoadedModel, Server};
 pub use picker::{Choice, Picked, Picker};
 pub use viewer::{LineKind, Viewer};
@@ -73,6 +73,25 @@ pub trait Host: Send + Sync {
     /// `None` leaves the new chat without one (no model switching, modes, diffs or saving).
     fn fork(&self) -> Option<Arc<dyn Host>> {
         None
+    }
+    /// A new chat in a new git worktree of the workspace's repository (named after `name`, if given), with
+    /// its own session (asking `approver`) and host.
+    fn worktree_chat(
+        &self,
+        name: Option<String>,
+        approver: Arc<dyn Approver>,
+    ) -> BoxFuture<'static, Result<Box<NewChat>, String>> {
+        let _ = (name, approver);
+        Box::pin(async { Err("worktrees aren't available here".into()) })
+    }
+    /// `/worktree` in this chat: what to tell the user, and whether the chat's worktree is gone (so the chat
+    /// closes).
+    fn worktree(
+        &self,
+        command: WorktreeCommand,
+    ) -> BoxFuture<'static, Result<(String, bool), String>> {
+        let _ = command;
+        Box::pin(async { Err("worktrees aren't available here".into()) })
     }
     /// Loads the current model again on its local server (LM Studio) with a `tokens` context, or the
     /// configured one; returns the context it's loaded with and what to tell the user.
@@ -387,6 +406,7 @@ enum Job {
         save: bool,
     },
     SetEffort(Option<smith_config::Effort>),
+    Worktree(WorktreeCommand),
     SetMode {
         mode: Mode,
         previous: Mode,
@@ -412,8 +432,32 @@ enum Job {
     ListFiles,
 }
 
-/// A new chat's session and host.
-type Forked = (Session, Option<Arc<dyn Host>>);
+/// A new chat: its session and host, and what to call it and tell the user (a chat on the same workspace when
+/// empty).
+pub struct NewChat {
+    pub session: Session,
+    pub host: Option<Arc<dyn Host>>,
+    pub name: Option<String>,
+    pub notices: Vec<String>,
+}
+
+impl std::fmt::Debug for NewChat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewChat")
+            .field("root", &self.session.workspace().root())
+            .field("name", &self.name)
+            .field("notices", &self.notices)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A chat being opened from another, until its session arrives.
+struct Forking {
+    approvals: Approvals,
+    name: Option<String>,
+    /// Put the new chat in the mode its parent is in once it starts.
+    sync_mode: bool,
+}
 
 /// What that task reports back.
 enum Report {
@@ -447,8 +491,10 @@ enum Report {
     ShellDone,
     /// The workspace's files, for `@` completion.
     Files(Vec<String>),
-    /// The new chat's session and host, or why there isn't one.
-    Forked(Result<Box<Forked>, String>),
+    /// The new chat, or why there isn't one.
+    Forked(Result<Box<NewChat>, String>),
+    /// The chat's worktree is gone: close the chat.
+    Close,
     /// A job other than a prompt is done.
     JobDone,
 }
@@ -676,6 +722,22 @@ async fn worker(
                 };
                 let _ = out.send(report);
             }
+            Job::Worktree(command) => match &models {
+                None => {
+                    let _ = out.send(Report::Failed("worktrees aren't available here".into()));
+                }
+                Some(host) => match host.worktree(command).await {
+                    Ok((text, gone)) => {
+                        let _ = out.send(Report::Note(text));
+                        if gone {
+                            let _ = out.send(Report::Close);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = out.send(Report::Failed(e));
+                    }
+                },
+            },
             Job::Diff => {
                 let report = match &models {
                     None => Report::Failed("diffs aren't available here".into()),
@@ -1014,7 +1076,9 @@ struct Chat {
     /// Jobs other than prompts not yet done (undo, model switches): `input` ending waits for them too.
     waiting: usize,
     /// The approvals and name of the chat this one is opening, until its session arrives.
-    forking: Option<(Approvals, Option<String>)>,
+    forking: Option<Forking>,
+    /// Its worktree is gone: the loop closes it.
+    closing: bool,
     /// Since when its current prompt runs, for notifications.
     busy_since: Option<std::time::Instant>,
     /// Its host, asked about the model's server for the side panel while prompts run.
@@ -1080,6 +1144,7 @@ impl Chat {
             cancel: None,
             waiting: 0,
             forking: None,
+            closing: false,
             busy_since: None,
             host,
             template,
@@ -1140,6 +1205,8 @@ enum Control {
     Stay,
     Quit,
     New(Option<String>),
+    /// A new chat in a new git worktree.
+    NewWorktree(Option<String>),
     Select(usize),
     Next(bool),
     Close,
@@ -1163,23 +1230,62 @@ fn open_chat(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
+    if chat.forking.is_some() {
+        chat.app
+            .entries
+            .push(Entry::Notice("still opening the last chat".into()));
+        return None;
+    }
     let (approver, approvals) = crate::approvals();
-    chat.forking = Some((approvals, name));
+    // A mode change queued behind a running prompt isn't in the settings yet.
+    let sync_mode = chat.app.busy || chat.waiting > 0;
+    chat.forking = Some(Forking {
+        approvals,
+        name,
+        sync_mode,
+    });
     let forked = template
         .session(approver)
-        .map(|s| Box::new((s, chat.host.as_ref().and_then(|h| h.fork()))))
+        .map(|session| {
+            Box::new(NewChat {
+                session,
+                host: chat.host.as_ref().and_then(|h| h.fork()),
+                name: None,
+                notices: Vec::new(),
+            })
+        })
         .map_err(|e| format!("can't open another chat: {e}"));
-    // A mode change queued behind a running prompt isn't in the settings yet.
-    let stale = chat.app.busy || chat.waiting > 0;
-    let mode = chat.app.status.mode;
-    let mut new = on_report(chat, Report::Forked(forked), inbox, next_id)?;
-    if stale && new.host.is_some() {
-        new.send(Job::SetMode {
-            mode,
-            previous: mode,
-        });
+    on_report(chat, Report::Forked(forked), inbox, next_id)
+}
+
+/// Starts opening a chat in a new git worktree; it arrives as a [`Report::Forked`] to `chat`.
+fn open_worktree_chat(chat: &mut Chat, name: Option<String>, inbox: &Inbox) {
+    let Some(host) = chat.host.clone() else {
+        chat.app
+            .entries
+            .push(Entry::Error("worktrees aren't available here".into()));
+        return;
+    };
+    if chat.forking.is_some() {
+        chat.app
+            .entries
+            .push(Entry::Notice("still opening the last chat".into()));
+        return;
     }
-    Some(new)
+    let (approver, approvals) = crate::approvals();
+    chat.forking = Some(Forking {
+        approvals,
+        name: None,
+        sync_mode: true,
+    });
+    chat.app.entries.push(Entry::Notice(
+        "making a git worktree for the new chat…".into(),
+    ));
+    let opening = host.worktree_chat(name, approver);
+    let (reports, id) = (inbox.reports.clone(), chat.id);
+    tokio::spawn(async move {
+        let _ = reports.send((id, Report::Forked(opening.await)));
+    });
 }
 
 /// Shows chat `open`, which already has the conversation asked for: a conversation is open in one chat at most,
@@ -1243,6 +1349,8 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::Shell(command) => chat.send(Job::Shell(command, CancellationToken::new())),
         app::Action::ListFiles => chat.send(Job::ListFiles),
         app::Action::NewChat(name) => return Control::New(name),
+        app::Action::NewWorktreeChat(name) => return Control::NewWorktree(name),
+        app::Action::Worktree(command) => chat.send(Job::Worktree(command)),
         app::Action::SelectChat(i) => return Control::Select(i),
         app::Action::TogglePanel => return Control::TogglePanel,
         app::Action::NextChat(forward) => return Control::Next(forward),
@@ -1324,10 +1432,20 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
             app.scroll = 0;
         }
         Report::Forked(result) => {
-            let approvals = chat.forking.take();
-            match (result, approvals) {
-                (Ok(forked), Some((approvals, name))) => {
-                    let (session, host) = *forked;
+            let forking = chat.forking.take();
+            match (result, forking) {
+                (Ok(forked), Some(forking)) => {
+                    let NewChat {
+                        session,
+                        host,
+                        name: given,
+                        notices,
+                    } = *forked;
+                    let Forking {
+                        approvals,
+                        name,
+                        sync_mode,
+                    } = forking;
                     let id = *next_id;
                     *next_id += 1;
                     let mut new_app = App::new(app::Status {
@@ -1337,14 +1455,27 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
                         speed: None,
                         ..app.status.clone()
                     });
-                    new_app.entries.push(Entry::Notice(
-                        "a new chat on the same workspace; only one chat changes files or runs commands at a time"
-                            .into(),
-                    ));
-                    let name = chat_name(id, name);
-                    return Some(Chat::start(
-                        id, name, new_app, session, approvals, host, inbox,
-                    ));
+                    if notices.is_empty() {
+                        new_app.entries.push(Entry::Notice(
+                            "a new chat on the same workspace; only one chat changes files or runs commands at a time"
+                                .into(),
+                        ));
+                    } else {
+                        new_app.status.root = session.workspace().root().display().to_string();
+                        new_app
+                            .entries
+                            .extend(notices.into_iter().map(Entry::Notice));
+                    }
+                    let mode = app.status.mode;
+                    let name = chat_name(id, name.or(given));
+                    let mut new = Chat::start(id, name, new_app, session, approvals, host, inbox);
+                    if sync_mode && new.host.is_some() {
+                        new.send(Job::SetMode {
+                            mode,
+                            previous: mode,
+                        });
+                    }
+                    return Some(new);
                 }
                 (Err(e), _) => app.entries.push(Entry::Error(e)),
                 (Ok(_), None) => {}
@@ -1358,6 +1489,7 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
             }
         }
         Report::JobDone => chat.waiting = chat.waiting.saturating_sub(1),
+        Report::Close => chat.closing = true,
     }
     None
 }
@@ -1427,7 +1559,11 @@ where
         terminal
             .draw(|frame| ui::draw(frame, shown, &panel))
             .map_err(io::Error::other)?;
-        if !input_open && chats.iter().all(|c| !c.app.busy && c.waiting == 0) {
+        if !input_open
+            && chats
+                .iter()
+                .all(|c| !c.app.busy && c.waiting == 0 && c.forking.is_none())
+        {
             break;
         }
         let control = tokio::select! {
@@ -1531,6 +1667,25 @@ where
                     chats.push(new);
                     active = chats.len() - 1;
                 }
+                if let Some(i) = chats.iter().position(|c| c.closing) {
+                    if chats.len() > 1 {
+                        let closed = chats.remove(i);
+                        let said = closed.app.entries.last().cloned();
+                        stopped.push(closed.stop());
+                        active = if active > i {
+                            active - 1
+                        } else {
+                            active.min(chats.len() - 1)
+                        };
+                        chats[active].app.entries.extend(said);
+                        panel.recent_stale = true;
+                    } else {
+                        chats[i].closing = false;
+                        chats[i].app.entries.push(Entry::Notice(
+                            "this chat's workspace is gone; /quit exits".into(),
+                        ));
+                    }
+                }
                 Control::Stay
             }
             _ = tick.tick(), if panel.shown => {
@@ -1581,6 +1736,7 @@ where
         match control {
             Control::Stay => {}
             Control::Quit => break,
+            Control::NewWorktree(name) => open_worktree_chat(&mut chats[active], name, &inbox),
             Control::New(name) => {
                 if let Some(new) = open_chat(&mut chats[active], name, &inbox, &mut next_id) {
                     chats.push(new);

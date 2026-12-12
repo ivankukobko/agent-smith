@@ -253,6 +253,34 @@ impl smith_tui::Host for FakeModels {
     fn fork(&self) -> Option<Arc<dyn smith_tui::Host>> {
         Some(Arc::new(FakeModels::default()))
     }
+    fn worktree_chat(
+        &self,
+        name: Option<String>,
+        approver: Arc<dyn smith_core::Approver>,
+    ) -> futures_util::future::BoxFuture<'static, Result<Box<smith_tui::NewChat>, String>> {
+        let dir = tempfile::tempdir().expect("tempdir").keep();
+        Box::pin(async move {
+            Ok(Box::new(smith_tui::NewChat {
+                session: session(&dir, Arc::new(ScriptedProvider::new([])), approver),
+                host: Some(Arc::new(FakeModels::default())),
+                name,
+                notices: vec!["a new chat in its own git worktree".into()],
+            }))
+        })
+    }
+    fn worktree(
+        &self,
+        command: smith_tui::WorktreeCommand,
+    ) -> futures_util::future::BoxFuture<'static, Result<(String, bool), String>> {
+        Box::pin(async move {
+            match command {
+                smith_tui::WorktreeCommand::Remove { force: false } => {
+                    Ok(("removed the worktree".into(), true))
+                }
+                other => Err(format!("unexpected {other:?}")),
+            }
+        })
+    }
     fn diff(&self, _: &Session) -> Result<String, String> {
         Ok("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n".into())
     }
@@ -260,6 +288,52 @@ impl smith_tui::Host for FakeModels {
         self.modes.lock().expect("lock").push(mode);
         Ok(())
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_chat_opens_and_closes_when_its_worktree_goes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let first = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let models: Arc<dyn smith_tui::Host> = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("/worktree new feature")),
+        first,
+        inbox,
+        Some(models.clone()),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    let names: Vec<&str> = app.tabs.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["chat 1", "feature"]);
+    assert!(
+        app.entries
+            .contains(&Entry::Notice("a new chat in its own git worktree".into()))
+    );
+
+    // Removing the worktree closes its chat; what was said shows in the chat left.
+    let (approver, inbox) = approvals();
+    let second = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let mut input = keys("/worktree new feature");
+    input.extend(keys("/worktree remove"));
+    let app = run_app(
+        &mut terminal,
+        stream::iter(input),
+        second,
+        inbox,
+        Some(models),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.tabs.len(), 1);
+    assert!(
+        app.entries
+            .contains(&Entry::Notice("removed the worktree".into()))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
