@@ -317,11 +317,15 @@ async fn a_worktree_chat_opens_and_closes_when_its_worktree_goes() {
     // Removing the worktree closes its chat; what was said shows in the chat left.
     let (approver, inbox) = approvals();
     let second = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
-    let mut input = keys("/worktree new feature");
-    input.extend(keys("/worktree remove"));
+    // Typed once the new chat is there, as a person would.
+    let pause = stream::once(tokio::time::sleep(std::time::Duration::from_millis(500)))
+        .filter_map(|()| async { None::<io::Result<Event>> });
+    let input = stream::iter(keys("/worktree new feature"))
+        .chain(pause)
+        .chain(stream::iter(keys("/worktree remove")));
     let app = run_app(
         &mut terminal,
-        stream::iter(input),
+        Box::pin(input),
         second,
         inbox,
         Some(models),
