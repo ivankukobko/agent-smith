@@ -23,6 +23,11 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 > works with any OpenAI-compatible or Anthropic model, under enforced limits. Commands and local MCP servers
 > run in an OS sandbox on Linux and macOS; remote MCP servers work over HTTP with OAuth. Run `smith` on its own for the terminal UI. See the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+> **Early software, not independently audited.** The sandbox and the policy are tested against escapes, but known
+> gaps remain: signing in to a remote MCP server (OAuth) and `web_fetch` through an HTTP proxy can still be made
+> to send requests to private addresses on your network. Found something? Report it privately, as
+> [SECURITY.md](SECURITY.md) describes.
+
 ## Quick start
 
 Install the latest release, a single binary with no runtime dependencies, into `~/.local/bin`
