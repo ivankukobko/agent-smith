@@ -13,6 +13,7 @@ mod doctor;
 mod eval;
 mod exec;
 mod gitdiff;
+mod hardgit;
 mod models;
 mod setup;
 mod tui;

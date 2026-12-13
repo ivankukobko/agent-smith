@@ -116,7 +116,8 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() {
             StreamEvent::Usage(Usage {
                 input_tokens: 120,
                 output_tokens: 30,
-                cached_input_tokens: 100
+                cached_input_tokens: 100,
+                cache_write_input_tokens: 0,
             }),
             StreamEvent::ToolCall {
                 id: "call_1".into(),
@@ -279,7 +280,8 @@ async fn anthropic_streams_and_builds_cached_request() {
             StreamEvent::Usage(Usage {
                 input_tokens: 125,
                 output_tokens: 0,
-                cached_input_tokens: 100
+                cached_input_tokens: 100,
+                cache_write_input_tokens: 5,
             }),
             StreamEvent::TextDelta("Looking".into()),
             StreamEvent::ToolCall {
@@ -290,7 +292,8 @@ async fn anthropic_streams_and_builds_cached_request() {
             StreamEvent::Usage(Usage {
                 input_tokens: 0,
                 output_tokens: 42,
-                cached_input_tokens: 0
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
             }),
             StreamEvent::Finish(FinishReason::ToolUse),
         ]
@@ -819,7 +822,8 @@ async fn openai_responses_keep_encrypted_reasoning() {
             StreamEvent::Usage(Usage {
                 input_tokens: 100,
                 output_tokens: 50,
-                cached_input_tokens: 80
+                cached_input_tokens: 80,
+                cache_write_input_tokens: 0,
             }),
             StreamEvent::Finish(FinishReason::MaxTokens),
         ],

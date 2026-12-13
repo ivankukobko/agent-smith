@@ -219,6 +219,7 @@ impl Decoder for ResponsesDecoder {
                         input_tokens: n("/input_tokens"),
                         output_tokens: n("/output_tokens"),
                         cached_input_tokens: n("/input_tokens_details/cached_tokens"),
+                        cache_write_input_tokens: 0,
                     })));
                 }
                 let reason = response

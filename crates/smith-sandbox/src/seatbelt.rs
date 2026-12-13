@@ -29,15 +29,15 @@ const DEVICES: &str = r#"(literal "/dev/null") (literal "/dev/zero") (literal "/
 
 /// Safe system Mach services required by normal CLI tools (`git`, `cargo`, `sh`, DNS/user lookups).
 /// Everything else — LaunchServices (`open`), `launchd` (`launchctl`), AppleEvents (`osascript`),
-/// pasteboard (`pbpaste`), and SecurityServer (`security`) — stays denied.
+/// pasteboard (`pbpaste`), SecurityServer (`security`) and the preferences daemons (`cfprefsd`) — stays denied.
+/// `cfprefsd` reads and writes every app's preferences outside the sandbox (`defaults write` would change them);
+/// without it, tools that use CFPreferences see their defaults.
 const ALLOWED_MACH_SERVICES: &[&str] = &[
     "com.apple.system.logger",
     "com.apple.system.notification_center",
     "com.apple.system.opendirectoryd.libinfo",
     "com.apple.system.DirectoryService.libinfo_v1",
     "com.apple.bsd.dirhelper",
-    "com.apple.cfprefsd.daemon",
-    "com.apple.cfprefsd.agent",
 ];
 
 /// With the network on, also the certificate trust services: `curl`, `git` and anything else using the system

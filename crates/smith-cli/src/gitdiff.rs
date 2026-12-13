@@ -1,5 +1,6 @@
 //! `/diff`: the workspace's changes, from git. A repository's own config can make git run programs (external
-//! diff drivers, textconv filters, fsmonitor), so those are turned off here: this runs outside the sandbox.
+//! diff drivers, textconv and clean filters, fsmonitor), so those are turned off here ([`crate::hardgit`]): this
+//! can run outside the sandbox.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -19,38 +20,17 @@ const MAX_GIT_STDERR: u64 = 8 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn git(root: &Path, args: &[&str], sandbox: Option<&Sandbox>) -> Result<String, String> {
-    let mut full_args: Vec<OsString> = [
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "diff.external=",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.sshCommand=false",
-        "-c",
-        "protocol.ext.allow=never",
-        "--no-pager",
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect();
-    full_args.extend(args.iter().map(OsString::from));
+    let full_args: Vec<OsString> = crate::hardgit::args(root, args)?;
 
     let (program, cmd_args) = match sandbox {
         Some(sb) => sb.wrap(Path::new("git"), &full_args),
         None => (PathBuf::from("git"), full_args),
     };
 
-    let mut child = Command::new(program)
+    let mut cmd = Command::new(program);
+    let mut child = crate::hardgit::env(&mut cmd)
         .args(cmd_args)
         .current_dir(root)
-        .env_remove("GIT_EXTERNAL_DIFF")
-        .env_remove("GIT_SSH")
-        .env_remove("GIT_SSH_COMMAND")
-        .env_remove("GIT_EXEC_PATH")
-        .env_remove("GIT_PAGER")
-        .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

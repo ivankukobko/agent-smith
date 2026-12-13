@@ -194,9 +194,9 @@ there smith puts `.git/hooks`, `.git/config` and `.agent-smith` back after each 
 tells the model; `.env` stays readable (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)). Commands also run
 under resource limits (`[sandbox.limits]`: process count, file size, and optionally memory and CPU time), so a
 fork bomb or a runaway write stops there.
-On macOS a command also can't reach other programs' services (the keychain, the pasteboard, opening apps); with
-`network = true` it may ask the system whether a server's certificate is trusted. Neither sandbox lets commands
-write to your terminal (`/dev/tty`).
+On macOS a command also can't reach other programs' services (the keychain, the pasteboard, opening apps, the
+preferences daemon, so `defaults write` changes nothing); with `network = true` it may ask the system whether a
+server's certificate is trusted. Neither sandbox lets commands write to your terminal (`/dev/tty`).
 Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
 
 Tool output is checked for secrets before the model sees it: API keys and tokens in known formats (GitHub,

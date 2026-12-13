@@ -19,7 +19,9 @@ const PATTERNS: &[(&str, &str)] = &[
     ("AWS access key", r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"),
     (
         "AWS secret key",
-        r#"(?i)\baws_?secret_?access_?key\b["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}\b"#,
+        // No `\b` after the key: it ends in `/`, `+` or `=` about one time in twenty, and `\b` there needs a
+        // word character next. A longer value loses its first 40 characters, which is fine.
+        r#"(?i)\baws_?secret_?access_?key\b["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}"#,
     ),
     ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{36,255}\b"),
     ("GitHub token", r"\bgithub_pat_[A-Za-z0-9_]{50,255}\b"),
@@ -175,6 +177,14 @@ mod tests {
             ("aws_access_key_id = AKIAIOSFODNN7EXAMPLE", "AWS access key"),
             (
                 "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "AWS secret key",
+            ),
+            (
+                "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKE/",
+                "AWS secret key",
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY=\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEK+=\"",
                 "AWS secret key",
             ),
             (

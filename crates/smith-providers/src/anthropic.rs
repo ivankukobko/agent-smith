@@ -292,10 +292,12 @@ impl Decoder for AnthropicDecoder {
                 let u = &v["message"]["usage"];
                 let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
                 let cached = n("cache_read_input_tokens");
+                let written = n("cache_creation_input_tokens");
                 out.push_back(Ok(StreamEvent::Usage(Usage {
-                    input_tokens: n("input_tokens") + n("cache_creation_input_tokens") + cached,
+                    input_tokens: n("input_tokens") + written + cached,
                     output_tokens: 0,
                     cached_input_tokens: cached,
+                    cache_write_input_tokens: written,
                 })));
             }
             "content_block_start" => {

@@ -187,6 +187,27 @@ fn unix_datagrams_cannot_reach_sockets_outside() {
     assert!(sock.recv(&mut buf).is_err(), "a datagram arrived: {out}");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn commands_cannot_change_the_users_preferences() {
+    // `cfprefsd` writes preferences outside the sandbox; `defaults write` from inside must not reach them.
+    let domain = format!("dev.agent-smith.sandbox-probe-{}", std::process::id());
+    let fx = fixture("");
+    let Some(out) = run(&fx, &format!("defaults write {domain} k v 2>&1; echo done")) else {
+        return;
+    };
+    let host = Command::new("defaults")
+        .args(["read", &domain, "k"])
+        .output()
+        .expect("defaults");
+    let _ = Command::new("defaults").args(["delete", &domain]).output();
+    assert!(out.contains("done"), "{out}");
+    assert!(
+        !host.status.success(),
+        "a sandboxed command changed the user's preferences: {out}"
+    );
+}
+
 #[test]
 fn the_agents_environment_is_out_of_reach() {
     let fx = fixture("");
