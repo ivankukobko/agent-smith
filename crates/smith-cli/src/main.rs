@@ -448,6 +448,7 @@ fn sandbox(
             "network:   {}",
             if spec.network { "allowed" } else { "blocked" }
         )?;
+        writeln!(out, "localhost: {}", setup::localhost_status(&sandbox))?;
         if spec.container {
             writeln!(
                 out,

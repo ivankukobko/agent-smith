@@ -354,6 +354,34 @@ fn a_project_can_only_turn_unsandboxed_commands_off() {
 }
 
 #[test]
+fn only_the_user_can_open_localhost_to_commands() {
+    // Off by default.
+    assert!(!Fixture::new().load().config.sandbox.allow_localhost);
+
+    // A project, untrusted or trusted, can't turn it on.
+    let f = Fixture::new();
+    f.project("[sandbox]\nallow_localhost = true");
+    let loaded = f.load();
+    assert!(!loaded.config.sandbox.allow_localhost);
+    assert!(
+        loaded
+            .ignored_project_keys
+            .contains(&"sandbox.allow_localhost".to_owned()),
+        "{:?}",
+        loaded.ignored_project_keys
+    );
+    f.trust_current_project();
+    assert!(!f.load().config.sandbox.allow_localhost);
+
+    // The user can; a project can turn it back off.
+    let f = Fixture::new();
+    f.user("[sandbox]\nallow_localhost = true");
+    assert!(f.load().config.sandbox.allow_localhost);
+    f.project("[sandbox]\nallow_localhost = false");
+    assert!(!f.load().config.sandbox.allow_localhost);
+}
+
+#[test]
 fn untrusted_project_can_stop_saving_sessions_but_not_keep_more() {
     let f = Fixture::new();
     f.user("[sessions]\nkeep = 10");

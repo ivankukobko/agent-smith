@@ -129,8 +129,14 @@ fn the_network_is_off_unless_enabled() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
     listener.set_nonblocking(true).expect("nonblocking");
     let port = listener.local_addr().expect("addr").port();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+    udp.set_nonblocking(true).expect("nonblocking");
+    let udp_port = udp.local_addr().expect("addr").port();
+    // With a private loopback (Linux) a UDP socket can be "connected" to any port there; what matters is that
+    // nothing reaches the host's sockets.
     let probe = format!(
-        "exec 3<>/dev/tcp/127.0.0.1/{port} && echo tcp-connected; exec 4<>/dev/udp/127.0.0.1/{port} && echo udp-open; echo done"
+        "exec 3<>/dev/tcp/127.0.0.1/{port} && echo tcp-connected; \
+         exec 4<>/dev/udp/127.0.0.1/{udp_port} && echo escaped >&4; echo done"
     );
 
     let fx = fixture("");
@@ -138,11 +144,10 @@ fn the_network_is_off_unless_enabled() {
         return;
     };
     assert!(out.contains("done"), "{out}");
-    assert!(
-        !out.contains("tcp-connected") && !out.contains("udp-open"),
-        "{out}"
-    );
+    assert!(!out.contains("tcp-connected"), "{out}");
     assert!(listener.accept().is_err(), "nothing connected");
+    let mut buf = [0u8; 16];
+    assert!(udp.recv(&mut buf).is_err(), "a datagram arrived: {out}");
 
     let fx = fixture("[sandbox]\nnetwork = true\n");
     let out = run(&fx, &probe).expect("sandbox");
@@ -154,6 +159,94 @@ fn the_network_is_off_unless_enabled() {
     let (mut conn, _) = listener.accept().expect("connected");
     let mut buf = Vec::new();
     let _ = conn.read_to_end(&mut buf);
+}
+
+/// What `smith sandbox` says about localhost for this fixture.
+fn localhost_status(fx: &Fx) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_smith"))
+        .arg("sandbox")
+        .current_dir(&fx.ws)
+        .env("HOME", &fx.home)
+        .env("AGENT_SMITH_CONFIG_DIR", &fx.user)
+        .output()
+        .expect("run smith");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("localhost: "))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Starts a server on the sandbox's localhost and connects to it, then tries the host's server on `port` and
+/// the Unix socket at `unix`. Prints one line for each: `self ok|refused`, `host ok|refused`, `unix ok|refused`.
+const LOCALHOST_PROBE: &str = r#"
+import socket, sys
+def attempt(name, f):
+    try:
+        f(); print(name, "ok")
+    except OSError:
+        print(name, "refused")
+def own():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1)
+    c = socket.create_connection(s.getsockname(), timeout=2); a, _ = s.accept(); c.sendall(b"x"); a.recv(1)
+attempt("self", own)
+attempt("host", lambda: socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=2).sendall(b"escaped"))
+attempt("unix", lambda: socket.socket(socket.AF_UNIX).connect(sys.argv[2]))
+"#;
+
+#[test]
+fn localhost_is_private_or_closed_unless_the_user_opens_it() {
+    let host = TcpListener::bind("127.0.0.1:0").expect("listen");
+    host.set_nonblocking(true).expect("nonblocking");
+    let port = host.local_addr().expect("addr").port();
+    let outside = tempfile::tempdir().expect("tempdir");
+    let unix_path = outside.path().join("s");
+    let unix = std::os::unix::net::UnixListener::bind(&unix_path).expect("unix");
+    unix.set_nonblocking(true).expect("nonblocking");
+
+    for config in ["", "[sandbox]\nallow_localhost = true\n"] {
+        let fx = fixture(config);
+        fs::write(fx.ws.join("probe.py"), LOCALHOST_PROBE).expect("write");
+        let command = format!(
+            "command -v python3 >/dev/null || {{ echo no-python; exit 0; }}; python3 probe.py {port} '{}'",
+            unix_path.display()
+        );
+        let Some(out) = run(&fx, &command) else {
+            return;
+        };
+        if out.contains("no-python") {
+            eprintln!("skipping: no python3");
+            return;
+        }
+        let status = localhost_status(&fx);
+        let said = |line: &str| out.lines().any(|l| l == line);
+        // Unix sockets outside stay out of reach, whatever happens to localhost.
+        assert!(said("unix refused"), "{config:?}: {out}");
+        assert!(
+            unix.accept().is_err(),
+            "{config:?}: a Unix connection arrived"
+        );
+        let opened = cfg!(target_os = "macos") && !config.is_empty();
+        if opened {
+            // The documented trade-off on macOS: one localhost for everything.
+            assert!(status.starts_with("allowed"), "{status}");
+            assert!(said("self ok") && said("host ok"), "{config:?}: {out}");
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(host.accept().is_ok(), "the host's server was reached");
+            continue;
+        }
+        assert!(said("host refused"), "{config:?}: {out}");
+        assert!(
+            host.accept().is_err(),
+            "{config:?}: the host's server was reached"
+        );
+        if status.starts_with("private") {
+            assert!(said("self ok"), "{config:?}: {status}: {out}");
+        } else {
+            assert!(status.starts_with("blocked"), "{status}");
+            assert!(said("self refused"), "{config:?}: {status}: {out}");
+        }
+    }
 }
 
 #[test]

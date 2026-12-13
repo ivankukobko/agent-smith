@@ -68,6 +68,7 @@ max_goal_rounds = 20
 mode = "os"        # os | container (smith runs in a container, e.g. scripts/smith-docker) | none
 network = false    # sandboxed commands get no network unless you turn this on
 allow_unsandboxed = true  # the model may ask to run a command outside the sandbox; it always asks you
+allow_localhost = false   # macOS: let commands use localhost, which opens every local service to them
 
 # Resource limits for sandboxed commands and MCP servers (Linux, macOS); 0 turns one off.
 [sandbox.limits]

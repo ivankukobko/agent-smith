@@ -413,6 +413,12 @@ fn check_sandbox(findings: &mut Vec<(Level, String)>, config: &Config, root: &Pa
         Level::Ok,
         format!("{}, {network}", sandbox.backend().describe()),
     ));
+    if !sandbox.spec().network {
+        findings.push((
+            Level::Info,
+            format!("localhost: {}", crate::setup::localhost_status(&sandbox)),
+        ));
+    }
     // Run something in it, the way the shell tool does.
     let shell = Path::new("/bin/sh");
     let (program, args) = sandbox.wrap(shell, &["-c".into(), "exit 0".into()]);

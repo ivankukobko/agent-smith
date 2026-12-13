@@ -28,6 +28,9 @@ pub use seatbelt::profile as seatbelt_profile;
 /// First argument of the Linux helper invocation. Hidden from `smith --help`.
 pub const HELPER_ARG: &str = "__sandbox-exec";
 
+/// `smith __sandbox-loopback-probe` (Linux): whether commands here can get a private localhost.
+const LOOPBACK_PROBE_ARG: &str = "__sandbox-loopback-probe";
+
 /// Which isolation this machine provides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +106,11 @@ pub struct Spec {
     pub protected: Vec<PathBuf>,
     /// Allow network access.
     pub network: bool,
+    /// macOS, without `network`: commands may still use localhost, the same one every service on the machine
+    /// listens on. Linux ignores it: there commands without the network always get a private localhost, where
+    /// the kernel allows one (see [`Sandbox::localhost`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub localhost: bool,
     /// Leave files to the container smith runs in: no file rules, so `writable`, `deny` and `protected` don't
     /// apply (the container backend).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -186,6 +194,7 @@ impl Spec {
             deny,
             protected,
             network,
+            localhost: false,
             container: false,
             limits: Limits::default(),
         }
@@ -225,6 +234,8 @@ pub struct Sandbox {
     spec: Spec,
     /// The `smith` binary, for the Linux helper.
     helper: PathBuf,
+    /// Whether commands get a private localhost on Linux, found out the first time it's asked.
+    loopback: std::sync::OnceLock<bool>,
 }
 
 impl Sandbox {
@@ -233,6 +244,29 @@ impl Sandbox {
             backend,
             spec,
             helper,
+            loopback: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Whether commands can start servers on localhost and reach them. With the network on, yes. Without it:
+    /// on macOS only with [`Spec::localhost`], and then every local service is reachable too; on Linux where
+    /// each command can get a network namespace of its own (checked once, by running the helper), whose
+    /// loopback the host's services aren't on.
+    pub fn localhost(&self) -> bool {
+        if self.spec.network {
+            return true;
+        }
+        match self.backend {
+            Backend::MacosSeatbelt => self.spec.localhost,
+            Backend::LinuxLandlock | Backend::Container => *self.loopback.get_or_init(|| {
+                std::process::Command::new(&self.helper)
+                    .arg(LOOPBACK_PROBE_ARG)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            }),
         }
     }
 
@@ -241,6 +275,13 @@ impl Sandbox {
     pub fn guard(&self) -> Option<Guard> {
         (self.backend != Backend::MacosSeatbelt && !self.spec.protected.is_empty())
             .then(|| Guard::snapshot(&self.spec.protected))
+    }
+
+    /// Lets commands use localhost on macOS while the network is off (see [`Spec::localhost`]).
+    #[must_use]
+    pub fn with_localhost(mut self, localhost: bool) -> Self {
+        self.spec.localhost = localhost;
+        self
     }
 
     /// The same sandbox with these resource limits.
@@ -344,7 +385,12 @@ impl Sandbox {
 /// becomes the command; it never returns then. Otherwise it returns at once.
 pub fn run_helper_if_requested() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(HELPER_ARG)) {
+    let first = args.next();
+    #[cfg(target_os = "linux")]
+    if first.as_deref() == Some(std::ffi::OsStr::new(LOOPBACK_PROBE_ARG)) {
+        std::process::exit(linux::probe_loopback());
+    }
+    if first.as_deref() != Some(std::ffi::OsStr::new(HELPER_ARG)) {
         return;
     }
     #[cfg(target_os = "linux")]
