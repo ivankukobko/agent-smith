@@ -82,6 +82,7 @@ runs on Linux (Landlock ABI 8 in Docker) and macOS and must not skip in CI.
 | No network by default: no TCP/UDP sockets, no `connect` (also not to Unix sockets such as Docker's), no io_uring | ✅ seccomp | ✅ `deny network*` | ❌ |
 | Commands can't read the agent's environment (API keys): not passed to them, and other processes' `/proc/*/environ` / `ps -E` blocked | ✅ (Landlock blocks ptrace-class access to processes outside the sandbox) | ✅ (`process-info*`, `kern.procargs*`) | env allowlist only |
 | Auto mode runs commands without asking only inside a sandbox | ✅ | ✅ | asks |
+| A command the model asks to run outside the sandbox asks the user in every mode, with the model's reason; deny rules, path rules and read-only mode still refuse it; `sandbox.allow_unsandboxed = false` (which a project can only set) refuses it | ✅ | ✅ | n/a (no sandbox) |
 | Process-tree kill on exit, timeout, cancel | ✅ process groups | ✅ process groups | `taskkill /T` |
 | Process-count, file-size, CPU-time limits (rlimits) | ✅ (process count not for root, and in the container backend left to `--pids-limit`) | ✅ | ❌ |
 | Memory limit | ✅ opt-in, per process (`RLIMIT_DATA`) | ❌ not enforced by macOS | ❌ |
@@ -133,6 +134,9 @@ the sandbox; on Windows v1 it does not.
   also hides a secret only when it appears whole; output that splits or encodes one gets through.
 - Seatbelt (`sandbox-exec`) is deprecated by Apple, though still functional and widely used.
 - A trusted workspace's config is fully trusted.
+- A command run outside the sandbox (the model asked, the user approved) has the user's full permissions: the
+  approval prompt is the only control, and the model's reason in it can come from a prompt injection. A
+  prompt-injected model can also ask for that repeatedly; `sandbox.allow_unsandboxed = false` removes the option.
 - Inside the sandbox, commands still run the project's own code (`cargo test` runs build scripts and tests)
   with full access to the workspace: they can change any file there (checkpointed, except `.gitignore`d files such as
   build output and files over 8 MiB), and on Linux read

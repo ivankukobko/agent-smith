@@ -338,6 +338,8 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                 for sk in sub("sandbox").into_iter().flat_map(Table::keys) {
                     if sk == "network" && !project.sandbox.network {
                         config.sandbox.network = false;
+                    } else if sk == "allow_unsandboxed" && !project.sandbox.allow_unsandboxed {
+                        config.sandbox.allow_unsandboxed = false;
                     } else if sk == "limits" {
                         // Limits can only get tighter: a lower non-zero value, or one where there was none.
                         let limits = sub("sandbox")
@@ -481,6 +483,14 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
         }
     }
 
+    // Whether the system and user layers let the model ask to run commands outside the sandbox: a project,
+    // trusted or not, can only turn that off.
+    let user_allows_unsandboxed = merged
+        .get("sandbox")
+        .and_then(Value::as_table)
+        .and_then(|t| t.get("allow_unsandboxed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let mut project_info = None;
     let mut untrusted = None;
     if let Some((root, file)) = find_project(&opts.cwd)
@@ -528,6 +538,7 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
         Some((raw, typed)) => apply_untrusted(&mut config, raw, typed),
         None => Vec::new(),
     };
+    config.sandbox.allow_unsandboxed &= user_allows_unsandboxed;
 
     let mut problems = Vec::new();
     let mut apply_overrides =

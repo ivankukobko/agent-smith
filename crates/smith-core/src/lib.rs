@@ -199,6 +199,9 @@ pub struct ApprovalRequest {
     /// What the call will change (a unified diff for edits), when the tool can say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// The call runs outside the OS sandbox, with the user's full permissions: frontends make that stand out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsandboxed: bool,
 }
 
 /// What a local model server says about the model it has loaded.

@@ -294,3 +294,36 @@ async fn command_changes_are_checkpointed_and_undone() {
         "ignored files are not checkpointed"
     );
 }
+
+#[test]
+fn leaving_the_sandbox_is_offered_only_with_one_and_needs_a_reason() {
+    let fx = fixture();
+    // No sandbox to leave: not offered, whatever the setting.
+    let shell = Shell::detect(None).allowing_escalation(true);
+    let props = shell.input_schema()["properties"].clone();
+    assert!(props.get("outside_sandbox").is_none(), "{props}");
+    assert!(!shell.description().contains("outside_sandbox"));
+
+    // The policy hears the reason, cleaned up; no reason is an error.
+    let input = json!({"command": "git init", "outside_sandbox": true, "justification": "  needs\n.git/hooks "});
+    let action = shell.action(&fx.ws, &input).expect("action");
+    assert_eq!(action.unsandboxed.as_deref(), Some("needs .git/hooks"));
+    let err = shell
+        .action(
+            &fx.ws,
+            &json!({"command": "git init", "outside_sandbox": true}),
+        )
+        .expect_err("no justification");
+    assert!(err.to_string().contains("justification"), "{err}");
+    assert!(
+        shell
+            .action(&fx.ws, &json!({"command": "git init"}))
+            .expect("action")
+            .unsandboxed
+            .is_none()
+    );
+    assert_eq!(
+        shell.summarize(&input).title,
+        "Run outside the sandbox `git init`"
+    );
+}

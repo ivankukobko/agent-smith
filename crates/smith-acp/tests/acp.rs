@@ -75,7 +75,7 @@ impl SessionFactory for Factory {
             if let Some(editor) = client.editor {
                 workspace = workspace.with_editor(editor);
             }
-            smith_tools::default_tools(None)
+            smith_tools::default_tools(None, false)
         } else {
             let mut tools = smith_tools::read_only_tools();
             tools.push(Arc::new(Note));

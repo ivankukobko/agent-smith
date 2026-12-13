@@ -12,6 +12,7 @@ mod acp;
 mod doctor;
 mod eval;
 mod exec;
+mod git_init;
 mod gitdiff;
 mod hardgit;
 mod models;
