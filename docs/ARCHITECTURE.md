@@ -55,7 +55,7 @@ Rules that hold the shape together:
 | `smith-testkit`   | fake HTTP/SSE server for provider tests (dev only)                                  | 1 ✅ |
 | `smith-acp`       | ACP v1 agent adapter (`agent-client-protocol` crate): sessions, updates, permissions, cancel | 2 ✅ |
 | `smith-sandbox`   | per-OS backends + container backend; env scrubbing; resource limits; process-tree kill | 3 |
-| `smith-mcp`       | MCP client (`rmcp`): stdio + streamable HTTP, sandboxed servers, tool pinning       | 4 |
+| `smith-mcp`       | MCP client (its own, JSON-RPC): stdio + streamable HTTP, sandboxed servers, tool pinning | 4 |
 | `smith-tui`       | `ratatui` front end: transcript, prompt, approvals, `/undo`                        | 5 ✅ |
 
 ## Roadmap

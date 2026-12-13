@@ -31,28 +31,13 @@ pub(crate) struct Worktree {
     pub main: PathBuf,
 }
 
-const HARDENED: [&str; 8] = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.sshCommand=false",
-    "-c",
-    "protocol.ext.allow=never",
-];
-
-/// Runs git in `dir` with hooks and fsmonitor off; its stdout, or its stderr as the error.
+/// Runs git in `dir` with everything that makes git run programs turned off (see [`crate::hardgit`]); its
+/// stdout, or its stderr as the error.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(HARDENED)
-        .arg("--no-pager")
-        .args(args)
+    let mut cmd = Command::new("git");
+    let out = crate::hardgit::env(&mut cmd)
+        .args(crate::hardgit::args(dir, args)?)
         .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_EXTERNAL_DIFF")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
@@ -114,7 +99,14 @@ impl Worktree {
             message.trim().to_owned()
         };
         self.git(&["commit", "-q", "--no-verify", "-m", &message])?;
-        let summary = self.git(&["log", "-1", "--stat", "--format=%h %s"])?;
+        let summary = self.git(&[
+            "log",
+            "-1",
+            "--stat",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--format=%h %s",
+        ])?;
         Ok(format!(
             "committed to {}:\n{}\nmerge it from {} with git merge {}",
             self.branch,

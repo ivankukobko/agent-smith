@@ -116,8 +116,7 @@ async fn find_at(
                 let Some(base) = provider.base_url.as_deref().filter(|u| is_loopback(u)) else {
                     continue;
                 };
-                lmstudio_configured |=
-                    base.trim_end_matches('/') == LMSTUDIO_URL || base.contains("127.0.0.1:1234");
+                lmstudio_configured |= is_lmstudio_port(base);
                 for (model, detail, context_window) in probe(&client, base).await {
                     add(Found {
                         id: format!("{name}/{model}"),
@@ -548,6 +547,11 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str(&read_bounded_text(response, MAX_LOCAL_API_BYTES).await?).ok()
+}
+
+/// Whether the loopback `url` is on LM Studio's default port (1234); `127.0.0.1:12345` is not.
+fn is_lmstudio_port(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.port() == Some(1234))
 }
 
 pub(crate) fn is_loopback(url: &str) -> bool {
@@ -1081,6 +1085,15 @@ mod tests {
             context_window: context,
             new_provider: new,
         }
+    }
+
+    #[test]
+    fn lmstudio_is_recognized_by_its_port() {
+        assert!(is_lmstudio_port(LMSTUDIO_URL));
+        assert!(is_lmstudio_port("http://127.0.0.1:1234/v1/"));
+        assert!(is_lmstudio_port("http://[::1]:1234"));
+        assert!(!is_lmstudio_port("http://127.0.0.1:12345/v1"));
+        assert!(!is_lmstudio_port("http://localhost:11234/v1"));
     }
 
     #[test]

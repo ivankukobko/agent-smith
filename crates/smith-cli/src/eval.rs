@@ -125,14 +125,15 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 /// Makes `dir` a git repository with its files committed, so the agent sees a clean checkout.
 fn git_init(dir: &Path) -> Result<()> {
     let git = |args: &[&str]| -> Result<()> {
-        let status = std::process::Command::new("git")
+        let mut cmd = std::process::Command::new("git");
+        let status = crate::hardgit::env(&mut cmd)
             .args([
                 "-c",
                 "user.name=smith-eval",
                 "-c",
                 "user.email=eval@localhost.invalid",
             ])
-            .args(args)
+            .args(crate::hardgit::args(dir, args).map_err(anyhow::Error::msg)?)
             .current_dir(dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

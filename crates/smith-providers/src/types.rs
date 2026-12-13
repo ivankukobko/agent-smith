@@ -186,6 +186,8 @@ pub struct Usage {
     pub output_tokens: u64,
     /// Part of `input_tokens` served from the provider's prompt cache.
     pub cached_input_tokens: u64,
+    /// Part of `input_tokens` written to the provider's prompt cache, which Anthropic bills above the input price.
+    pub cache_write_input_tokens: u64,
 }
 
 impl Usage {
@@ -197,6 +199,7 @@ impl Usage {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
         self.cached_input_tokens += other.cached_input_tokens;
+        self.cache_write_input_tokens += other.cache_write_input_tokens;
     }
 }
 

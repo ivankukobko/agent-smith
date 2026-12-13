@@ -22,6 +22,10 @@ use crate::goal::{Claim, Goal, GoalOutcome, GoalReport, GoalState, check_passed,
 use crate::stuck::{StuckDetector, Verdict};
 use crate::{AgentEvent, ApprovalRequest, Approver, CoreError, StopReason, TurnReport};
 
+/// What writing input to the prompt cache costs, as a multiple of the input price: Anthropic's for the default
+/// five-minute cache, the only one smith asks for (and Anthropic the only provider that reports cache writes).
+const CACHE_WRITE_PRICE_FACTOR: f64 = 1.25;
+
 /// Price per million tokens, for cost limits.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Price {
@@ -50,8 +54,13 @@ impl Price {
             ),
         };
         let cached_tokens = usage.cached_input_tokens.min(usage.input_tokens);
-        ((usage.input_tokens - cached_tokens) as f64 * input
+        let written_tokens = usage
+            .cache_write_input_tokens
+            .min(usage.input_tokens - cached_tokens);
+        let plain_tokens = usage.input_tokens - cached_tokens - written_tokens;
+        (plain_tokens as f64 * input
             + cached_tokens as f64 * cached
+            + written_tokens as f64 * input * CACHE_WRITE_PRICE_FACTOR
             + usage.output_tokens as f64 * output)
             / 1_000_000.0
     }
@@ -2446,6 +2455,7 @@ mod tests {
             input_tokens: 1_000_000,
             output_tokens: 100_000,
             cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
         };
         assert!((p.cost(u) - 4.5).abs() < 1e-9);
 
@@ -2465,8 +2475,19 @@ mod tests {
             input_tokens: input,
             output_tokens: 100_000,
             cached_input_tokens: cached,
+            cache_write_input_tokens: 0,
         };
         assert!((p.cost(u(100_000, 50_000)) - (0.05 + 0.005 + 0.5)).abs() < 1e-9);
         assert!((p.cost(u(1_000_000, 0)) - (2.0 + 1.0)).abs() < 1e-9);
+
+        // Input written to the prompt cache costs 1.25 times the input price.
+        let written = Usage {
+            input_tokens: 100_000,
+            output_tokens: 0,
+            cached_input_tokens: 20_000,
+            cache_write_input_tokens: 40_000,
+        };
+        // 40k plain at 1.0, 20k cached at 0.1, 40k written at 1.25.
+        assert!((p.cost(written) - (0.04 + 0.002 + 0.05)).abs() < 1e-9);
     }
 }

@@ -364,6 +364,7 @@ impl Decoder for OpenAiDecoder {
                     .pointer("/prompt_tokens_details/cached_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
+                cache_write_input_tokens: 0,
             });
         }
     }
