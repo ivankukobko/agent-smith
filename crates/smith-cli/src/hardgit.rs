@@ -155,6 +155,8 @@ fn parse_filters(output: &[u8]) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    /// For the Unix-only test below (it plants shell commands).
+    #[cfg(unix)]
     fn run(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
             .args(args)
