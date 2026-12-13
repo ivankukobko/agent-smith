@@ -217,8 +217,13 @@ fn grant(
     }
 }
 
-/// seccomp: no sockets except Unix-domain ones, no `connect`/`bind`/`listen`/`accept*`, no unconnected `sendto`
-/// datagrams (abstract/filesystem Unix sockets), no io_uring, and on `x86_64` no x32 ABI syscalls.
+/// seccomp: no sockets except Unix-domain stream ones, no `connect`/`bind`/`listen`/`accept*`, no unconnected
+/// `sendto` datagrams (abstract/filesystem Unix sockets), no io_uring, and on `x86_64` no x32 ABI syscalls.
+///
+/// Unix datagram (and seqpacket) sockets are refused at `socket`: `sendmsg`/`sendmmsg` name their destination
+/// inside a struct seccomp can't read, so an unconnected datagram socket could reach any Unix socket (a session
+/// bus, `sd_notify`, Docker) by path. Without `connect` such a socket has no other use, so nothing that worked is
+/// lost; `socketpair` (pipes between processes) is untouched.
 fn deny_network() -> Result<(), String> {
     let err = |e: seccompiler::BackendError| format!("seccomp: {e}");
     let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(err)?;
@@ -231,10 +236,26 @@ fn deny_network() -> Result<(), String> {
     .map_err(err)?;
     let has_dest =
         SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0).map_err(err)?;
+    // The socket type without its SOCK_NONBLOCK / SOCK_CLOEXEC flags. AF_UNIX turns SOCK_RAW into SOCK_DGRAM.
+    let unix_type = |kind: i32| -> Result<SeccompRule, String> {
+        let cond = SeccompCondition::new(
+            1,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(0xf),
+            u64::try_from(kind).unwrap_or(0),
+        )
+        .map_err(err)?;
+        SeccompRule::new(vec![cond]).map_err(err)
+    };
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     rules.insert(
         libc::SYS_socket,
-        vec![SeccompRule::new(vec![not_unix]).map_err(err)?],
+        vec![
+            SeccompRule::new(vec![not_unix]).map_err(err)?,
+            unix_type(libc::SOCK_DGRAM)?,
+            unix_type(libc::SOCK_RAW)?,
+            unix_type(libc::SOCK_SEQPACKET)?,
+        ],
     );
     rules.insert(libc::SYS_connect, vec![]);
     rules.insert(libc::SYS_bind, vec![]);

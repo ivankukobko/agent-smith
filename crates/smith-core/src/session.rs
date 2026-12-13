@@ -801,7 +801,7 @@ impl Session {
             Err(_) => (format!("timed out after {}s", timeout.as_secs()), false),
             Ok(Ok(output)) => {
                 let passed = check_passed(&output);
-                (truncate_middle(output, cap), passed)
+                (redact_and_cut(&self.redactor, output, cap), passed)
             }
             Ok(Err(e)) => (e.to_string(), false),
         };
@@ -1925,7 +1925,7 @@ impl Session {
                         .await
                         .unwrap_or_else(|e| Err(format!("skill task failed: {e}")));
                         Some(match result {
-                            Ok(text) => (truncate_middle(text, cap), false),
+                            Ok(text) => (redact_and_cut(&self.redactor, text, cap), false),
                             Err(e) => (e, true),
                         })
                     } else {
@@ -2294,7 +2294,10 @@ impl Session {
                 format!("timed out after {:.1}s", budget.as_secs_f64()),
                 true,
             ),
-            Ok(Ok(output)) => (truncate_middle(output, bounds.output_cap), false),
+            Ok(Ok(output)) => (
+                redact_and_cut(&self.redactor, output, bounds.output_cap),
+                false,
+            ),
             Ok(Err(e)) => (e.to_string(), true),
         };
         let output = self.redactor.redact_owned(output);
@@ -2368,6 +2371,12 @@ fn is_thinking_rejection(e: &smith_providers::ProviderError) -> bool {
         if body.contains("thinking") && body.contains("signature"))
 }
 
+/// Tool output as the model may see it: secrets hidden, then cut to `cap`. In that order, because a cut through a
+/// secret (a PEM block's header, say) leaves the rest of it unrecognizable to the redactor.
+fn redact_and_cut(redactor: &smith_tools::Redactor, output: String, cap: usize) -> String {
+    truncate_middle(redactor.redact_owned(output), cap)
+}
+
 pub(crate) fn truncate_middle(s: String, max: usize) -> String {
     if s.len() <= max {
         return s;
@@ -2399,6 +2408,17 @@ fn clip_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_is_redacted_before_it_is_cut() {
+        let body = "MIIEowIBAAKCAQEAsecretsecretsecret".repeat(40);
+        let pem =
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n");
+        // Long enough that a cut to 200 bytes drops the PEM header from the kept head.
+        let output = format!("{}{pem}", "x".repeat(150));
+        let out = redact_and_cut(&smith_tools::Redactor::default(), output, 200);
+        assert!(!out.contains("secretsecret"), "{out}");
+    }
 
     #[test]
     fn truncate_middle_keeps_head_and_tail() {

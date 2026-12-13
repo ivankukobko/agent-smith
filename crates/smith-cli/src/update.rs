@@ -1,11 +1,11 @@
 //! `smith update`: replaces this `smith` with a newer release, when the release installer put it where it is.
 //!
 //! The release comes from GitHub's API (the latest, or the tag `--version` names). The archive for this platform
-//! is downloaded next to the binary and checked against the release's SHA-256, then, when the GitHub CLI is
-//! installed, against the build's GitHub attestation (`gh attestation verify`). Then it is unpacked, the new
-//! binary is asked its version, and it is renamed over this one. The checksum comes from the same place as the
-//! archive, so it only catches a damaged download; the attestation shows the archive was built by the
-//! repository's release workflow.
+//! is downloaded next to the binary and checked against the release's SHA-256, then against the build's GitHub
+//! attestation (`gh attestation verify`, signed by the repository's `release.yml` workflow). Then it is unpacked,
+//! the new binary is asked its version, and it is renamed over this one. The checksum comes from the same place as
+//! the archive, so it only catches a damaged download; the attestation shows the archive was built by the
+//! repository's release workflow. Without the GitHub CLI nothing is installed unless `--skip-attestation` says so.
 //!
 //! A `smith` the installer didn't put there (a `cargo` build, a package manager) is left alone: the installer's
 //! receipt (`~/.config/smith-cli/smith-cli-receipt.json`) must name this binary's directory.
@@ -34,7 +34,7 @@ pub(crate) struct Args {
     pub check: bool,
     /// This version rather than the latest.
     pub version: Option<String>,
-    /// Install without checking the GitHub attestation even when `gh` is there.
+    /// Install without checking the GitHub attestation (which needs `gh`).
     pub skip_attestation: bool,
 }
 
@@ -180,22 +180,40 @@ fn check_sum(bytes: &[u8], sums: &[u8]) -> Result<()> {
 
 /// Checks the archive's GitHub build attestation with the GitHub CLI; returns what to tell the user.
 fn attest(archive: &Path, repo: &str, skip: bool) -> Result<String> {
+    attest_with("gh", archive, repo, skip)
+}
+
+/// The arguments for `gh` that check `archive` was built by `repo`'s release workflow, not just by any workflow
+/// in the repository (a pull-request or test workflow could otherwise attest a build).
+fn attest_args(archive: &Path, repo: &str) -> Vec<std::ffi::OsString> {
+    vec![
+        "attestation".into(),
+        "verify".into(),
+        archive.into(),
+        "--repo".into(),
+        repo.into(),
+        "--signer-workflow".into(),
+        format!("{repo}/.github/workflows/release.yml").into(),
+    ]
+}
+
+/// [`attest`] with `gh` at `program`. Without `gh` nothing is installed: the checksum comes from the same release
+/// as the archive, so it alone shows nothing about who built it.
+fn attest_with(program: &str, archive: &Path, repo: &str, skip: bool) -> Result<String> {
     if skip {
         return Ok("the build attestation wasn't checked (--skip-attestation)".into());
     }
-    let out = match Command::new("gh")
-        .args(["attestation", "verify"])
-        .arg(archive)
-        .args(["--repo", repo])
+    let out = match Command::new(program)
+        .args(attest_args(archive, repo))
         .stdin(Stdio::null())
         .output()
     {
         Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(
-                "the build attestation wasn't checked: the GitHub CLI (gh) isn't installed".into(),
-            );
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "the GitHub CLI (gh) isn't installed, so the archive's build attestation can't be checked and nothing \
+             was installed: install gh and run `gh auth login`, or pass --skip-attestation to install without \
+             the check"
+        ),
         Err(e) => bail!("cannot run gh to check the build attestation: {e}"),
     };
     if !out.status.success() {
@@ -449,6 +467,21 @@ mod tests {
         let err = check_sum(b"tampered", sum.as_bytes()).expect_err("differs");
         assert!(err.to_string().contains("doesn't match"), "{err}");
         assert!(check_sum(b"archive", b"").is_err());
+    }
+
+    #[test]
+    fn attestation_is_pinned_to_the_release_workflow_and_fails_closed_without_gh() {
+        let args = attest_args(Path::new("a.tar.xz"), "o/n");
+        let pos = args
+            .iter()
+            .position(|a| a == "--signer-workflow")
+            .expect("--signer-workflow");
+        assert_eq!(args[pos + 1], "o/n/.github/workflows/release.yml");
+        let missing = "smith-test-no-such-gh-binary";
+        let err = attest_with(missing, Path::new("a.tar.xz"), "o/n", false)
+            .expect_err("no gh must install nothing");
+        assert!(err.to_string().contains("nothing was installed"), "{err}");
+        assert!(attest_with(missing, Path::new("a.tar.xz"), "o/n", true).is_ok());
     }
 
     #[test]

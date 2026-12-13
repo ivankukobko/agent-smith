@@ -64,8 +64,7 @@ impl WebFetch {
                 let first = attempt.previous().first();
                 let next = attempt.url();
                 let same_host = first.is_some_and(|first| same_site(first, next));
-                let no_downgrade = first
-                    .is_some_and(|first| !(first.scheme() == "https" && next.scheme() == "http"));
+                let no_downgrade = !downgrades(attempt.previous(), next);
                 let no_creds = next.username().is_empty() && next.password().is_none();
                 if attempt.previous().len() > MAX_REDIRECTS {
                     attempt.error("too many redirects")
@@ -218,6 +217,12 @@ pub fn is_public(ip: IpAddr) -> bool {
             true
         }
     }
+}
+
+/// Whether following a redirect to `next` after `previous` goes back to `http` once any hop was `https`
+/// (`http` → `https` → `http` too, not only a direct `https` → `http`).
+fn downgrades(previous: &[url::Url], next: &url::Url) -> bool {
+    next.scheme() != "https" && previous.iter().any(|u| u.scheme() == "https")
 }
 
 /// Whether a redirect from `a` to `b` stays on the same site (`www.` in front or not) and port (allowing
@@ -537,6 +542,27 @@ fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirect_chain_never_goes_back_to_http_after_https() {
+        let u = |s: &str| url::Url::parse(s).expect("url");
+        assert!(downgrades(
+            &[u("https://a.example/")],
+            &u("http://a.example/")
+        ));
+        assert!(downgrades(
+            &[u("http://a.example/"), u("https://a.example/")],
+            &u("http://a.example/")
+        ));
+        assert!(!downgrades(
+            &[u("http://a.example/")],
+            &u("https://a.example/")
+        ));
+        assert!(!downgrades(
+            &[u("http://a.example/")],
+            &u("http://a.example/x")
+        ));
+    }
 
     #[test]
     fn proxies_come_from_the_environment_in_any_case() {
