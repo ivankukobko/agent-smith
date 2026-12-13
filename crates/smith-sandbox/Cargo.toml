@@ -14,7 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+# `fs` for the guard's directory-relative, no-follow file operations.
+rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # `thread` for unshare, `net` for the netlink message that brings the private loopback up.
