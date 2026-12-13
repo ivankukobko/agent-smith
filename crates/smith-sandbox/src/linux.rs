@@ -1,4 +1,9 @@
 //! Linux: Landlock for files, seccomp for the network, applied by the helper to itself before `exec`.
+//!
+//! Without the network, a command first gets a network namespace of its own where unprivileged user namespaces
+//! are allowed: its only interface is a loopback nobody else is on, so tests can start servers on localhost and
+//! reach them, while the host's localhost services stay out of reach. Where that isn't possible (inside Docker
+//! with its default profile, or Ubuntu's AppArmor restriction), seccomp refuses all networking as before.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -100,6 +105,8 @@ fn confine(spec: &Spec) -> Result<(), String> {
     ruleset = ruleset
         .scope(Scope::Signal)
         .map_err(|e| format!("Landlock: {e}"))?;
+    // Before Landlock, which takes away writes to /proc.
+    let loopback = !spec.network && private_loopback().is_ok();
     let status = ruleset
         .create()
         .and_then(|r| r.add_rules(path_beneath_rules(&readable, read)))
@@ -111,7 +118,7 @@ fn confine(spec: &Spec) -> Result<(), String> {
         return Err("Landlock is not supported by this kernel".into());
     }
     if !spec.network {
-        deny_network()?;
+        deny_network(loopback)?;
     }
     Ok(())
 }
@@ -123,6 +130,7 @@ fn confine(spec: &Spec) -> Result<(), String> {
 /// processes outside it or reach abstract Unix sockets. The domain handles only making device nodes, so no file
 /// access is held back. Then the seccomp network filter, as in the OS backend.
 fn confine_in_container(spec: &Spec) -> Result<(), String> {
+    let loopback = !spec.network && private_loopback().is_ok();
     let mut ruleset = landlock::Ruleset::default()
         .handle_access(AccessFs::MakeChar | AccessFs::MakeBlock)
         .map_err(|e| format!("Landlock: {e}"))?;
@@ -140,9 +148,101 @@ fn confine_in_container(spec: &Spec) -> Result<(), String> {
         return Err("Landlock is not supported by this kernel".into());
     }
     if !spec.network {
-        deny_network()?;
+        deny_network(loopback)?;
     }
     Ok(())
+}
+
+/// Moves this process into a new user and network namespace and brings its loopback interface up. The user
+/// namespace maps only smith's own user and group, so files keep their owners and nothing gains privileges on
+/// the host; the capabilities the process holds in it are lost at `exec`, as it isn't root there. Fails where
+/// unprivileged user namespaces aren't allowed; a failure after the namespace exists leaves the command in a
+/// network namespace with no usable interface, which is no worse than none.
+fn private_loopback() -> Result<(), String> {
+    use rustix::thread::UnshareFlags;
+    let (uid, gid) = (
+        rustix::process::getuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+    );
+    // `unshare` is deprecated because sharing file tables (CLONE_FILES) can break other threads' invariants;
+    // the helper has a single thread and doesn't use that flag.
+    #[allow(deprecated)]
+    rustix::thread::unshare(UnshareFlags::NEWUSER | UnshareFlags::NEWNET)
+        .map_err(|e| format!("unshare: {e}"))?;
+    let write = |file: &str, text: String| {
+        std::fs::write(format!("/proc/self/{file}"), text).map_err(|e| format!("{file}: {e}"))
+    };
+    write("setgroups", "deny".into())?;
+    write("uid_map", format!("{uid} {uid} 1"))?;
+    write("gid_map", format!("{gid} {gid} 1"))?;
+    loopback_up()
+}
+
+/// `ip link set lo up`, as one netlink request (`RTM_NEWLINK` with `IFF_UP`), checked by its acknowledgement.
+fn loopback_up() -> Result<(), String> {
+    use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
+    const RTM_NEWLINK: u16 = 16;
+    const NLM_F_REQUEST: u16 = 1;
+    const NLM_F_ACK: u16 = 4;
+    const NLMSG_ERROR: u16 = 2;
+    const IFF_UP: u32 = 1;
+    let err = |what: &str, e: rustix::io::Errno| format!("bringing up the loopback: {what}: {e}");
+    let inet = rustix::net::socket(AddressFamily::INET, SocketType::DGRAM, None)
+        .map_err(|e| err("socket", e))?;
+    let index = rustix::net::netdevice::name_to_index(&inet, "lo").map_err(|e| err("lo", e))?;
+    // NETLINK_ROUTE is protocol 0.
+    let nl = rustix::net::socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| err("netlink", e))?;
+    // struct nlmsghdr (16 bytes), then struct ifinfomsg (16 bytes), in the machine's byte order.
+    let mut msg = Vec::with_capacity(32);
+    msg.extend_from_slice(&32u32.to_ne_bytes());
+    msg.extend_from_slice(&RTM_NEWLINK.to_ne_bytes());
+    msg.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+    msg.extend_from_slice(&1u32.to_ne_bytes()); // sequence number
+    msg.extend_from_slice(&0u32.to_ne_bytes()); // port id: the kernel fills it in
+    msg.extend_from_slice(&[0, 0]); // family AF_UNSPEC, padding
+    msg.extend_from_slice(&0u16.to_ne_bytes()); // device type
+    msg.extend_from_slice(&index.to_ne_bytes());
+    msg.extend_from_slice(&IFF_UP.to_ne_bytes()); // flags
+    msg.extend_from_slice(&IFF_UP.to_ne_bytes()); // which flags change
+    rustix::net::send(&nl, &msg, SendFlags::empty()).map_err(|e| err("send", e))?;
+    let mut reply = [0u8; 256];
+    let (got, _) =
+        rustix::net::recv(&nl, &mut reply[..], RecvFlags::empty()).map_err(|e| err("recv", e))?;
+    let word = |at: usize| {
+        reply
+            .get(at..at + 4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+    };
+    let kind = reply
+        .get(4..6)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_ne_bytes);
+    // An acknowledgement is an NLMSG_ERROR message whose error code is 0.
+    match (got >= 20, kind, word(16).map(i32::from_ne_bytes)) {
+        (true, Some(NLMSG_ERROR), Some(0)) => Ok(()),
+        (true, Some(NLMSG_ERROR), Some(code)) => Err(format!(
+            "bringing up the loopback: {}",
+            std::io::Error::from_raw_os_error(-code)
+        )),
+        _ => Err("bringing up the loopback: unexpected netlink reply".into()),
+    }
+}
+
+/// For `smith __sandbox-loopback-probe`: exit 0 when a process here can get a private loopback and talk to
+/// itself over it, 1 otherwise. Run by smith at startup to tell the model and `smith doctor` what to expect.
+pub fn probe_loopback() -> i32 {
+    let works = private_loopback().is_ok()
+        && std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr().map(|a| (l, a)))
+            .and_then(|(_l, addr)| std::net::TcpStream::connect(addr))
+            .is_ok();
+    i32::from(!works)
 }
 
 /// The absolute deny patterns as directories/files to cut out of the readable tree, with symlinks resolved too.
@@ -224,48 +324,19 @@ fn grant(
 /// inside a struct seccomp can't read, so an unconnected datagram socket could reach any Unix socket (a session
 /// bus, `sd_notify`, Docker) by path. Without `connect` such a socket has no other use, so nothing that worked is
 /// lost; `socketpair` (pipes between processes) is untouched.
-fn deny_network() -> Result<(), String> {
+///
+/// With a private `loopback` (the command is in a network namespace of its own) IP sockets are allowed, with
+/// everything that goes with them, since all they can reach is that loopback; every other kind of socket is
+/// refused, Unix ones included, because with `connect` allowed they could reach the host's Unix sockets by path.
+fn deny_network(loopback: bool) -> Result<(), String> {
     let err = |e: seccompiler::BackendError| format!("seccomp: {e}");
     let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(err)?;
-    let not_unix = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Dword,
-        SeccompCmpOp::Ne,
-        u64::try_from(libc::AF_UNIX).unwrap_or(1),
-    )
-    .map_err(err)?;
-    let has_dest =
-        SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0).map_err(err)?;
-    // The socket type without its SOCK_NONBLOCK / SOCK_CLOEXEC flags. AF_UNIX turns SOCK_RAW into SOCK_DGRAM.
-    let unix_type = |kind: i32| -> Result<SeccompRule, String> {
-        let cond = SeccompCondition::new(
-            1,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::MaskedEq(0xf),
-            u64::try_from(kind).unwrap_or(0),
-        )
-        .map_err(err)?;
-        SeccompRule::new(vec![cond]).map_err(err)
+    let mut rules = if loopback {
+        loopback_rules()?
+    } else {
+        no_network_rules()?
     };
-    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    rules.insert(
-        libc::SYS_socket,
-        vec![
-            SeccompRule::new(vec![not_unix]).map_err(err)?,
-            unix_type(libc::SOCK_DGRAM)?,
-            unix_type(libc::SOCK_RAW)?,
-            unix_type(libc::SOCK_SEQPACKET)?,
-        ],
-    );
-    rules.insert(libc::SYS_connect, vec![]);
-    rules.insert(libc::SYS_bind, vec![]);
-    rules.insert(libc::SYS_listen, vec![]);
-    rules.insert(libc::SYS_accept, vec![]);
-    rules.insert(libc::SYS_accept4, vec![]);
-    rules.insert(
-        libc::SYS_sendto,
-        vec![SeccompRule::new(vec![has_dest]).map_err(err)?],
-    );
+    // io_uring does its I/O outside the reach of seccomp.
     rules.insert(libc::SYS_io_uring_setup, vec![]);
     rules.insert(libc::SYS_io_uring_enter, vec![]);
     rules.insert(libc::SYS_io_uring_register, vec![]);
@@ -280,6 +351,77 @@ fn deny_network() -> Result<(), String> {
     let program: BpfProgram = filter.try_into().map_err(err)?;
     let program = guard_x32(program, eperm);
     seccompiler::apply_filter(&program).map_err(|e| format!("seccomp: {e}"))
+}
+
+fn seccomp_err(e: seccompiler::BackendError) -> String {
+    format!("seccomp: {e}")
+}
+
+/// `socket` is refused unless it makes an IPv4 or IPv6 socket.
+fn loopback_rules() -> Result<BTreeMap<i64, Vec<SeccompRule>>, String> {
+    let family_isnt = |family: i32| {
+        SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Ne,
+            u64::try_from(family).unwrap_or(0),
+        )
+        .map_err(seccomp_err)
+    };
+    let not_ip = SeccompRule::new(vec![
+        family_isnt(libc::AF_INET)?,
+        family_isnt(libc::AF_INET6)?,
+    ])
+    .map_err(seccomp_err)?;
+    Ok(BTreeMap::from([(libc::SYS_socket, vec![not_ip])]))
+}
+
+/// No network at all: only Unix stream sockets, which can't connect.
+fn no_network_rules() -> Result<BTreeMap<i64, Vec<SeccompRule>>, String> {
+    let not_unix = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Ne,
+        u64::try_from(libc::AF_UNIX).unwrap_or(1),
+    )
+    .map_err(seccomp_err)?;
+    let has_dest = SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0)
+        .map_err(seccomp_err)?;
+    // The socket type without its SOCK_NONBLOCK / SOCK_CLOEXEC flags. AF_UNIX turns SOCK_RAW into SOCK_DGRAM.
+    let unix_type = |kind: i32| -> Result<SeccompRule, String> {
+        let cond = SeccompCondition::new(
+            1,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(0xf),
+            u64::try_from(kind).unwrap_or(0),
+        )
+        .map_err(seccomp_err)?;
+        SeccompRule::new(vec![cond]).map_err(seccomp_err)
+    };
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    rules.insert(
+        libc::SYS_socket,
+        vec![
+            SeccompRule::new(vec![not_unix]).map_err(seccomp_err)?,
+            unix_type(libc::SOCK_DGRAM)?,
+            unix_type(libc::SOCK_RAW)?,
+            unix_type(libc::SOCK_SEQPACKET)?,
+        ],
+    );
+    for call in [
+        libc::SYS_connect,
+        libc::SYS_bind,
+        libc::SYS_listen,
+        libc::SYS_accept,
+        libc::SYS_accept4,
+    ] {
+        rules.insert(call, vec![]);
+    }
+    rules.insert(
+        libc::SYS_sendto,
+        vec![SeccompRule::new(vec![has_dest]).map_err(seccomp_err)?],
+    );
+    Ok(rules)
 }
 
 #[cfg(target_arch = "x86_64")]

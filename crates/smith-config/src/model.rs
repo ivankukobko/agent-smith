@@ -528,6 +528,12 @@ pub struct SandboxConfig {
     /// runs with your full permissions once you say yes. `false`: the model can't ask. A project can only turn
     /// this off, trusted or not.
     pub allow_unsandboxed: bool,
+    /// macOS: let sandboxed commands use localhost while the network is off, so tests can start and reach local
+    /// servers. macOS has one localhost for everything, so commands can then also reach every service listening
+    /// on it on this machine (local model servers, other agents, databases). Linux doesn't need this: there
+    /// commands get a private localhost of their own where the kernel allows it. A project can only turn this
+    /// off, trusted or not.
+    pub allow_localhost: bool,
     /// Extra writable directories for commands, besides the workspace, temp dirs and build caches. `~/` is the
     /// home directory; directories that don't exist are skipped.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -542,6 +548,7 @@ impl Default for SandboxConfig {
             mode: SandboxMode::default(),
             network: false,
             allow_unsandboxed: true,
+            allow_localhost: false,
             writable_roots: Vec::new(),
             limits: SandboxLimits::default(),
         }

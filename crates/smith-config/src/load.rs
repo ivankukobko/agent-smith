@@ -340,6 +340,8 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                         config.sandbox.network = false;
                     } else if sk == "allow_unsandboxed" && !project.sandbox.allow_unsandboxed {
                         config.sandbox.allow_unsandboxed = false;
+                    } else if sk == "allow_localhost" && !project.sandbox.allow_localhost {
+                        config.sandbox.allow_localhost = false;
                     } else if sk == "limits" {
                         // Limits can only get tighter: a lower non-zero value, or one where there was none.
                         let limits = sub("sandbox")
@@ -485,12 +487,17 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
 
     // Whether the system and user layers let the model ask to run commands outside the sandbox: a project,
     // trusted or not, can only turn that off.
-    let user_allows_unsandboxed = merged
-        .get("sandbox")
-        .and_then(Value::as_table)
-        .and_then(|t| t.get("allow_unsandboxed"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let user_sandbox_flag = |key: &str, default: bool| {
+        merged
+            .get("sandbox")
+            .and_then(Value::as_table)
+            .and_then(|t| t.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(default)
+    };
+    let user_allows_unsandboxed = user_sandbox_flag("allow_unsandboxed", true);
+    // The same for localhost on macOS, which opens every local service to commands.
+    let user_allows_localhost = user_sandbox_flag("allow_localhost", false);
     let mut project_info = None;
     let mut untrusted = None;
     if let Some((root, file)) = find_project(&opts.cwd)
@@ -539,6 +546,7 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
         None => Vec::new(),
     };
     config.sandbox.allow_unsandboxed &= user_allows_unsandboxed;
+    config.sandbox.allow_localhost &= user_allows_localhost;
 
     let mut problems = Vec::new();
     let mut apply_overrides =

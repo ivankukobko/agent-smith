@@ -17,6 +17,8 @@ serde_json.workspace = true
 rustix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# `thread` for unshare, `net` for the netlink message that brings the private loopback up.
+rustix = { workspace = true, features = ["thread", "net"] }
 landlock.workspace = true
 libc.workspace = true
 seccompiler.workspace = true

@@ -81,7 +81,7 @@ pub(crate) fn build_session(
     }
     let sandbox_note = sandbox
         .as_ref()
-        .map(|sb| sandbox_prompt(sb.spec(), config.sandbox.allow_unsandboxed));
+        .map(|sb| sandbox_prompt(sb, config.sandbox.allow_unsandboxed));
     let mcp = start_mcp(&config, &workspace, sandbox.as_deref(), editor_servers);
     notices.extend(mcp.notices);
     let sandbox_for_diff = sandbox.clone();
@@ -238,7 +238,9 @@ pub(crate) fn command_sandbox(
         &writable,
         config.sandbox.network,
     );
-    let sandbox = Sandbox::new(backend, spec, helper).with_limits(limits(config));
+    let sandbox = Sandbox::new(backend, spec, helper)
+        .with_limits(limits(config))
+        .with_localhost(config.sandbox.allow_localhost);
     if let Err(why) = sandbox.check_dir(workspace.root()) {
         return (None, Some(without(&why)));
     }
@@ -383,12 +385,40 @@ pub(crate) fn start_mcp(
     started
 }
 
+/// What `localhost` means for sandboxed commands, for `smith sandbox` and `smith doctor`.
+pub(crate) fn localhost_status(sandbox: &Sandbox) -> &'static str {
+    let macos = sandbox.backend() == smith_sandbox::Backend::MacosSeatbelt;
+    match (sandbox.spec().network, sandbox.localhost(), macos) {
+        (true, _, _) => "allowed, with the network",
+        (false, true, true) => {
+            "allowed, and with it every service listening on this Mac's localhost (sandbox.allow_localhost)"
+        }
+        (false, false, true) => {
+            "blocked; sandbox.allow_localhost = true opens it, and with it every service listening on this Mac's \
+             localhost"
+        }
+        (false, true, false) => {
+            "private to each command: servers it starts work, the host's aren't there"
+        }
+        (false, false, false) => {
+            "blocked: a private one needs unprivileged user namespaces, which this system doesn't allow"
+        }
+    }
+}
+
 /// What the model should know about the sandbox, so it doesn't fight it.
-fn sandbox_prompt(spec: &smith_sandbox::Spec, allow_unsandboxed: bool) -> String {
-    let network = if spec.network {
-        "they have network access"
-    } else {
-        "they have no network access (no downloads, package installs or git fetch/push)"
+fn sandbox_prompt(sandbox: &Sandbox, allow_unsandboxed: bool) -> String {
+    let spec = sandbox.spec();
+    let network = match (spec.network, sandbox.localhost()) {
+        (true, _) => "they have network access",
+        (false, true) => {
+            "they have no network access (no downloads, package installs or git fetch/push), but servers they \
+             start on localhost work"
+        }
+        (false, false) => {
+            "they have no network access (no downloads, package installs or git fetch/push), not even to \
+             localhost, so tests that start a local server fail"
+        }
     };
     // What to do when the sandbox is in the way: never work around it; ask to leave it where that's allowed.
     let way_out = if allow_unsandboxed {

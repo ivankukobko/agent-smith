@@ -199,6 +199,14 @@ preferences daemon, so `defaults write` changes nothing); with `network = true` 
 server's certificate is trusted. Neither sandbox lets commands write to your terminal (`/dev/tty`).
 Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
 
+Without the network, localhost depends on the system. On Linux each command gets a private localhost of its own
+where unprivileged user namespaces are allowed, so tests can start a server and reach it, while servers on your
+machine's localhost stay out of reach. Docker's default profile and Ubuntu's AppArmor restriction don't allow
+them; commands there get no localhost at all. macOS has a single localhost for everything, so it is closed unless
+you set `sandbox.allow_localhost = true`. That lets commands reach every service listening on localhost too
+(local model servers, databases, other agents' servers), so turn it on only if you need it; a project can't turn
+it on. `smith sandbox` and `smith doctor` say which you have.
+
 When the sandbox is in the way of something you need (`git init`, a tool that must reach the network), the model
 can ask to run that one command outside it, saying why. That always asks you, in every approval mode, `auto`
 included: the prompt says "outside the sandbox" and shows the model's reason. "Always" covers only the same

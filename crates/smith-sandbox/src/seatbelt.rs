@@ -99,6 +99,15 @@ pub fn profile(spec: &Spec) -> String {
     }
     if !spec.network {
         p.push_str("(deny network*)\n");
+        if spec.localhost {
+            // Servers on localhost and connections to them, nothing else. Seatbelt can't keep a command from
+            // listening on every interface, but it can't send to anything but localhost, so nothing gets out.
+            p.push_str(
+                "(allow network-bind (local ip \"localhost:*\"))\n\
+                 (allow network-inbound (local ip \"localhost:*\"))\n\
+                 (allow network-outbound (remote ip \"localhost:*\"))\n",
+            );
+        }
     }
     // Restrict Mach IPC so sandboxed commands cannot reach LaunchServices, launchd, AppleEvents,
     // pasteboard, or Keychain/SecurityServer.
@@ -293,6 +302,7 @@ mod tests {
             deny: vec!["/h/.ssh/**".into(), "**/.env".into()],
             protected: vec![PathBuf::from("/w/.git/hooks")],
             network: false,
+            localhost: false,
             container: false,
             limits: crate::Limits::default(),
         };
@@ -311,6 +321,13 @@ mod tests {
             assert!(p.contains(part), "{part} missing from\n{p}");
         }
         assert!(!p.contains("/dev/tty"), "tty must not be writable\n{p}");
+        assert!(!p.contains("localhost"), "no localhost unless asked\n{p}");
+        let local = profile(&Spec {
+            localhost: true,
+            ..spec.clone()
+        });
+        assert!(local.contains("(deny network*)"));
+        assert!(local.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
         let open = profile(&Spec {
             network: true,
             ..spec

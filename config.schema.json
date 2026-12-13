@@ -58,6 +58,7 @@
         "mode": "os",
         "network": false,
         "allow_unsandboxed": true,
+        "allow_localhost": false,
         "limits": {
           "max_processes": 4096,
           "max_file_size_mb": 4096,
@@ -438,6 +439,11 @@
           "description": "Let the model ask to run a command outside the sandbox when the sandbox is in its way (`git init`, a\ntool that needs the network), saying why. Such a command always asks you, in every approval mode, and\nruns with your full permissions once you say yes. `false`: the model can't ask. A project can only turn\nthis off, trusted or not.",
           "type": "boolean",
           "default": true
+        },
+        "allow_localhost": {
+          "description": "macOS: let sandboxed commands use localhost while the network is off, so tests can start and reach local\nservers. macOS has one localhost for everything, so commands can then also reach every service listening\non it on this machine (local model servers, other agents, databases). Linux doesn't need this: there\ncommands get a private localhost of their own where the kernel allows it. A project can only turn this\noff, trusted or not.",
+          "type": "boolean",
+          "default": false
         },
         "writable_roots": {
           "description": "Extra writable directories for commands, besides the workspace, temp dirs and build caches. `~/` is the\nhome directory; directories that don't exist are skipped.",
