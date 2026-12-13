@@ -14,13 +14,14 @@
 //! A background process can still write after the restore; the command's process group is killed when it ends.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Most entries and bytes snapshotted per protected path. Beyond them the path is reported as not guarded.
 const MAX_ENTRIES: usize = 4096;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
+// Outside Unix the guard is never used (there is no sandbox), so nothing builds an entry there.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     Dir,
@@ -118,10 +119,11 @@ impl Guard {
 }
 
 /// The snapshot's entries directly under `rel`, by name.
+#[cfg(unix)]
 fn children<'a>(
     snapshot: &'a BTreeMap<PathBuf, Entry>,
     rel: &Path,
-) -> impl Iterator<Item = (&'a OsStr, &'a Entry)> {
+) -> impl Iterator<Item = (&'a std::ffi::OsStr, &'a Entry)> {
     snapshot.iter().filter_map(move |(path, entry)| {
         (path.parent() == Some(rel) && !path.as_os_str().is_empty())
             .then(|| path.file_name().map(|name| (name, entry)))
