@@ -154,6 +154,7 @@ pub(crate) fn doctor(out: &mut impl Write, opts: &LoadOptions, offline: bool) ->
     check_sandbox(report.section("Sandbox"), config, &root);
     check_mcp(report.section("MCP servers"), config);
     check_workspace(report.section("Workspace"), &root);
+    check_updates(report.section("Updates"), offline);
 
     report.print(out)?;
     Ok(if report.count(Level::Fail) > 0 {
@@ -507,6 +508,30 @@ pub(crate) fn find_program(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .flat_map(|dir| candidates.iter().map(move |c| dir.join(c)))
         .find(|p| p.is_file())
+}
+
+/// Whether `smith update` can work here: it needs the GitHub CLI, signed in, to check a release's attestation.
+fn check_updates(findings: &mut Vec<(Level, String)>, offline: bool) {
+    if !crate::update::installed_by_installer() {
+        findings.push((
+            Level::Info,
+            "smith update leaves this smith alone: the release installer didn't put it here".into(),
+        ));
+        return;
+    }
+    match crate::update::gh_missing(!offline) {
+        None if offline => findings.push((
+            Level::Ok,
+            "smith update can check releases with the GitHub CLI (gh); whether it's signed in isn't checked \
+             (--offline)"
+                .into(),
+        )),
+        None => findings.push((
+            Level::Ok,
+            "smith update can check releases with the GitHub CLI (gh), signed in".into(),
+        )),
+        Some(missing) => findings.push((Level::Warn, missing)),
+    }
 }
 
 fn check_workspace(findings: &mut Vec<(Level, String)>, root: &Path) {
