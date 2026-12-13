@@ -157,6 +157,37 @@ fn the_network_is_off_unless_enabled() {
 }
 
 #[test]
+fn unix_datagrams_cannot_reach_sockets_outside() {
+    // `sendmsg` names its destination where seccomp can't see it; a datagram socket must not reach a Unix
+    // socket outside the sandbox (a session bus, `sd_notify`, Docker) by path.
+    let outside = tempfile::tempdir().expect("tempdir");
+    let path = outside.path().join("s");
+    let sock = std::os::unix::net::UnixDatagram::bind(&path).expect("bind");
+    sock.set_nonblocking(true).expect("nonblocking");
+    let fx = fixture("");
+    let probe = format!(
+        "command -v python3 >/dev/null || {{ echo no-python; exit 0; }}; python3 -c 'import socket; \
+         s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); \
+         s.sendmsg([b\"escaped\"], [], 0, \"{}\"); print(\"sent\")' 2>&1 || echo refused; echo done",
+        path.display()
+    );
+    let Some(out) = run(&fx, &probe) else {
+        return;
+    };
+    if out.contains("no-python") {
+        eprintln!("skipping: no python3");
+        return;
+    }
+    assert!(out.contains("done"), "{out}");
+    assert!(
+        out.lines().any(|l| l == "refused") && !out.lines().any(|l| l == "sent"),
+        "{out}"
+    );
+    let mut buf = [0u8; 16];
+    assert!(sock.recv(&mut buf).is_err(), "a datagram arrived: {out}");
+}
+
+#[test]
 fn the_agents_environment_is_out_of_reach() {
     let fx = fixture("");
     let Some(out) = run(

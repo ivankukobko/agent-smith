@@ -157,6 +157,30 @@ fn stop_name(stop: &StopReason) -> String {
     }
 }
 
+/// Writes the final answer to `root/ANSWER_FILE`. The agent ran in that workspace, so whatever is at that path
+/// now is its doing: a link there (to `~/.zshrc`, say) must not make this unsandboxed process write elsewhere. So
+/// whatever is there is removed (a link itself, not its target), and the file is created anew without following
+/// links; if something reappears in between, this fails rather than writing through it.
+fn write_answer(root: &Path, text: &str) -> Result<()> {
+    let path = root.join(ANSWER_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => bail!("{} is a directory", path.display()),
+        Ok(_) => std::fs::remove_file(&path)
+            .with_context(|| format!("cannot remove {}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot check {}", path.display())),
+    }
+    // `create_new` is O_CREAT | O_EXCL, which never follows a link at the last component.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
+}
+
 /// Runs `task` once in a new temporary workspace; with `keep`, leaves it there and returns its path.
 fn run_once(
     opts: &LoadOptions,
@@ -192,7 +216,7 @@ fn run_once(
         } else {
             session.run(&task.file.prompt, &mut ignore, cancel).await?
         };
-        std::fs::write(root.join(ANSWER_FILE), &report.text)?;
+        write_answer(&root, &report.text)?;
         let check = session.run_check_command(&task.file.check, cancel).await;
         anyhow::Ok((report, check))
     })?;
@@ -397,5 +421,32 @@ mod tests {
         assert!(load_tasks(dir.path(), &["c".into()]).is_err());
         task("bad", "prompt = \"p\"\ncheck = \"true\"\ntimeout = 3\n");
         assert!(load_tasks(dir.path(), &[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_answer_is_not_written_through_a_link_the_agent_left() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "precious").expect("write");
+        let root = dir.path().join("ws");
+        std::fs::create_dir(&root).expect("mkdir");
+        std::os::unix::fs::symlink(&outside, root.join(ANSWER_FILE)).expect("symlink");
+
+        write_answer(&root, "the answer").expect("write answer");
+
+        assert_eq!(std::fs::read_to_string(&outside).expect("read"), "precious");
+        let meta = std::fs::symlink_metadata(root.join(ANSWER_FILE)).expect("meta");
+        assert!(meta.is_file());
+        assert_eq!(
+            std::fs::read_to_string(root.join(ANSWER_FILE)).expect("read"),
+            "the answer"
+        );
+        // A plain file left there is replaced too.
+        write_answer(&root, "again").expect("rewrite");
+        assert_eq!(
+            std::fs::read_to_string(root.join(ANSWER_FILE)).expect("read"),
+            "again"
+        );
     }
 }

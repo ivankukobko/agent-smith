@@ -336,9 +336,12 @@ impl Policy {
         {
             return None;
         }
+        // Programs whose flags can't make them run other programs or write files, so "always" for `ls -la` can
+        // cover `ls` with any flags. Not `rg` (`--pre`), `fd` (`-x`), `sort` (`-o`, `--compress-program`), `tree`
+        // (`-o`): their "always" is for that exact flag.
         const BARE_FLAG_SAFE: &[&str] = &[
-            "ls", "cat", "head", "tail", "wc", "grep", "rg", "fd", "pwd", "echo", "stat", "file",
-            "which", "uname", "date", "tree", "diff", "sort", "uniq", "cut", "tr", "true", "false",
+            "ls", "cat", "head", "tail", "wc", "grep", "pwd", "echo", "stat", "file", "which",
+            "uname", "date", "diff", "uniq", "cut", "tr", "true", "false",
         ];
         const NO_ALWAYS: &[&str] = &[
             "rm", "mv", "dd", "chmod", "chown", "chgrp", "ln", "cp", "truncate", "tee",
@@ -757,6 +760,17 @@ mod tests {
             p.approval_scope("shell", &with_write),
             None,
             "redirected write must not scope to bare echo"
+        );
+        for cmd in ["rg -n x", "fd -e rs", "sort -u f", "tree -L 2"] {
+            assert_eq!(
+                p.approval_scope("shell", &line(cmd)),
+                None,
+                "{cmd}: a flag of this program can run commands or write files"
+            );
+        }
+        assert_eq!(
+            p.approval_scope("shell", &line("ls -la")),
+            Some("ls".into())
         );
     }
 

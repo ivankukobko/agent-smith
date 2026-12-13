@@ -404,8 +404,9 @@ async fn discover(
     };
     let server = match first_json(client, &candidates).await {
         Some(m) => {
-            let methods = strings(&m["code_challenge_methods_supported"]);
-            if !methods.is_empty() && !methods.iter().any(|x| x == "S256") {
+            // The MCP spec: without `code_challenge_methods_supported` the server doesn't support PKCE, and the
+            // client must not go on (the code could then be redeemed by whoever intercepts it).
+            if !supports_s256(&m) {
                 return Err(McpError::Protocol(
                     "the authorization server doesn't support PKCE with S256".into(),
                 ));
@@ -480,6 +481,13 @@ async fn first_json(client: &reqwest::Client, urls: &[String]) -> Option<Value> 
         }
     }
     None
+}
+
+/// Whether authorization server metadata `m` says it does PKCE with S256; a missing list means it doesn't.
+fn supports_s256(m: &Value) -> bool {
+    strings(&m["code_challenge_methods_supported"])
+        .iter()
+        .any(|x| x == "S256")
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -830,6 +838,19 @@ mod tests {
             client_id: None,
             scopes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn pkce_s256_must_be_advertised() {
+        assert!(supports_s256(
+            &serde_json::json!({"code_challenge_methods_supported": ["plain", "S256"]})
+        ));
+        assert!(!supports_s256(
+            &serde_json::json!({"code_challenge_methods_supported": ["plain"]})
+        ));
+        assert!(!supports_s256(
+            &serde_json::json!({"authorization_endpoint": "https://a.example/authorize"})
+        ));
     }
 
     #[test]

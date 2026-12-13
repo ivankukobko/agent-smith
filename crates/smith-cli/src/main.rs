@@ -108,7 +108,7 @@ enum Command {
         /// Install this version (say, 0.5.0) instead of the latest.
         #[arg(long, value_name = "VERSION")]
         version: Option<String>,
-        /// Install even though gh can't check the build attestation.
+        /// Install without checking the build attestation (checking it needs the GitHub CLI, gh).
         #[arg(long)]
         skip_attestation: bool,
     },
