@@ -325,6 +325,35 @@ fn untrusted_project_can_turn_editor_mcp_servers_off_but_not_on() {
 }
 
 #[test]
+fn a_project_can_only_turn_unsandboxed_commands_off() {
+    // On by default.
+    assert!(Fixture::new().load().config.sandbox.allow_unsandboxed);
+
+    // Untrusted: off is taken, on is ignored.
+    let f = Fixture::new();
+    f.project("[sandbox]\nallow_unsandboxed = false");
+    assert!(!f.load().config.sandbox.allow_unsandboxed);
+    let f = Fixture::new();
+    f.user("[sandbox]\nallow_unsandboxed = false");
+    f.project("[sandbox]\nallow_unsandboxed = true");
+    let loaded = f.load();
+    assert!(!loaded.config.sandbox.allow_unsandboxed);
+    assert!(
+        loaded
+            .ignored_project_keys
+            .contains(&"sandbox.allow_unsandboxed".to_owned()),
+        "{:?}",
+        loaded.ignored_project_keys
+    );
+
+    // Trusted: still can't turn on what the user turned off.
+    f.trust_current_project();
+    let loaded = f.load();
+    assert!(loaded.project.expect("project").trusted);
+    assert!(!loaded.config.sandbox.allow_unsandboxed);
+}
+
+#[test]
 fn untrusted_project_can_stop_saving_sessions_but_not_keep_more() {
     let f = Fixture::new();
     f.user("[sessions]\nkeep = 10");

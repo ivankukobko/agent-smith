@@ -323,3 +323,111 @@ async fn editor_mcp_servers_start_with_the_session() {
             .all(|r| r.header("x-api-key") == Some("k3y"))
     );
 }
+
+/// A command the model asks to run outside the sandbox asks the editor's user even in auto mode, shows the model's
+/// reason, and once allowed runs without the sandbox (here `git init`, which the sandbox refuses).
+#[tokio::test(flavor = "multi_thread")]
+async fn running_outside_the_sandbox_asks_even_in_auto_mode() {
+    let call = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"shell\",\"arguments\":",
+        "\"{\\\"command\\\":\\\"git init -q\\\",\\\"outside_sandbox\\\":true,\\\"justification\\\":\\\"the sandbox won't let git create .git/hooks\\\"}\"",
+        "}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let server = FakeServer::start_model_api(vec![Reply::sse(call), Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("fresh");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(&work).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "default_model = \"fake/test-model\"\napproval = \"auto\"\n[providers.fake]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\n",
+            server.url
+        ),
+    )
+    .expect("write");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
+
+    let run = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_smith"))
+            .arg("acp")
+            .current_dir(tmp.path())
+            .env("AGENT_SMITH_CONFIG_DIR", &user)
+            .env("AGENT_SMITH_STATE_DIR", user.join("state"))
+            .env_remove("AGENT_SMITH_MODEL")
+            .env_remove("AGENT_SMITH_APPROVAL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn smith acp");
+        let mut agent = Agent {
+            stdin: child.stdin.take().expect("stdin"),
+            stdout: BufReader::new(child.stdout.take().expect("stdout")),
+            child,
+            frames: Vec::new(),
+        };
+        agent.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+        agent.response(1);
+        agent.send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": work, "mcpServers": []}}));
+        let session = agent.response(2);
+        let id = session["result"]["sessionId"].clone();
+        agent.send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": id, "prompt": [{"type": "text", "text": "make this a git repository"}]}}));
+
+        // Answer the permission request with "allow once", then wait for the prompt to end.
+        let mut asked = None;
+        loop {
+            let mut line = String::new();
+            let n = agent.stdout.read_line(&mut line).expect("read stdout");
+            assert!(n > 0, "agent closed stdout; frames: {:#?}", agent.frames);
+            let frame: Value = serde_json::from_str(&line).expect("json");
+            agent.frames.push(frame.clone());
+            if frame["method"] == "session/request_permission" {
+                asked = Some(frame.clone());
+                agent.send(json!({"jsonrpc": "2.0", "id": frame["id"],
+                    "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}}));
+            } else if frame["id"] == json!(3) && frame.get("method").is_none() {
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+        let asked = asked.expect("auto mode still asked");
+        let shown = asked["params"]["toolCall"].to_string();
+        drop(agent.stdin);
+        let out = agent.child.wait_with_output().expect("wait");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !shown.contains("OUTSIDE the sandbox") {
+            assert!(
+                std::env::var_os("SMITH_REQUIRE_SANDBOX").is_none_or(|v| v.is_empty()),
+                "SMITH_REQUIRE_SANDBOX is set but the command didn't run in one: {shown}\n{stderr}"
+            );
+            eprintln!("skipping: no sandbox here ({shown})");
+            return;
+        }
+        assert!(shown.contains("Run outside the sandbox"), "{shown}");
+        assert!(
+            shown.contains("the sandbox won't let git create .git/hooks"),
+            "{shown}"
+        );
+        assert!(work.join(".git/HEAD").is_file(), "git init ran: {stderr}");
+        let results = agent
+            .frames
+            .iter()
+            .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call_update")
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(results.contains("ran outside the sandbox"), "{results}");
+    });
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("timed out")
+        .expect("test thread");
+}

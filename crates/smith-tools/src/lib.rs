@@ -170,13 +170,19 @@ pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(ReadFile), Arc::new(GlobTool), Arc::new(GrepTool)]
 }
 
-/// The read tools, the editing tools, `shell` (inside `sandbox`, if any) and `web_fetch`. Whether edits and commands run,
-/// ask or are refused is up to the policy.
-pub fn default_tools(sandbox: Option<Arc<smith_sandbox::Sandbox>>) -> Vec<Arc<dyn Tool>> {
+/// The read tools, the editing tools, `shell` (inside `sandbox`, if any; with `allow_unsandboxed`, a command
+/// may ask to run outside it) and `web_fetch`. Whether edits and commands run, ask or are refused is up to the
+/// policy.
+pub fn default_tools(
+    sandbox: Option<Arc<smith_sandbox::Sandbox>>,
+    allow_unsandboxed: bool,
+) -> Vec<Arc<dyn Tool>> {
     let mut tools = read_only_tools();
     tools.push(Arc::new(WriteFile));
     tools.push(Arc::new(EditFile));
-    tools.push(Arc::new(Shell::detect(sandbox)));
+    tools.push(Arc::new(
+        Shell::detect(sandbox).allowing_escalation(allow_unsandboxed),
+    ));
     tools.push(Arc::new(TodoWrite));
     if let Ok(fetch) = WebFetch::new() {
         tools.push(Arc::new(fetch));

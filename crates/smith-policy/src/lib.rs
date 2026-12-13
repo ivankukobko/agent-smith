@@ -48,6 +48,11 @@ pub struct Action {
     pub opaque: Option<String>,
     /// Hosts the call talks to (web fetch), checked against `policy.web`.
     pub hosts: Vec<String>,
+    /// The commands asked to run outside the OS sandbox, for this reason (the model's, shown to the user).
+    /// Such a call always asks, whatever the mode and the allow rules, and is refused in read-only mode or
+    /// when `sandbox.allow_unsandboxed` is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsandboxed: Option<String>,
 }
 
 impl Action {
@@ -59,6 +64,7 @@ impl Action {
             commands: Vec::new(),
             opaque: None,
             hosts: Vec::new(),
+            unsandboxed: None,
         }
     }
 
@@ -277,6 +283,8 @@ pub struct Policy {
     web: smith_config::WebRules,
     /// Whether commands run inside an OS sandbox. Without one, `auto` mode asks before commands.
     sandboxed: bool,
+    /// Whether a command may ask to run outside the sandbox (`sandbox.allow_unsandboxed`).
+    allow_unsandboxed: bool,
 }
 
 impl Policy {
@@ -287,6 +295,7 @@ impl Policy {
             paths: PathGuard::new(&config.policy.paths, home)?,
             web: config.policy.web.clone(),
             sandboxed: false,
+            allow_unsandboxed: config.sandbox.allow_unsandboxed,
         })
     }
 
@@ -316,6 +325,17 @@ impl Policy {
     ///   for commands with redirects/writes, `ask` matches, opaque lines, destructive mutators, or flagged
     ///   invocations of multi-subcommand/interpreter programs (e.g. `git --no-pager`, `rm -f`, `python3 -c`).
     pub fn approval_scope(&self, tool: &str, action: &Action) -> Option<String> {
+        // Outside the sandbox: "always" covers only the same programs outside it, never the sandboxed scope
+        // (and the other way round), and never more than the sandboxed rules would.
+        if action.unsandboxed.is_some() && self.sandboxed {
+            let inside = Action {
+                unsandboxed: None,
+                ..action.clone()
+            };
+            return self
+                .approval_scope(tool, &inside)
+                .map(|scope| format!("outside the sandbox: {scope}"));
+        }
         if action.kind == ToolKind::Network {
             return match action.hosts.as_slice() {
                 [host] => Some(format!("{tool}:{host}")),
@@ -428,6 +448,31 @@ impl Policy {
         {
             if action.commands.is_empty() {
                 return Verdict::new(Deny, "no command");
+            }
+            // Asked to run outside the sandbox: deny rules still apply, nothing else can allow it. (Without a
+            // sandbox every command runs outside one anyway, and the rules below already account for that.)
+            if let Some(why) = action.unsandboxed.as_deref().filter(|_| self.sandboxed) {
+                if !self.allow_unsandboxed {
+                    return Verdict::new(
+                        Deny,
+                        "running commands outside the sandbox is turned off (sandbox.allow_unsandboxed = false)",
+                    );
+                }
+                if let Some(v) = action
+                    .commands
+                    .iter()
+                    .map(|argv| self.authorize_command(argv))
+                    .find(|v| v.decision == Deny)
+                {
+                    return v;
+                }
+                return Verdict::new(
+                    Ask,
+                    format!(
+                        "it asks to run OUTSIDE the sandbox, with your full access to files and the network. \
+                         Its reason: {why}"
+                    ),
+                );
             }
             if let Some(why) = &action.opaque {
                 // Deny rules still apply to the parts that could be read.
@@ -681,6 +726,74 @@ mod tests {
         action.commands = parsed.commands.into_iter().map(|c| c.argv).collect();
         action.opaque = parsed.opaque;
         action
+    }
+
+    fn outside(s: &str) -> Action {
+        Action {
+            unsandboxed: Some("git init needs .git/hooks".into()),
+            ..line(s)
+        }
+    }
+
+    #[test]
+    fn running_outside_the_sandbox_always_asks() {
+        // Even auto mode, even an allow rule: the user decides, and sees the reason.
+        for mode in [
+            ApprovalMode::Auto,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::Ask,
+        ] {
+            let v = policy(mode).authorize(&outside("git status"));
+            assert_eq!(v.decision, Decision::Ask, "{mode}");
+            assert!(v.reason.contains("OUTSIDE the sandbox"), "{}", v.reason);
+            assert!(
+                v.reason.contains("git init needs .git/hooks"),
+                "{}",
+                v.reason
+            );
+        }
+        // Deny rules and read-only mode still refuse.
+        assert_eq!(
+            policy(ApprovalMode::Auto)
+                .authorize(&outside("git push"))
+                .decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            policy(ApprovalMode::ReadOnly)
+                .authorize(&outside("git status"))
+                .decision,
+            Decision::Deny
+        );
+        // Turned off by the user: refused.
+        let mut cfg = Config::default();
+        cfg.sandbox.allow_unsandboxed = false;
+        let off = Policy::new(&cfg, None).expect("policy").with_sandbox(true);
+        let v = off.authorize(&outside("git init"));
+        assert_eq!(v.decision, Decision::Deny);
+        assert!(v.reason.contains("allow_unsandboxed"), "{}", v.reason);
+        // Without a sandbox there's nothing to leave: the usual rules.
+        let none = policy(ApprovalMode::Auto).with_sandbox(false);
+        assert_eq!(
+            none.authorize(&outside("git status")).decision,
+            Decision::Allow
+        );
+        assert_eq!(none.authorize(&outside("make")).decision, Decision::Ask);
+    }
+
+    #[test]
+    fn always_allowing_outside_the_sandbox_is_its_own_scope() {
+        let p = policy(ApprovalMode::Ask);
+        assert_eq!(
+            p.approval_scope("shell", &outside("git init")),
+            Some("outside the sandbox: git init".into())
+        );
+        assert_eq!(
+            p.approval_scope("shell", &line("git init")),
+            Some("git init".into())
+        );
+        assert_eq!(p.approval_scope("shell", &outside("echo $(id)")), None);
+        assert_eq!(p.approval_scope("shell", &outside("rm -f x")), None);
     }
 
     #[test]

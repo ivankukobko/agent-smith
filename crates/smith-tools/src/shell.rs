@@ -144,7 +144,22 @@ struct ShellArgs {
     cwd: Option<String>,
     /// Seconds before the command and everything it started is stopped. Default 120, at most 600.
     timeout_secs: Option<u64>,
+    /// Run outside the OS sandbox, with the user's full permissions (files, network). Only when the sandbox is
+    /// what stops a command the user needs (`git init` is denied, a command needs the network). The user is
+    /// always asked first and sees `justification`.
+    outside_sandbox: Option<bool>,
+    /// Why the command must run outside the sandbox, for the user. Required with `outside_sandbox`.
+    #[allow(dead_code)] // `action` reads it, for the policy and the user.
+    justification: Option<String>,
 }
+
+/// Longest justification passed on to the user.
+const MAX_JUSTIFICATION_CHARS: usize = 500;
+
+/// The description's addition when commands may ask to run outside the sandbox.
+const ESCALATION_NOTE: &str = " Commands run in a sandbox: they can write only in the workspace and temp \
+     directories, not `.git/hooks` or `.git/config`, and have no network. If the sandbox stops something the user \
+     needs, call again with outside_sandbox: true and a justification; the user is always asked.";
 
 /// Runs command lines, inside `sandbox` when there is one.
 #[derive(Debug)]
@@ -152,16 +167,22 @@ pub struct Shell {
     program: PathBuf,
     flag: &'static str,
     sandbox: Option<Arc<Sandbox>>,
+    /// Whether a call may ask to run outside the sandbox (`outside_sandbox`). Only with a sandbox.
+    escalation: bool,
+    description: String,
 }
 
 impl Shell {
     /// bash if it's installed in a usual place, else `/bin/sh`; `cmd.exe` on Windows.
     pub fn detect(sandbox: Option<Arc<Sandbox>>) -> Self {
+        let description = DESCRIPTION.to_owned();
         if cfg!(windows) {
             return Self {
                 program: PathBuf::from("cmd.exe"),
                 flag: "/C",
                 sandbox,
+                escalation: false,
+                description,
             };
         }
         let program = [
@@ -178,8 +199,47 @@ impl Shell {
             program,
             flag: "-c",
             sandbox,
+            escalation: false,
+            description,
         }
     }
+
+    /// Lets calls ask to run outside the sandbox (`outside_sandbox` with a justification), when there is a
+    /// sandbox to leave. The policy still asks the user every time.
+    #[must_use]
+    pub fn allowing_escalation(mut self, allowed: bool) -> Self {
+        self.escalation = allowed && self.sandbox.is_some();
+        self.description = if self.escalation {
+            format!("{DESCRIPTION}{ESCALATION_NOTE}")
+        } else {
+            DESCRIPTION.to_owned()
+        };
+        self
+    }
+}
+
+const DESCRIPTION: &str = "Run a shell command line in the workspace and get its output and exit code: builds, \
+     tests, linters, git. Use read_file, grep and glob to look at files, and edit_file or write_file to change them, \
+     rather than cat, sed or echo. Commands may need the user's approval; simple commands (no $(...), subshells, \
+     here-documents or sh -c) are easier to approve.";
+
+/// Whether `input` asks to run outside the sandbox.
+fn outside_sandbox(input: &Value) -> bool {
+    input.get("outside_sandbox").and_then(Value::as_bool) == Some(true)
+}
+
+/// Words in a failed command's output that suggest the sandbox refused something.
+fn looks_sandbox_denied(output: &str) -> bool {
+    [
+        "Operation not permitted",
+        "Permission denied",
+        "Read-only file system",
+        "Could not resolve host",
+        "Network is unreachable",
+        "Temporary failure in name resolution",
+    ]
+    .iter()
+    .any(|w| output.contains(w))
 }
 
 impl Tool for Shell {
@@ -187,15 +247,20 @@ impl Tool for Shell {
         "shell"
     }
 
-    fn description(&self) -> &'static str {
-        "Run a shell command line in the workspace and get its output and exit code: builds, tests, linters, git. \
-         Use read_file, grep and glob to look at files, and edit_file or write_file to change them, rather than \
-         cat, sed or echo. Commands may need the user's approval; simple commands (no $(...), subshells, \
-         here-documents or sh -c) are easier to approve."
+    fn description(&self) -> &str {
+        &self.description
     }
 
     fn input_schema(&self) -> Value {
-        schema_of::<ShellArgs>()
+        let mut schema = schema_of::<ShellArgs>();
+        // Not offered where it can't work: no sandbox to leave, or the user turned it off.
+        if !self.escalation
+            && let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        {
+            props.remove("outside_sandbox");
+            props.remove("justification");
+        }
+        schema
     }
 
     fn kind(&self) -> ToolKind {
@@ -206,17 +271,31 @@ impl Tool for Shell {
         let command = str_arg(input, "command")
             .ok_or_else(|| ToolError::InvalidInput("missing field `command`".into()))?;
         let start = ws.command_dir(str_arg(input, "cwd"))?;
-        Ok(command_action(
-            command,
-            &start,
-            smith_policy::home_dir().as_deref(),
-        ))
+        let mut action = command_action(command, &start, smith_policy::home_dir().as_deref());
+        if outside_sandbox(input) {
+            let why = str_arg(input, "justification").unwrap_or("").trim();
+            if why.is_empty() {
+                return Err(ToolError::InvalidInput(
+                    "outside_sandbox needs a justification: say why the command must run outside the sandbox"
+                        .into(),
+                ));
+            }
+            action.unsandboxed = Some(clip_line(
+                &why.split_whitespace().collect::<Vec<_>>().join(" "),
+                MAX_JUSTIFICATION_CHARS,
+            ));
+        }
+        Ok(action)
     }
 
     fn call(&self, ws: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult> {
-        let (program, flag, sandbox) = (self.program.clone(), self.flag, self.sandbox.clone());
+        let (program, flag, escalation) = (self.program.clone(), self.flag, self.escalation);
+        let sandbox = self.sandbox.clone();
         Box::pin(async move {
             let args: ShellArgs = parse_args(input)?;
+            // The policy asked the user before any call that runs outside the sandbox (or refused it).
+            let unsandboxed = escalation && args.outside_sandbox == Some(true);
+            let sandbox = sandbox.filter(|_| !unsandboxed);
             if args.command.trim().is_empty() {
                 return Err(ToolError::InvalidInput("command is empty".into()));
             }
@@ -248,6 +327,19 @@ impl Tool for Shell {
             };
             // Protected paths first, so a hook the command planted (and smith removed) isn't checkpointed.
             let mut notes = guard.map(|g| g.restore()).unwrap_or_default();
+            if unsandboxed {
+                notes.push("ran outside the sandbox, as the user approved".into());
+            } else if escalation
+                && let Ok(out) | Err(ToolError::Failed(out)) = &result
+                && !out.trim_end().ends_with("[exit code 0]")
+                && looks_sandbox_denied(out)
+            {
+                notes.push(
+                    "if the sandbox refused this and the user needs it, the command can ask to run outside the \
+                     sandbox (outside_sandbox: true, with a justification); the user decides"
+                        .into(),
+                );
+            }
             if let Some(before) = before {
                 let ws = ws.clone();
                 notes.extend(
@@ -276,8 +368,13 @@ impl Tool for Shell {
         } else {
             ""
         };
+        let verb = if outside_sandbox(input) {
+            "Run outside the sandbox"
+        } else {
+            "Run"
+        };
         CallSummary::new(
-            format!("Run `{}{more}`", clip_line(first, 80)),
+            format!("{verb} `{}{more}`", clip_line(first, 80)),
             Activity::Execute,
         )
     }

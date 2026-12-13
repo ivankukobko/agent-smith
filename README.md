@@ -199,6 +199,15 @@ preferences daemon, so `defaults write` changes nothing); with `network = true` 
 server's certificate is trusted. Neither sandbox lets commands write to your terminal (`/dev/tty`).
 Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
 
+When the sandbox is in the way of something you need (`git init`, a tool that must reach the network), the model
+can ask to run that one command outside it, saying why. That always asks you, in every approval mode, `auto`
+included: the prompt says "outside the sandbox" and shows the model's reason. "Always" covers only the same
+program and subcommand outside the sandbox, for the session. Deny rules and `read_deny` / `write_deny` still
+apply, and read-only mode refuses. Approved, the command runs with your full permissions (no file or network
+limits, no resource limits), still with the reduced environment, the timeout and the audit log.
+`sandbox.allow_unsandboxed = false` turns this off; a project can only turn it off. New repositories don't need
+it: the `git_init` tool creates one itself (no hooks, no template), approved like an edit.
+
 Tool output is checked for secrets before the model sees it: API keys and tokens in known formats (GitHub,
 OpenAI, Anthropic, AWS, Slack, Stripe, …), private keys, and the values of smith's own secret environment
 variables become `[redacted: …]`, also in the audit log. It is best effort; `policy.redact_secrets = false`

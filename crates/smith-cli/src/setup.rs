@@ -79,11 +79,18 @@ pub(crate) fn build_session(
             "auto mode without a sandbox: commands still ask before they run (edits don't)".into(),
         );
     }
-    let sandbox_note = sandbox.as_ref().map(|sb| sandbox_prompt(sb.spec()));
+    let sandbox_note = sandbox
+        .as_ref()
+        .map(|sb| sandbox_prompt(sb.spec(), config.sandbox.allow_unsandboxed));
     let mcp = start_mcp(&config, &workspace, sandbox.as_deref(), editor_servers);
     notices.extend(mcp.notices);
     let sandbox_for_diff = sandbox.clone();
-    let mut tools = smith_tools::default_tools(sandbox);
+    let has_sandbox = sandbox.is_some();
+    let mut tools = smith_tools::default_tools(sandbox, config.sandbox.allow_unsandboxed);
+    // Commands can't create `.git/hooks` / `.git/config` in the sandbox; smith makes new repositories itself.
+    if has_sandbox {
+        tools.push(Arc::new(crate::git_init::GitInit));
+    }
     let on_demand = match config.mcp.tool_loading {
         smith_config::ToolLoading::Eager => false,
         smith_config::ToolLoading::Lazy => true,
@@ -377,24 +384,30 @@ pub(crate) fn start_mcp(
 }
 
 /// What the model should know about the sandbox, so it doesn't fight it.
-fn sandbox_prompt(spec: &smith_sandbox::Spec) -> String {
+fn sandbox_prompt(spec: &smith_sandbox::Spec, allow_unsandboxed: bool) -> String {
     let network = if spec.network {
         "they have network access"
     } else {
         "they have no network access (no downloads, package installs or git fetch/push)"
     };
+    // What to do when the sandbox is in the way: never work around it; ask to leave it where that's allowed.
+    let way_out = if allow_unsandboxed {
+        "don't try to get around it. If the user needs the command, run it again with outside_sandbox: true and \
+         a justification; the user is asked and decides"
+    } else {
+        "tell the user what you needed instead of trying to get around it"
+    };
     if spec.container {
         return format!(
             "- Commands run in the container you run in, which limits what they can reach, and {network}. \
-             A network error comes from the sandbox: tell the user what you needed instead of trying to get \
-             around it.\n"
+             A network error comes from the sandbox: {way_out}.\n"
         );
     }
     format!(
-        "- Commands run in a sandbox: they can write only inside the workspace, temp directories and build caches, \
-         can't read credentials, and {network}. A \"Permission denied\" or \"Operation not permitted\" outside \
-         the workspace, or a network error, comes from the sandbox: tell the user what you needed instead of \
-         trying to get around it.\n"
+        "- Commands run in a sandbox: they can write only inside the workspace, temp directories and build caches \
+         (not .git/hooks or .git/config), can't read credentials, and {network}. A \"Permission denied\" or \
+         \"Operation not permitted\", or a network error, comes from the sandbox: {way_out}. To make a directory \
+         a git repository, use git_init.\n"
     )
 }
 

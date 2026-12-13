@@ -2084,6 +2084,7 @@ mod tests {
                     reason: "edits ask".into(),
                     scope: None,
                     preview: Some("--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n".into()),
+                    unsandboxed: false,
                 },
             }),
             ..App::default()
@@ -2158,6 +2159,7 @@ mod tests {
                     reason: "commands ask".into(),
                     scope: None,
                     preview: None,
+                    unsandboxed: false,
                 },
             }),
             ..App::default()

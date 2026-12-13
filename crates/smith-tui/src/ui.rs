@@ -316,7 +316,12 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
     }
     lines.push(Line::default());
     for l in wrap_words(&printable(&request.reason), inner_width) {
-        lines.push(Line::from(l).dark_gray());
+        // Outside the sandbox, the reason (the model's justification) is what the user decides on.
+        lines.push(if request.unsandboxed {
+            Line::from(l).fg(Color::Red)
+        } else {
+            Line::from(l).dark_gray()
+        });
     }
     let input = serde_json::to_string_pretty(&request.input).unwrap_or_default();
     let room = (area.height as usize)
@@ -372,9 +377,15 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         .saturating_add(2)
         .min(area.height);
     let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
-    let block = Block::bordered()
-        .title(" Allow this? ")
-        .border_style(Style::new().fg(Color::Yellow));
+    let block = if request.unsandboxed {
+        Block::bordered()
+            .title(" Allow this OUTSIDE the sandbox? ".bold())
+            .border_style(Style::new().fg(Color::Red))
+    } else {
+        Block::bordered()
+            .title(" Allow this? ")
+            .border_style(Style::new().fg(Color::Yellow))
+    };
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }

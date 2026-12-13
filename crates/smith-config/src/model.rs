@@ -517,18 +517,35 @@ pub enum SandboxMode {
     None,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
     pub mode: SandboxMode,
     /// Allow network access from sandboxed commands. Off by default (see THREAT_MODEL.md, "lethal trifecta").
     pub network: bool,
+    /// Let the model ask to run a command outside the sandbox when the sandbox is in its way (`git init`, a
+    /// tool that needs the network), saying why. Such a command always asks you, in every approval mode, and
+    /// runs with your full permissions once you say yes. `false`: the model can't ask. A project can only turn
+    /// this off, trusted or not.
+    pub allow_unsandboxed: bool,
     /// Extra writable directories for commands, besides the workspace, temp dirs and build caches. `~/` is the
     /// home directory; directories that don't exist are skipped.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub writable_roots: Vec<PathBuf>,
     /// Resource limits for sandboxed commands and MCP servers (Linux and macOS). 0 turns a limit off.
     pub limits: SandboxLimits,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::default(),
+            network: false,
+            allow_unsandboxed: true,
+            writable_roots: Vec::new(),
+            limits: SandboxLimits::default(),
+        }
+    }
 }
 
 /// Resource limits for sandboxed commands; 0 turns a limit off. All but `max_processes` apply to each process.

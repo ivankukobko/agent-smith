@@ -1870,6 +1870,7 @@ mod tests {
             reason: "commands ask".into(),
             scope: scope.map(str::to_owned),
             preview: None,
+            unsandboxed: false,
         }
     }
 

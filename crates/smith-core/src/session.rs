@@ -2250,6 +2250,7 @@ impl Session {
                     reason: verdict.reason.clone(),
                     scope: self.policy.approval_scope(name, &action),
                     preview,
+                    unsandboxed: action.unsandboxed.is_some() && self.policy.sandboxed(),
                 };
                 Some(self.approver.approve(request).await)
             }
