@@ -47,9 +47,14 @@ in a browser is, and needs `xattr -d com.apple.quarantine smith` before macOS wi
 
 To update, run `smith update` (`--check` only looks; `--version 0.5.0` installs that release instead). It
 replaces the binary the installer put in place, after checking the download against the release's SHA-256 and
-its build attestation from the release workflow, which needs the GitHub CLI (`gh`), signed in. A failed check, or
-no `gh`, installs nothing; `--skip-attestation` skips the attestation. A `smith` you built or installed some other way is left alone. Running sessions
-and editors keep the old version until they start `smith` again.
+its build attestation from the release workflow.
+
+**`smith update` needs the [GitHub CLI](https://cli.github.com) (`gh`), signed in (`gh auth login`)**: `gh`
+checks the attestation, which shows the archive was built by this repository's release workflow (the checksum
+comes from the same release, so on its own it proves nothing about who built it). Without `gh`, `smith update`
+says so before downloading anything and installs nothing; `smith update --check` and `smith doctor` tell you too.
+`--skip-attestation` installs with only the checksum checked. A `smith` you built or installed some other way is
+left alone. Running sessions and editors keep the old version until they start `smith` again.
 
 `smith doctor` then checks the setup: config, the model and each provider's key (it contacts them; `--offline`
 doesn't), the sandbox, MCP server commands and the workspace, with what to do about each problem.

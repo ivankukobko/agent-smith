@@ -179,6 +179,49 @@ fn check_sum(bytes: &[u8], sums: &[u8]) -> Result<()> {
 }
 
 /// Checks the archive's GitHub build attestation with the GitHub CLI; returns what to tell the user.
+/// What installing a release needs that isn't there: the GitHub CLI, signed in. `None` when it is ready.
+/// `signed_in`: also check that an account is signed in, which contacts GitHub.
+pub(crate) fn gh_missing(signed_in: bool) -> Option<String> {
+    gh_missing_with("gh", signed_in)
+}
+
+/// [`gh_missing`] with `gh` at `program`. `gh auth status` exits non-zero when no account is signed in (it also
+/// takes `GH_TOKEN`).
+fn gh_missing_with(program: &str, signed_in: bool) -> Option<String> {
+    let run = |args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    match run(&["--version"]) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(
+                "smith update checks each release's build attestation with the GitHub CLI (gh), which isn't \
+                 installed: install it (https://cli.github.com) and run `gh auth login`"
+                    .into(),
+            );
+        }
+        Err(e) => {
+            return Some(format!(
+                "smith update needs the GitHub CLI (gh), which won't run: {e}"
+            ));
+        }
+        Ok(_) if !signed_in => return None,
+        Ok(_) => {}
+    }
+    match run(&["auth", "status"]) {
+        Ok(status) if status.success() => None,
+        _ => Some(
+            "smith update checks each release's build attestation with the GitHub CLI (gh), which isn't signed \
+             in: run `gh auth login`"
+                .into(),
+        ),
+    }
+}
+
 fn attest(archive: &Path, repo: &str, skip: bool) -> Result<String> {
     attest_with("gh", archive, repo, skip)
 }
@@ -352,6 +395,28 @@ fn update_receipt(path: &Path, version: &Version) {
     }
 }
 
+fn read_receipt(path: Option<&Path>) -> Option<Receipt> {
+    path.and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Whether the installer's receipt names `exe`'s directory: then `smith update` may replace it.
+fn installed_here(receipt: Option<&Receipt>, exe: &Path) -> bool {
+    receipt.is_some_and(|r| {
+        dunce::canonicalize(r.install_prefix.join(exe_name()))
+            .ok()
+            .as_deref()
+            == Some(exe)
+    })
+}
+
+/// Whether this `smith` is one the release installer put in place, so `smith update` can update it.
+pub(crate) fn installed_by_installer() -> bool {
+    std::env::current_exe()
+        .and_then(dunce::canonicalize)
+        .is_ok_and(|exe| installed_here(read_receipt(receipt_path().as_deref()).as_ref(), &exe))
+}
+
 pub(crate) fn run(args: Args) -> Result<ExitCode> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -367,16 +432,8 @@ pub(crate) fn run(args: Args) -> Result<ExitCode> {
         let _ = std::fs::remove_file(exe.with_file_name("smith.old.exe"));
     }
     let receipt_file = receipt_path();
-    let receipt: Option<Receipt> = receipt_file
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok());
-    let installed = receipt.as_ref().is_some_and(|r| {
-        dunce::canonicalize(r.install_prefix.join(exe_name()))
-            .ok()
-            .as_deref()
-            == Some(&*exe)
-    });
+    let receipt = read_receipt(receipt_file.as_deref());
+    let installed = installed_here(receipt.as_ref(), &exe);
     let repo = repository(receipt.as_ref());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -401,6 +458,9 @@ pub(crate) fn run(args: Args) -> Result<ExitCode> {
             out,
             "smith {version} is available (this is {current}): smith update installs it"
         )?;
+        if let Some(missing) = gh_missing(true) {
+            writeln!(out, "first: {missing}")?;
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if !installed {
@@ -408,6 +468,15 @@ pub(crate) fn run(args: Args) -> Result<ExitCode> {
             "this smith ({}) wasn't put there by the release installer, so smith update leaves it alone: update it \
              the way you installed it, or install the release with the installer (see the README)",
             exe.display()
+        );
+    }
+    // Said before downloading anything, rather than after.
+    if !args.skip_attestation
+        && let Some(missing) = gh_missing(true)
+    {
+        bail!(
+            "{missing}. Nothing was downloaded. To install without checking the attestation, run \
+             smith update --skip-attestation (then only the checksum, from the same release, is checked)"
         );
     }
     let (triple, ext) =
@@ -482,6 +551,37 @@ mod tests {
             .expect_err("no gh must install nothing");
         assert!(err.to_string().contains("nothing was installed"), "{err}");
         assert!(attest_with(missing, Path::new("a.tar.xz"), "o/n", true).is_ok());
+    }
+
+    #[test]
+    fn a_missing_or_signed_out_gh_is_named() {
+        let missing = gh_missing_with("smith-test-no-such-gh-binary", false).expect("missing");
+        assert!(
+            missing.contains("isn't installed") && missing.contains("cli.github.com"),
+            "{missing}"
+        );
+        // A gh that runs but has no account signed in.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let gh = dir.path().join("gh");
+            std::fs::write(&gh, "#!/bin/sh\n[ \"$1\" = auth ] && exit 1\nexit 0\n").expect("write");
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            let gh = gh.to_string_lossy().into_owned();
+            assert_eq!(
+                gh_missing_with(&gh, false),
+                None,
+                "installed is all --offline checks"
+            );
+            let signed_out = gh_missing_with(&gh, true).expect("signed out");
+            assert!(
+                signed_out.contains("gh auth login") && signed_out.contains("isn't signed in"),
+                "{signed_out}"
+            );
+            std::fs::write(dir.path().join("gh"), "#!/bin/sh\nexit 0\n").expect("write");
+            assert_eq!(gh_missing_with(&gh, true), None);
+        }
     }
 
     #[test]
