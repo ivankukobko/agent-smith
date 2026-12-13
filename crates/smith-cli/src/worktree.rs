@@ -8,7 +8,9 @@
 //!
 //! git runs here outside the sandbox, as the user. It is pointed at the worktree's git directory as recorded
 //! when the worktree was made (`--git-dir`), never at the `.git` file in the worktree, which the agent can
-//! rewrite; hooks and fsmonitor are off.
+//! rewrite; hooks and fsmonitor are off. When smith starts in a worktree, `detect` reads that `.git` file itself
+//! (a plain file, not a link) and trusts the git directory it names only if it lies outside the worktrees
+//! directory and its repository's own worktrees directory is this one.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -233,35 +235,70 @@ pub(crate) fn create(
     })
 }
 
-/// The worktree `workspace` is in, when it is one of smith's (under `<state>/worktrees`) and its git directory
-/// points back to it: so `/worktree` works in a chat started there. The `.git` file can have been rewritten by
-/// an agent, so where it leads is checked against what git recorded for the worktree.
-pub(crate) fn detect(workspace: &Path, state: &Path) -> Option<Worktree> {
-    let state = dunce::canonicalize(state.join("worktrees")).ok()?;
-    let workspace = dunce::canonicalize(workspace).ok()?;
-    if !workspace.starts_with(&state) {
+/// The directory a worktree's `.git` file names, when `.git` is a plain file holding one `gitdir: <path>` line.
+/// A symlink, a directory or anything else is refused: the agent can write this file, so it is read here, never
+/// by git, and only as far as it is safe to.
+fn gitfile_target(dot_git: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    if !plain(dot_git) {
         return None;
     }
-    let path = dunce::canonicalize(
-        git(&workspace, &["rev-parse", "--show-toplevel"])
-            .ok()?
-            .trim(),
-    )
-    .ok()?;
-    let git_dir = PathBuf::from(
-        git(&path, &["rev-parse", "--absolute-git-dir"])
-            .ok()?
-            .trim(),
+    let mut text = String::new();
+    std::fs::File::open(dot_git)
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    // Swapped for a symlink while it was read: don't trust what was read.
+    if !plain(dot_git) {
+        return None;
+    }
+    let target = Path::new(
+        text.strip_suffix('\n')
+            .unwrap_or(&text)
+            .strip_prefix("gitdir: ")?,
     );
-    let common = dunce::canonicalize(git_dir.parent()?.parent()?).ok()?;
-    if git_dir.parent()?.file_name()? != "worktrees" || common.file_name()? != ".git" {
+    if target.as_os_str().to_string_lossy().contains(['\n', '\r']) || !target.is_absolute() {
+        return None;
+    }
+    Some(target.to_path_buf())
+}
+
+/// The worktree `workspace` is in, when it is one smith made (`<state>/worktrees/<repo>-<hash>/<name>`) for the
+/// repository its `.git` file leads to: so `/worktree` works in a chat started there.
+///
+/// The agent can write anything in the worktree, including `.git` and whole fake repositories, so nothing it
+/// can write decides. The worktree is the directory two levels under `<state>/worktrees`. Its `.git` file is
+/// read here, and the git directory it names must be outside `<state>/worktrees` (so outside every worktree),
+/// belong to a repository whose `worktrees_dir` is exactly this worktree's parent (smith made it for that
+/// repository), and record this worktree's `.git` as its own. Anything else, or anything unreadable, is not a
+/// worktree. git only runs after that, on the verified git directory.
+pub(crate) fn detect(workspace: &Path, state: &Path) -> Option<Worktree> {
+    let worktrees = dunce::canonicalize(state.join("worktrees")).ok()?;
+    let workspace = dunce::canonicalize(workspace).ok()?;
+    let mut parts = workspace.strip_prefix(&worktrees).ok()?.components();
+    let (repo_dir, name) = (parts.next()?, parts.next()?);
+    let path = worktrees.join(repo_dir).join(name);
+    let git_dir = dunce::canonicalize(gitfile_target(&path.join(".git"))?).ok()?;
+    let worktrees_of_repo = git_dir.parent()?;
+    let common = worktrees_of_repo.parent()?;
+    if worktrees_of_repo.file_name()? != "worktrees" || common.file_name()? != ".git" {
+        return None;
+    }
+    for dir in [&git_dir, common] {
+        if dir.starts_with(&worktrees) || dir.starts_with(&path) {
+            return None;
+        }
+    }
+    let main = common.parent()?.to_path_buf();
+    if dunce::canonicalize(worktrees_dir(state, &main)).ok()? != path.parent()? {
         return None;
     }
     let back = std::fs::read_to_string(git_dir.join("gitdir")).ok()?;
     if dunce::canonicalize(back.trim()).ok()? != path.join(".git") {
         return None;
     }
-    let main = common.parent()?.to_path_buf();
     let probe = Worktree {
         name: String::new(),
         path: path.clone(),
@@ -439,5 +476,90 @@ mod tests {
         wt.remove(false).expect("remove");
         assert!(!wt.path.exists());
         assert!(git(repo.path(), &["rev-parse", "--verify", "-q", "smith/x"]).is_ok());
+    }
+
+    #[test]
+    fn a_real_worktree_is_detected_from_its_top_and_from_inside() {
+        let repo = repo();
+        let state = tempfile::tempdir().expect("state");
+        let wt = create(repo.path(), state.path(), Some("real")).expect("create");
+        std::fs::create_dir(wt.path.join("sub")).expect("mkdir");
+        for dir in [wt.path.clone(), wt.path.join("sub")] {
+            let found = detect(&dir, state.path()).expect("detected");
+            assert_eq!(
+                (
+                    &found.path,
+                    &found.git_dir,
+                    &found.main,
+                    found.branch.as_str()
+                ),
+                (&wt.path, &wt.git_dir, &wt.main, "smith/real")
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_git_dir_inside_the_worktree_is_not_a_worktree() {
+        let repo = repo();
+        let state = tempfile::tempdir().expect("state");
+        let wt = create(repo.path(), state.path(), Some("forged")).expect("create");
+        // What an agent can write: a fake repository whose worktree entry points back at the worktree's `.git`.
+        let fake = wt.path.join("fake").join(".git");
+        let entry = fake.join("worktrees").join("x");
+        for dir in [&entry, &fake.join("objects"), &fake.join("refs")] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let head = "ref: refs/heads/smith/forged\n";
+        std::fs::write(fake.join("HEAD"), head).expect("write");
+        std::fs::write(entry.join("HEAD"), head).expect("write");
+        std::fs::write(entry.join("commondir"), "../..\n").expect("write");
+        std::fs::write(
+            entry.join("gitdir"),
+            format!("{}\n", wt.path.join(".git").display()),
+        )
+        .expect("write");
+        // Let git read the real objects, so the fake repository is complete enough for it.
+        let alternates = fake.join("objects/info");
+        std::fs::create_dir_all(&alternates).expect("mkdir");
+        std::fs::write(
+            alternates.join("alternates"),
+            format!("{}\n", wt.main.join(".git/objects").display()),
+        )
+        .expect("write");
+        let heads = fake.join("refs/heads/smith");
+        std::fs::create_dir_all(&heads).expect("mkdir");
+        let sha = git(&wt.main, &["rev-parse", "HEAD"]).expect("rev-parse");
+        std::fs::write(heads.join("forged"), sha).expect("write");
+        std::fs::write(
+            wt.path.join(".git"),
+            format!("gitdir: {}\n", entry.display()),
+        )
+        .expect("write");
+        // The forgery works as far as git goes.
+        let shown = git(&wt.path, &["rev-parse", "--absolute-git-dir"]).expect("git accepts it");
+        assert_eq!(Path::new(shown.trim()), entry);
+        assert!(detect(&wt.path, state.path()).is_none());
+        assert!(detect(&wt.path.join("fake"), state.path()).is_none());
+    }
+
+    #[test]
+    fn a_git_file_that_is_a_symlink_is_not_a_worktree() {
+        let repo = repo();
+        let state = tempfile::tempdir().expect("state");
+        let wt = create(repo.path(), state.path(), Some("linked")).expect("create");
+        assert!(detect(&wt.path, state.path()).is_some());
+        // A symlink to a real, correct `.git` file elsewhere is still refused.
+        let copy = state.path().join("dot-git");
+        std::fs::copy(wt.path.join(".git"), &copy).expect("copy");
+        std::fs::remove_file(wt.path.join(".git")).expect("remove");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&copy, wt.path.join(".git")).expect("symlink");
+        #[cfg(unix)]
+        assert!(detect(&wt.path, state.path()).is_none());
+        // So is a directory.
+        #[cfg(unix)]
+        std::fs::remove_file(wt.path.join(".git")).expect("remove");
+        std::fs::create_dir(wt.path.join(".git")).expect("mkdir");
+        assert!(detect(&wt.path, state.path()).is_none());
     }
 }
