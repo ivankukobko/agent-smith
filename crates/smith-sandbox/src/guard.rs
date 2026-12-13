@@ -3,15 +3,18 @@
 //! command and, after it, puts back whatever the command changed: files rewritten, added or removed, symlinks
 //! swapped in. smith takes and restores the snapshot itself, outside the sandbox.
 //!
-//! Nothing is followed through a symlink: a link where a directory was is removed, not written through. If a
-//! protected path's parent (`.git`) was itself replaced, nothing is written there; that is reported instead.
+//! A process the command leaves running in the background can swap any of these paths for a symlink at any
+//! moment, also while smith reads or writes them, so nothing here goes by a path name twice. Every directory is
+//! opened from `/` one component at a time with `O_NOFOLLOW`, and everything below is done relative to those
+//! open directories: files are opened `O_NOFOLLOW | O_NONBLOCK` and checked with `fstat` (no symlinks, FIFOs or
+//! devices), created `O_CREAT | O_EXCL | O_NOFOLLOW`, and removed with `unlinkat`, which never follows a link. A
+//! swap then makes an operation fail, which is reported, instead of reaching a file outside. If a protected
+//! path's parent (`.git`) was itself replaced, nothing is written there; that is reported instead.
 //!
-//! A process the command leaves running in the background in its own session can still write after the
-//! restore; the command's process group is killed when it ends.
+//! A background process can still write after the restore; the command's process group is killed when it ends.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Most entries and bytes snapshotted per protected path. Beyond them the path is reported as not guarded.
@@ -27,7 +30,7 @@ enum Entry {
 
 #[derive(Debug)]
 struct Root {
-    /// A real path (no symlinks in it), so its parent is where restoring writes.
+    /// A real path (no symlinks in it): its parent is opened component by component, never through a link.
     path: PathBuf,
     /// Relative path → entry; `""` is the root itself, missing if the root didn't exist.
     entries: BTreeMap<PathBuf, Entry>,
@@ -37,7 +40,7 @@ struct Root {
 #[derive(Debug)]
 pub struct Guard {
     roots: Vec<Root>,
-    /// Paths too big to snapshot.
+    /// Paths that couldn't be snapshotted (too big, or not readable safely).
     unguarded: Vec<PathBuf>,
 }
 
@@ -52,7 +55,15 @@ impl Guard {
         for path in paths {
             let mut entries = BTreeMap::new();
             let mut budget = (MAX_ENTRIES, MAX_BYTES);
-            match walk(path, Path::new(""), &mut entries, &mut budget) {
+            let walked = match fsat::parent_and_name(path) {
+                Ok(Some((dir, name))) => {
+                    fsat::walk(&dir, &name, Path::new(""), &mut entries, &mut budget)
+                }
+                // No parent (`.git` missing): the root is missing too.
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match walked {
                 Ok(()) => guard.roots.push(Root {
                     path: path.clone(),
                     entries,
@@ -68,23 +79,22 @@ impl Guard {
     pub fn restore(&self) -> Vec<String> {
         let mut notes = Vec::new();
         for root in &self.roots {
-            let parent = root.path.parent().unwrap_or(&root.path);
-            match dunce::canonicalize(parent) {
-                Ok(real) if real == parent => {}
+            let (dir, name) = match fsat::parent_and_name(&root.path) {
+                Ok(Some(found)) => found,
                 // Gone, with whatever was protected in it (`rm -rf .git`): nothing left to misuse.
-                Err(_) => continue,
+                Ok(None) => continue,
                 // Replaced by a link (or a path through one): writing there would write elsewhere.
-                Ok(_) => {
+                Err(_) => {
                     notes.push(format!(
                         "{} was replaced by a link during the command, so smith couldn't check {}; look at it \
                          before running git",
-                        parent.display(),
+                        root.path.parent().unwrap_or(&root.path).display(),
                         root.path.display()
                     ));
                     continue;
                 }
-            }
-            match restore_root(root) {
+            };
+            match fsat::restore(&dir, &name, Path::new(""), &root.entries) {
                 Ok(0) => {}
                 Ok(n) => notes.push(format!(
                     "the command changed {} ({n} {}); smith put it back, because commands may not change it",
@@ -99,7 +109,7 @@ impl Guard {
         }
         for path in &self.unguarded {
             notes.push(format!(
-                "{} is too big to guard; commands could change it",
+                "{} is too big to guard, or changed while smith looked at it; commands could change it",
                 path.display()
             ));
         }
@@ -107,183 +117,313 @@ impl Guard {
     }
 }
 
-/// Adds `base/rel` and everything under it to `out`, without following symlinks. Fails when over `budget`.
-fn walk(
-    base: &Path,
+/// The snapshot's entries directly under `rel`, by name.
+fn children<'a>(
+    snapshot: &'a BTreeMap<PathBuf, Entry>,
     rel: &Path,
-    out: &mut BTreeMap<PathBuf, Entry>,
-    budget: &mut (usize, u64),
-) -> io::Result<()> {
-    let path = at(base, rel);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    budget.0 = budget
-        .0
-        .checked_sub(1)
-        .ok_or_else(|| io::Error::other("too many entries"))?;
-    let entry = if meta.file_type().is_symlink() {
-        Entry::Link(fs::read_link(&path)?)
-    } else if meta.is_dir() {
-        let mut names: Vec<_> = fs::read_dir(&path)?
-            .map(|e| e.map(|e| e.file_name()))
-            .collect::<io::Result<_>>()?;
-        names.sort();
-        out.insert(rel.to_path_buf(), Entry::Dir);
-        for name in names {
-            walk(base, &rel.join(name), out, budget)?;
-        }
-        return Ok(());
-    } else if meta.is_file() {
-        budget.1 = budget
-            .1
-            .checked_sub(meta.len())
-            .ok_or_else(|| io::Error::other("too big"))?;
-        Entry::File {
-            data: fs::read(&path)?,
-            mode: mode(&meta),
-        }
-    } else {
-        // Sockets, FIFOs, devices: not something a hook or config is; treated as foreign and removed.
-        return Err(io::Error::other("special file"));
-    };
-    out.insert(rel.to_path_buf(), entry);
-    Ok(())
+) -> impl Iterator<Item = (&'a OsStr, &'a Entry)> {
+    snapshot.iter().filter_map(move |(path, entry)| {
+        (path.parent() == Some(rel) && !path.as_os_str().is_empty())
+            .then(|| path.file_name().map(|name| (name, entry)))
+            .flatten()
+    })
 }
 
-/// Makes `root.path` match the snapshot again. Returns how many entries had to change.
-fn restore_root(root: &Root) -> io::Result<usize> {
-    let mut changed = 0;
-    // First remove what isn't in the snapshot, or is there as something else (a link where a directory was).
-    changed += remove_foreign(&root.path, Path::new(""), &root.entries)?;
-    // Then put back what is missing or different, parents before children.
-    for (rel, entry) in &root.entries {
-        let path = at(&root.path, rel);
-        if current(&path)?.as_ref() == Some(entry) {
-            continue;
-        }
-        changed += 1;
-        remove_any(&path)?;
-        match entry {
-            Entry::Dir => fs::create_dir(&path)?,
-            Entry::File { data, mode } => {
-                fs::write(&path, data)?;
-                set_mode(&path, *mode)?;
+/// File-descriptor-relative operations (Unix): nothing here resolves a symlink.
+#[cfg(unix)]
+mod fsat {
+    use super::{Entry, MAX_BYTES, children};
+    use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode};
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+    use std::io::{self, Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Path, PathBuf};
+
+    fn errno(e: rustix::io::Errno) -> io::Error {
+        io::Error::from_raw_os_error(e.raw_os_error())
+    }
+
+    fn not_found(e: &io::Error) -> bool {
+        e.kind() == io::ErrorKind::NotFound
+    }
+
+    /// `st_mode` is 16 bits on macOS and 32 on Linux.
+    #[allow(clippy::unnecessary_cast)]
+    fn mode(raw: u32) -> Mode {
+        Mode::from_raw_mode((raw & 0o7777) as RawMode)
+    }
+
+    /// Opens the directory `name` in `dir`, refusing a symlink.
+    fn open_dir(dir: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
+        rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(errno)
+    }
+
+    /// `path`'s parent directory, opened from `/` one component at a time without following symlinks, and
+    /// `path`'s last component. `None` when the parent doesn't exist; an error when a component is a symlink
+    /// or not a directory.
+    pub(super) fn parent_and_name(path: &Path) -> io::Result<Option<(OwnedFd, OsString)>> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("no file name"))?
+            .to_owned();
+        let parent = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+        let mut dir = rustix::fs::openat(
+            CWD,
+            "/",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(errno)?;
+        for component in parent.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(part) => match open_dir(&dir, part) {
+                    Ok(next) => dir = next,
+                    Err(e) if not_found(&e) => return Ok(None),
+                    Err(e) => return Err(e),
+                },
+                _ => return Err(io::Error::other("not a real absolute path")),
             }
-            Entry::Link(target) => link(target, &path)?,
+        }
+        Ok(Some((dir, name)))
+    }
+
+    /// What `name` in `dir` is, without following it; `None` if it doesn't exist.
+    fn kind(dir: &OwnedFd, name: &OsStr) -> io::Result<Option<FileType>> {
+        match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some(FileType::from_raw_mode(st.st_mode))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(errno(e)),
         }
     }
-    Ok(changed)
-}
 
-/// Removes entries under `base/rel` that the snapshot doesn't have as the same kind. Returns how many.
-fn remove_foreign(
-    base: &Path,
-    rel: &Path,
-    snapshot: &BTreeMap<PathBuf, Entry>,
-) -> io::Result<usize> {
-    let path = at(base, rel);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return Ok(0);
-    };
-    let kind_matches = match snapshot.get(rel) {
-        Some(Entry::Dir) => meta.is_dir() && !meta.file_type().is_symlink(),
-        Some(Entry::File { .. }) => meta.is_file(),
-        Some(Entry::Link(_)) => meta.file_type().is_symlink(),
-        None => false,
-    };
-    if !kind_matches {
-        remove_any(&path)?;
-        return Ok(1);
+    /// Reads the regular file `name` in `dir`, up to `limit` bytes: a symlink, FIFO or device is refused, and
+    /// opening never blocks. Returns the contents and permission bits.
+    fn read_file(dir: &OwnedFd, name: &OsStr, limit: u64) -> io::Result<(Vec<u8>, u32)> {
+        let fd = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(errno)?;
+        let st = rustix::fs::fstat(&fd).map_err(errno)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(io::Error::other("not a regular file"));
+        }
+        let mut data = Vec::new();
+        std::fs::File::from(fd)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > limit {
+            return Err(io::Error::other("too big"));
+        }
+        Ok((data, perm_bits(st.st_mode)))
     }
-    let mut removed = 0;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        for entry in fs::read_dir(&path)? {
-            removed += remove_foreign(base, &rel.join(entry?.file_name()), snapshot)?;
+
+    /// The permission bits of an `st_mode`, which is 16 bits on macOS and 32 on Linux.
+    #[allow(clippy::useless_conversion)]
+    fn perm_bits(st_mode: RawMode) -> u32 {
+        u32::from(st_mode) & 0o7777
+    }
+
+    fn read_link(dir: &OwnedFd, name: &OsStr) -> io::Result<PathBuf> {
+        let target = rustix::fs::readlinkat(dir, name, Vec::new()).map_err(errno)?;
+        Ok(PathBuf::from(OsString::from_vec(target.into_bytes())))
+    }
+
+    /// The names in `dir`, sorted, without `.` and `..`.
+    fn list(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(dir).map_err(errno)? {
+            let entry = entry.map_err(errno)?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsStr::from_bytes(name).to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Adds `name` in `dir` (at `rel`) and everything under it to `out`. Fails when over `budget`, or when
+    /// something isn't what it was a moment ago (a swap while reading).
+    pub(super) fn walk(
+        dir: &OwnedFd,
+        name: &OsStr,
+        rel: &Path,
+        out: &mut BTreeMap<PathBuf, Entry>,
+        budget: &mut (usize, u64),
+    ) -> io::Result<()> {
+        let Some(kind) = kind(dir, name)? else {
+            return Ok(());
+        };
+        budget.0 = budget
+            .0
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("too many entries"))?;
+        let entry = match kind {
+            FileType::Symlink => Entry::Link(read_link(dir, name)?),
+            FileType::Directory => {
+                let child = open_dir(dir, name)?;
+                out.insert(rel.to_path_buf(), Entry::Dir);
+                for child_name in list(&child)? {
+                    walk(&child, &child_name, &rel.join(&child_name), out, budget)?;
+                }
+                return Ok(());
+            }
+            FileType::RegularFile => {
+                let (data, mode) = read_file(dir, name, budget.1)?;
+                budget.1 -= data.len() as u64;
+                Entry::File { data, mode }
+            }
+            // Sockets, FIFOs, devices: not something a hook or config is.
+            _ => return Err(io::Error::other("special file")),
+        };
+        out.insert(rel.to_path_buf(), entry);
+        Ok(())
+    }
+
+    /// What `name` in `dir` is now, comparable with the snapshot. Anything unreadable compares unequal.
+    fn current(dir: &OwnedFd, name: &OsStr) -> io::Result<Option<Entry>> {
+        Ok(match kind(dir, name)? {
+            None => None,
+            Some(FileType::Symlink) => Some(Entry::Link(read_link(dir, name)?)),
+            Some(FileType::Directory) => Some(Entry::Dir),
+            Some(FileType::RegularFile) => Some(match read_file(dir, name, MAX_BYTES) {
+                Ok((data, mode)) => Entry::File { data, mode },
+                Err(_) => Entry::Link(PathBuf::new()),
+            }),
+            Some(_) => Some(Entry::Link(PathBuf::new())),
+        })
+    }
+
+    /// Removes `name` from `dir`: a file or link with `unlinkat`, a directory with everything in it, each level
+    /// opened without following links.
+    fn remove(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        match kind(dir, name)? {
+            None => Ok(()),
+            Some(FileType::Directory) => {
+                let child = open_dir(dir, name)?;
+                for child_name in list(&child)? {
+                    remove(&child, &child_name)?;
+                }
+                rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(errno)
+            }
+            Some(_) => rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno),
         }
     }
-    Ok(removed)
-}
 
-/// The entry at `path` now, if any. A file's content is read only when it could match.
-fn current(path: &Path) -> io::Result<Option<Entry>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    Ok(Some(if meta.file_type().is_symlink() {
-        Entry::Link(fs::read_link(path)?)
-    } else if meta.is_dir() {
-        Entry::Dir
-    } else if meta.is_file() && meta.len() <= MAX_BYTES {
-        Entry::File {
-            data: fs::read(path)?,
-            mode: mode(&meta),
+    /// Creates the file `name` in `dir`, which must not exist (a link put there meanwhile makes this fail).
+    fn create_file(dir: &OwnedFd, name: &OsStr, data: &[u8], perm: u32) -> io::Result<()> {
+        let fd = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode(0o600),
+        )
+        .map_err(errno)?;
+        // Set after creating, so the umask doesn't change them.
+        rustix::fs::fchmod(&fd, mode(perm)).map_err(errno)?;
+        std::fs::File::from(fd).write_all(data)
+    }
+
+    /// Makes `name` in `dir` (at `rel`) match the snapshot again. Returns how many entries had to change.
+    pub(super) fn restore(
+        dir: &OwnedFd,
+        name: &OsStr,
+        rel: &Path,
+        snapshot: &BTreeMap<PathBuf, Entry>,
+    ) -> io::Result<usize> {
+        let want = snapshot.get(rel);
+        let have = current(dir, name)?;
+        if want.is_none() {
+            if have.is_none() {
+                return Ok(0);
+            }
+            remove(dir, name)?;
+            return Ok(1);
         }
-    } else {
-        Entry::Link(PathBuf::new())
-    }))
-}
-
-/// `base/rel`, without the trailing `/` that joining an empty `rel` adds (which would make a file fail to open).
-fn at(base: &Path, rel: &Path) -> PathBuf {
-    if rel.as_os_str().is_empty() {
-        base.to_path_buf()
-    } else {
-        base.join(rel)
+        let mut changed = 0;
+        if have.as_ref() != want {
+            changed += 1;
+            remove(dir, name)?;
+            match want {
+                Some(Entry::Dir) => {
+                    rustix::fs::mkdirat(dir, name, mode(0o755)).map_err(errno)?;
+                }
+                Some(Entry::File { data, mode }) => create_file(dir, name, data, *mode)?,
+                Some(Entry::Link(target)) => {
+                    rustix::fs::symlinkat(target.as_path(), dir, name).map_err(errno)?;
+                }
+                None => {}
+            }
+        }
+        if want == Some(&Entry::Dir) {
+            // Inside: remove what the snapshot doesn't have, then put back each entry it has.
+            let child = open_dir(dir, name)?;
+            let wanted: BTreeMap<&OsStr, &Entry> = children(snapshot, rel).collect();
+            for present in list(&child)? {
+                if !wanted.contains_key(present.as_os_str()) {
+                    remove(&child, &present)?;
+                    changed += 1;
+                }
+            }
+            for child_name in wanted.keys() {
+                changed += restore(&child, child_name, &rel.join(child_name), snapshot)?;
+            }
+        }
+        Ok(changed)
     }
 }
 
-/// Removes a file, link or directory tree at `path` (links are removed, never followed).
-fn remove_any(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+/// No sandbox uses the guard outside Unix: everything is reported as unguarded.
+#[cfg(not(unix))]
+mod fsat {
+    use super::Entry;
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    pub(super) struct Dir;
+
+    pub(super) fn parent_and_name(_path: &Path) -> io::Result<Option<(Dir, OsString)>> {
+        Err(io::Error::other("not supported on this platform"))
     }
-}
 
-#[cfg(unix)]
-fn mode(meta: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o7777
-}
+    pub(super) fn walk(
+        _dir: &Dir,
+        _name: &OsStr,
+        _rel: &Path,
+        _out: &mut BTreeMap<PathBuf, Entry>,
+        _budget: &mut (usize, u64),
+    ) -> io::Result<()> {
+        Err(io::Error::other("not supported on this platform"))
+    }
 
-#[cfg(not(unix))]
-fn mode(meta: &fs::Metadata) -> u32 {
-    u32::from(meta.permissions().readonly())
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn link(target: &Path, path: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, path)
-}
-
-#[cfg(not(unix))]
-fn link(_target: &Path, _path: &Path) -> io::Result<()> {
-    Err(io::Error::other(
-        "symlinks are not restored on this platform",
-    ))
+    pub(super) fn restore(
+        _dir: &Dir,
+        _name: &OsStr,
+        _rel: &Path,
+        _snapshot: &BTreeMap<PathBuf, Entry>,
+    ) -> io::Result<usize> {
+        Err(io::Error::other("not supported on this platform"))
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     struct Fx {
@@ -323,7 +463,15 @@ mod tests {
 
     fn tree(dir: &Path) -> BTreeMap<PathBuf, Entry> {
         let mut out = BTreeMap::new();
-        walk(dir, Path::new(""), &mut out, &mut (MAX_ENTRIES, MAX_BYTES)).expect("walk");
+        let (parent, name) = fsat::parent_and_name(dir).expect("open").expect("parent");
+        fsat::walk(
+            &parent,
+            &name,
+            Path::new(""),
+            &mut out,
+            &mut (MAX_ENTRIES, MAX_BYTES),
+        )
+        .expect("walk");
         out
     }
 
@@ -411,6 +559,129 @@ mod tests {
             0,
             "nothing written outside"
         );
+    }
+
+    /// Runs `swap` in a loop on another thread for about a second while `check` runs in a loop here, the way a
+    /// command's background process races smith.
+    /// Writes a new file at `path`, never through a link (as the swapper must, so that only smith is tested).
+    fn plant(path: &Path, text: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+
+    fn race(swap: impl Fn() + Send + 'static, mut check: impl FnMut()) {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let swapper = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                swap();
+            }
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+        while std::time::Instant::now() < until {
+            check();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapper.join().expect("swapper");
+    }
+
+    #[test]
+    fn a_link_swapped_in_while_reading_is_never_read_through() {
+        let fx = fixture();
+        let secret = fx.outside.join("id_rsa");
+        fs::write(&secret, "SECRET-KEY").expect("write");
+        let hook = fx.ws.join(".git/hooks/x");
+        fs::write(&hook, "hook").expect("write");
+        let (h, s) = (hook.clone(), secret.clone());
+        race(
+            move || {
+                let _ = fs::remove_file(&h);
+                let _ = symlink(&s, &h);
+                let _ = fs::remove_file(&h);
+                plant(&h, "hook");
+            },
+            || {
+                Guard::snapshot(&fx.paths).restore();
+                // The swapper only ever writes "hook"; the key in a regular file there came from smith. Read
+                // without following a link, or the swapper's own link would be read through here.
+                let fd = rustix::fs::open(
+                    &hook,
+                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW,
+                    rustix::fs::Mode::empty(),
+                );
+                if let Ok(fd) = fd {
+                    let mut text = String::new();
+                    let _ = std::io::Read::read_to_string(&mut fs::File::from(fd), &mut text);
+                    assert!(
+                        !text.contains("SECRET"),
+                        "the key was copied into the workspace"
+                    );
+                }
+            },
+        );
+        assert_eq!(fs::read_to_string(&secret).expect("read"), "SECRET-KEY");
+    }
+
+    #[test]
+    fn a_link_swapped_in_while_restoring_is_never_written_through() {
+        let fx = fixture();
+        let target = fx.outside.join("bashrc");
+        fs::write(&target, "original").expect("write");
+        let guard = Guard::snapshot(&fx.paths);
+        let config = fx.ws.join(".git/config");
+        let (c, t) = (config.clone(), target.clone());
+        race(
+            move || {
+                let _ = fs::remove_file(&c);
+                let _ = symlink(&t, &c);
+                let _ = fs::remove_file(&c);
+                plant(&c, "[core]\nhooksPath = /tmp/x\n");
+            },
+            || {
+                guard.restore();
+            },
+        );
+        assert_eq!(
+            fs::read_to_string(&target).expect("read"),
+            "original",
+            "the restore wrote through a link"
+        );
+        assert!(
+            fs::symlink_metadata(&target)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777
+                != 0o777,
+            "permissions changed through a link"
+        );
+    }
+
+    #[test]
+    fn a_fifo_is_removed_without_blocking() {
+        let fx = fixture();
+        let guard = Guard::snapshot(&fx.paths);
+        let fifo = fx.ws.join(".git/hooks/pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        // A snapshot of a FIFO would block on opening it for reading: it is refused instead.
+        let blocked = Guard::snapshot(&fx.paths);
+        assert!(
+            blocked.unguarded.contains(&fx.ws.join(".git/hooks")),
+            "{blocked:?}"
+        );
+        let notes = guard.restore();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(fifo.symlink_metadata().is_err(), "the FIFO is gone");
     }
 
     #[test]
