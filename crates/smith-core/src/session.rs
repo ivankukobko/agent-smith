@@ -1337,6 +1337,12 @@ impl Session {
         self.usage
     }
 
+    /// The input tokens of the latest request: how much of the context window the conversation fills. Zero
+    /// before the first answer, and when the server doesn't report usage.
+    pub fn context_tokens(&self) -> u64 {
+        self.last_context_tokens
+    }
+
     /// Spent so far; `None` while no model in this session had a price.
     pub fn cost_usd(&self) -> Option<f64> {
         self.cost.or(self.config.price.map(|_| 0.0))

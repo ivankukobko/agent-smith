@@ -1917,3 +1917,87 @@ async fn refused_reasoning_is_dropped_and_the_request_sent_again() {
             .any(|m| m.content.iter().any(ContentBlock::is_thinking))
     );
 }
+
+/// Switching models mid-session takes the new model's context window and price from the next request on: the
+/// window the conversation is trimmed to, the one `Usage` reports, and what requests cost. What was spent
+/// stays spent.
+#[tokio::test]
+async fn a_switched_model_brings_its_own_window_and_price() {
+    let fx = fixture(ApprovalMode::Ask);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write_lines(&fx, name, 100);
+    }
+    let read = |id: &str, path: &str| Step::tool(id, "read_file", json!({"path": path}));
+    let p = Arc::new(ScriptedProvider::new([
+        read("c1", "a.txt"),
+        read("c2", "b.txt"),
+        read("c3", "c.txt"),
+        Step::text("read them"),
+        Step::text("on the small model"),
+    ]));
+    let price = Some(Price {
+        input_usd_per_mtok: 10.0,
+        output_usd_per_mtok: 10.0,
+        ..Price::default()
+    });
+    let mut s = session_with(
+        &fx,
+        p.clone(),
+        Limits::default(),
+        vec![],
+        Arc::new(DenyApprovals),
+        price,
+    );
+    let mut cfg = s.config().clone();
+    cfg.context_window = Some(1_000_000);
+    s.switch_model(p.clone(), cfg);
+    let (_, events) = run(&mut s, "read the files").await;
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, AgentEvent::Usage { context_window, .. }
+        if *context_window != Some(1_000_000)))
+    );
+    let spent = s.cost_usd().expect("priced");
+    assert!(spent > 0.0);
+    let results = |req: &smith_providers::ChatRequest| -> Vec<String> {
+        req.messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(result_text)
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(
+        results(&p.requests()[3])
+            .iter()
+            .all(|r| !r.contains("output elided")),
+        "everything fits a 1M window"
+    );
+
+    // A local model: a small window and no price.
+    let mut cfg = s.config().clone();
+    cfg.model = "local".into();
+    cfg.context_window = Some(6000);
+    cfg.price = None;
+    s.switch_model(p.clone(), cfg);
+    let (report, events) = run(&mut s, "and now?").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    let windows: Vec<Option<u64>> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Usage { context_window, .. } => Some(*context_window),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(windows, [Some(6000)], "the new model's window");
+    assert!(
+        results(&p.requests()[4])
+            .iter()
+            .any(|r| r.contains("output elided")),
+        "trimmed to the new window"
+    );
+    assert_eq!(s.cost_usd(), Some(spent), "the new model costs nothing");
+    assert!(events.iter().any(|e| matches!(e,
+        AgentEvent::Usage { cost_usd: Some(c), .. } if *c == spent)));
+}

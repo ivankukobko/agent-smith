@@ -1425,9 +1425,12 @@ impl App {
                 }
                 self.status.tokens = usage.total();
                 self.status.cost_usd = cost_usd;
-                // Providers that don't report usage send zeros; keep the last real reading.
+                // Providers that don't report usage send zeros; keep the last real reading. The window still
+                // counts: a local server may have just reported the context it loaded the model with.
                 if context_tokens > 0 {
                     self.status.context = Some((context_tokens, context_window));
+                } else if let Some((_, window)) = &mut self.status.context {
+                    *window = context_window;
                 }
             }
             AgentEvent::Notice { message } => self.entries.push(Entry::Notice(message)),
@@ -1497,6 +1500,21 @@ impl App {
     }
 
     /// `/reload` is done: the model is loaded with a `tokens` context, or it failed.
+    /// Now on model `id`. The context meter measures the conversation against the new model's window at once,
+    /// rather than the old model's until the next answer; the tokens and cost spent so far stay.
+    pub fn switched_model(
+        &mut self,
+        id: String,
+        effort: Option<smith_config::Effort>,
+        window: Option<u64>,
+    ) {
+        self.status.model = id;
+        self.status.effort = effort;
+        if let Some((_, old)) = &mut self.status.context {
+            *old = window;
+        }
+    }
+
     pub fn reloaded(&mut self, result: Result<(u64, String), String>) {
         self.busy = false;
         match result {
@@ -1693,6 +1711,35 @@ mod tests {
         for c in text.chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
+    }
+
+    /// After `/model`, the status line measures the context against the new model's window, not the old one's,
+    /// and keeps what was spent.
+    #[test]
+    fn a_model_switch_moves_the_context_meter_to_the_new_window() {
+        let usage = |context_tokens, context_window| AgentEvent::Usage {
+            usage: smith_providers::Usage {
+                input_tokens: 4000,
+                output_tokens: 100,
+                ..Default::default()
+            },
+            cost_usd: Some(0.5),
+            context_tokens,
+            context_window,
+            speed: None,
+        };
+        let mut app = App::default();
+        app.on_event(usage(4000, Some(1_000_000)));
+        assert_eq!(app.status.context, Some((4000, Some(1_000_000))));
+
+        app.switched_model("lmstudio/gemma".into(), None, Some(8192));
+        assert_eq!(app.status.model, "lmstudio/gemma");
+        assert_eq!(app.status.context, Some((4000, Some(8192))));
+        assert_eq!(app.status.cost_usd, Some(0.5), "spent stays spent");
+
+        // A server that reports no usage still brings the window it loaded the model with.
+        app.on_event(usage(0, Some(16384)));
+        assert_eq!(app.status.context, Some((4000, Some(16384))));
     }
 
     #[test]
