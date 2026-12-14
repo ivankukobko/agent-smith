@@ -23,10 +23,9 @@ remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoi
 > works with any OpenAI-compatible or Anthropic model, under enforced limits. Commands and local MCP servers
 > run in an OS sandbox on Linux and macOS; remote MCP servers work over HTTP with OAuth. Run `smith` on its own for the terminal UI. See the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-> **Early software, not independently audited.** The sandbox and the policy are tested against escapes, but known
-> gaps remain: signing in to a remote MCP server (OAuth) and `web_fetch` through an HTTP proxy can still be made
-> to send requests to private addresses on your network. Found something? Report it privately, as
-> [SECURITY.md](SECURITY.md) describes.
+> **Early software, not independently audited.** The sandbox and the policy are tested against escapes, and
+> [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) lists what is and isn't covered. Found something? Report it
+> privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## Quick start
 
@@ -391,8 +390,10 @@ A project can add `deny` entries, but its `allow` entries are ignored. Host name
 local addresses aren't reached (`localhost` and an IP address written in the URL are, after you approve them).
 A redirect to another host, another port or from https to http isn't followed: the agent gets the new URL and
 fetches it as a new call. Behind a proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`), pages are fetched
-through it; host names are still resolved and checked here first, but one that only the proxy can resolve is left
-to it.
+through it; host names are still resolved and checked here first (one with any private address is refused), but
+one that only the proxy can resolve is left to it. `localhost` isn't fetched through a proxy on another machine,
+where it would mean that machine. `web_fetch` uses only these variables, not the proxy in the macOS or Windows
+system settings.
 
 **Subagents.** The agent can hand a self-contained task ("find where X is handled", a well-defined change) to
 a helper with a fresh context, through its `subagent` tool: the helper has the same tools, rules and approvals
@@ -617,7 +618,9 @@ The sign-in discovers the server's authorization server, registers smith as a cl
 when they expire. Remote servers run outside the sandbox and every call sends its arguments to them, so their tools
 **ask before each call in every mode**. To let one server's tools run without asking in `auto` mode, set
 `auto_approve = true` on it. Their tool descriptions are pinned like local ones. URLs must be `https://`
-(`http://` only on this machine), and redirects aren't followed.
+(`http://` only on this machine), and redirects aren't followed. A server on the internet can't send the sign-in
+anywhere on your own network: the addresses its metadata names must be public. A server on your network may use
+an authorization server there too.
 
 ### Many tools, and servers from your editor
 

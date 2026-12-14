@@ -22,6 +22,9 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 base64 = "0.23"
 getrandom = "0.4"
 url = "2"
+http = "1"
+# The proxy rules reqwest uses (HTTP(S)_PROXY, ALL_PROXY, NO_PROXY), so smith can check where a request goes.
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
 smith-acp = { path = "crates/smith-acp" }
 smith-config = { path = "crates/smith-config" }
 smith-core = { path = "crates/smith-core" }

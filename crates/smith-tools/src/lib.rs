@@ -17,6 +17,7 @@ mod diff;
 mod edit;
 mod editor;
 mod file_cache;
+mod net;
 mod read;
 mod redact;
 mod search;
@@ -31,12 +32,13 @@ pub use diff::unified_diff;
 pub use edit::{EditFile, WriteFile};
 pub use editor::{Editor, TerminalCommand, TerminalOutput};
 pub use file_cache::Before;
+pub use net::{Egress, is_public};
 pub use read::ReadFile;
 pub use redact::Redactor;
 pub use search::{GlobTool, GrepTool};
 pub use shell::{Shell, command_action, command_env, kill_process_tree};
 pub use todo::{TODO_TOOL, Todo, TodoStatus, TodoWrite, parse_todos, todo_progress};
-pub use web::{WebFetch, is_public};
+pub use web::WebFetch;
 pub use workspace::{MAX_FILE_BYTES, Workspace};
 
 /// What a call would change, worked out before it runs.

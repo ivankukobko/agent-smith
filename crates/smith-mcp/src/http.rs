@@ -68,7 +68,7 @@ pub(crate) fn url_allowed(url: &Url) -> bool {
 
 pub(crate) fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
@@ -77,7 +77,7 @@ pub(crate) fn is_loopback_url(url: &Url) -> bool {
 
 /// Whether a discovered OAuth endpoint `endpoint` may be contacted for `resource`.
 /// Remote `https://` MCP servers may only direct OAuth requests to remote `https://` endpoints (never
-/// loopback, link-local, or private IP literals).
+/// loopback, private or otherwise non-public IP literals). Names are checked when connecting: see [`OAuthHttp`].
 pub(crate) fn oauth_endpoint_allowed(endpoint: &Url, resource: &Url) -> bool {
     if !url_allowed(endpoint) {
         return false;
@@ -89,30 +89,112 @@ pub(crate) fn oauth_endpoint_allowed(endpoint: &Url, resource: &Url) -> bool {
         return false;
     }
     match endpoint.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            let [a, b, ..] = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || a == 0
-                || (a == 100 && (64..128).contains(&b)))
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                let [a, b, ..] = v4.octets();
-                return !(v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || a == 0
-                    || (a == 100 && (64..128).contains(&b)));
-            }
-            (ip.segments()[0] & 0xe000) == 0x2000
-        }
+        Some(url::Host::Ipv4(ip)) => smith_tools::is_public(ip.into()),
+        Some(url::Host::Ipv6(ip)) => smith_tools::is_public(ip.into()),
         Some(url::Host::Domain(d)) => !d.is_empty(),
         None => false,
+    }
+}
+
+/// The HTTP client for signing in to one server and refreshing its tokens. The server chooses where those
+/// requests go (its metadata names the authorization server and its endpoints), so a server on the internet may
+/// only send smith to public addresses: [`OAuthHttp::checked`] and the client's resolver see to that, through a
+/// proxy too. A server on the user's own network (every address private, or this machine) may name endpoints
+/// there as well; its own name stays pinned to the addresses it had when this was made.
+pub(crate) struct OAuthHttp {
+    pub(crate) client: reqwest::Client,
+    /// `None` for a server on the user's own network.
+    egress: Option<smith_tools::Egress>,
+}
+
+impl OAuthHttp {
+    pub(crate) async fn for_resource(resource: &Url) -> Result<Self, McpError> {
+        Self::with_egress(resource, smith_tools::Egress::from_env(false)).await
+    }
+
+    pub(crate) async fn with_egress(
+        resource: &Url,
+        egress: smith_tools::Egress,
+    ) -> Result<Self, McpError> {
+        let failed =
+            |e: reqwest::Error| McpError::Http(format!("cannot create an HTTP client: {e}"));
+        // Runs on the MCP runtime already (callers await it there), so the client needs no `enter`.
+        let local = if is_loopback_url(resource) {
+            Some(Vec::new())
+        } else {
+            match resource.host() {
+                Some(url::Host::Ipv4(ip)) => (!smith_tools::is_public(ip.into())).then(Vec::new),
+                Some(url::Host::Ipv6(ip)) => (!smith_tools::is_public(ip.into())).then(Vec::new),
+                Some(url::Host::Domain(name)) => {
+                    let port = resource.port_or_known_default().unwrap_or(443);
+                    // A name that doesn't resolve here, or has any public address, gets the internet's rules.
+                    egress
+                        .lookup(name, port)
+                        .await
+                        .ok()
+                        .filter(|addrs| {
+                            !addrs.is_empty()
+                                && addrs.iter().all(|a| !smith_tools::is_public(a.ip()))
+                        })
+                        .map(|addrs| vec![(name.to_owned(), addrs)])
+                }
+                None => None,
+            }
+        };
+        let Some(pins) = local else {
+            let client = egress
+                .client_builder()
+                .connect_timeout(Duration::from_secs(15))
+                .user_agent(concat!("agent-smith/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(failed)?;
+            return Ok(Self {
+                client,
+                egress: Some(egress),
+            });
+        };
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent(concat!("agent-smith/", env!("CARGO_PKG_VERSION")));
+        for (name, addrs) in &pins {
+            builder = builder.resolve_to_addrs(name, addrs);
+        }
+        Ok(Self {
+            client: builder.build().map_err(failed)?,
+            egress: None,
+        })
+    }
+
+    /// A client with no address checks, as for a server on the user's network: tests use it to check the
+    /// endpoint rules on their own.
+    #[cfg(test)]
+    pub(crate) fn unguarded() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(2))
+                .build()
+                .expect("client"),
+            egress: None,
+        }
+    }
+
+    /// `endpoint`, if a sign-in request may be sent there.
+    pub(crate) async fn checked(&self, endpoint: &str) -> Result<Url, McpError> {
+        let url = Url::parse(endpoint)
+            .map_err(|e| McpError::Protocol(format!("bad endpoint {endpoint:?}: {e}")))?;
+        if !url_allowed(&url) {
+            return Err(McpError::Protocol(format!(
+                "refusing the endpoint {endpoint:?}: it must be https://"
+            )));
+        }
+        if let Some(egress) = &self.egress {
+            egress.check(&url).await.map_err(|why| {
+                McpError::Protocol(format!("refusing the endpoint {endpoint:?}: {why}"))
+            })?;
+        }
+        Ok(url)
     }
 }
 
@@ -540,5 +622,101 @@ mod tests {
         assert!(ok("http://localhost/mcp"));
         assert!(!ok("http://mcp.example.com/mcp"));
         assert!(!ok("ftp://mcp.example.com"));
+    }
+
+    #[test]
+    fn a_server_on_the_internet_names_only_public_endpoints() {
+        let resource = Url::parse("https://mcp.example.com/mcp").expect("url");
+        let ok = |u: &str| oauth_endpoint_allowed(&Url::parse(u).expect("url"), &resource);
+        assert!(ok("https://auth.example.com/token"));
+        assert!(ok("https://93.184.215.14/token"));
+        for refused in [
+            "https://localhost./token",
+            "https://LOCALHOST/token",
+            "https://127.0.0.1/token",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/token",
+            "https://192.0.2.1/token",
+            "https://198.18.0.1/token",
+            "https://255.255.255.255/token",
+            "https://[2001:db8::1]/token",
+            "https://[2002:a9fe:a9fe::1]/token",
+            "https://[2001::1]/token",
+            "https://[64:ff9b::a9fe:a9fe]/token",
+            "http://auth.example.com/token",
+        ] {
+            assert!(!ok(refused), "{refused}");
+        }
+        // A server on this machine may use endpoints here too.
+        let local = Url::parse("http://localhost.:8080/mcp").expect("url");
+        assert!(oauth_endpoint_allowed(
+            &Url::parse("http://127.0.0.1:9000/token").expect("url"),
+            &local
+        ));
+    }
+
+    #[tokio::test]
+    async fn names_lead_only_to_public_addresses_for_a_server_on_the_internet() {
+        let ip = |s: &str| -> std::net::IpAddr { s.parse().expect("ip") };
+        let hosts = [
+            ("mcp.example.com", vec![ip("93.184.215.14")]),
+            ("auth.example.com", vec![ip("93.184.215.15")]),
+            ("internal.example.com", vec![ip("169.254.169.254")]),
+            (
+                "mixed.example.com",
+                vec![ip("93.184.215.16"), ip("10.0.0.1")],
+            ),
+            ("mcp.corp", vec![ip("10.1.2.3")]),
+            ("sso.corp", vec![ip("10.1.2.4")]),
+        ];
+        let hosts: Vec<(&str, &[std::net::IpAddr])> =
+            hosts.iter().map(|(n, ips)| (*n, ips.as_slice())).collect();
+        let egress = || smith_tools::Egress::with_hosts(false, &hosts);
+
+        let public = Url::parse("https://mcp.example.com/mcp").expect("url");
+        let http = OAuthHttp::with_egress(&public, egress())
+            .await
+            .expect("client");
+        assert!(
+            http.egress.is_some(),
+            "a public server gets the internet's rules"
+        );
+        assert!(http.checked("https://auth.example.com/token").await.is_ok());
+        // Without a proxy, the resolver checks names as it connects.
+        let refused = http
+            .client
+            .post("https://internal.example.com/token")
+            .send()
+            .await
+            .expect_err("a name for the metadata service");
+        assert!(
+            error_chain(&refused).contains("169.254.169.254"),
+            "{}",
+            error_chain(&refused)
+        );
+
+        // Any public address, or none known, means the internet's rules.
+        for resource in [
+            "https://mixed.example.com/mcp",
+            "https://unknown.example.com/mcp",
+        ] {
+            let resource = Url::parse(resource).expect("url");
+            let http = OAuthHttp::with_egress(&resource, egress())
+                .await
+                .expect("client");
+            assert!(http.egress.is_some(), "{resource}");
+        }
+        // A server on the user's network may use endpoints there.
+        for resource in [
+            "https://mcp.corp/mcp",
+            "http://127.0.0.1:8080/mcp",
+            "https://10.0.0.7/mcp",
+        ] {
+            let resource = Url::parse(resource).expect("url");
+            let http = OAuthHttp::with_egress(&resource, egress())
+                .await
+                .expect("client");
+            assert!(http.egress.is_none(), "{resource}");
+        }
     }
 }

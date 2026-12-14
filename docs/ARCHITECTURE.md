@@ -259,8 +259,9 @@ Rules that hold the shape together:
       `.agent-smith/skills/*/SKILL.md` at the start of each prompt; with any, the session offers a `skill` tool
       whose description lists them. It's handled by the session (like `subagent`): it returns the instructions
       and the list of the skill's other files, or one of them.
-  15. *(done)* Web fetch (`smith_tools::WebFetch`, `web_fetch`): reqwest with a resolver that returns only
-      public addresses (`localhost` excepted), a redirect policy that follows only same-host redirects, a
+  15. *(done)* Web fetch (`smith_tools::WebFetch`, `web_fetch`): reqwest through `smith_tools::Egress` (a resolver
+      that returns only public addresses, `localhost` excepted; proxies from the environment only, checked per
+      request), redirects followed by hand only on the same host and checked per hop, a
       5 MiB cap, htmd for HTML → Markdown (skipping scripts, navigation, footers, forms), and pages of 40 000
       characters through `start`. Its `Action` carries the host; `Policy::authorize` checks `policy.web`
       (deny, then the read-only floor, then allow) before the `Network` kind's "always ask".
