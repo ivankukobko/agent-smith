@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cap-std.workspace = true
 globset.workspace = true
 dunce.workspace = true
 futures-util.workspace = true
@@ -21,6 +22,9 @@ smith-tools.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

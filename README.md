@@ -371,7 +371,9 @@ anything.
 optionally scripts or reference files, for a kind of task. The agent sees each skill's name and description and
 loads the instructions only when a task matches (or when you say "use the release skill"), so unused skills cost
 little context. Put the project's in `.agent-smith/skills/<name>/`, your own in `<config dir>/skills/<name>/`;
-a project skill replaces one of yours with the same name. Skills are read again at every prompt.
+a project skill replaces one of yours with the same name. Skills are read again at every prompt. Loading a skill
+is a tool call like any other: the policy (`read_deny` included) decides on it and the audit log records it. Files
+inside a skill folder are read without following symlinks; your own skill folders may themselves be symlinks.
 
 ```markdown
 ---

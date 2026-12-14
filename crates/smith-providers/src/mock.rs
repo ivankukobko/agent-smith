@@ -16,6 +16,8 @@ use crate::{
 pub enum Step {
     Events(Vec<StreamEvent>),
     Fail(ProviderError),
+    /// Sends these events, then fails (a stream that breaks partway, after reporting usage say).
+    EventsThenFail(Vec<StreamEvent>, ProviderError),
     /// Never produces anything (for timeout tests).
     Hang,
 }
@@ -94,6 +96,9 @@ impl LlmProvider for ScriptedProvider {
         match step {
             Some(Step::Events(events)) => stream::iter(events.into_iter().map(Ok)).boxed(),
             Some(Step::Fail(e)) => stream::iter([Err(e)]).boxed(),
+            Some(Step::EventsThenFail(events, e)) => {
+                stream::iter(events.into_iter().map(Ok).chain([Err(e)])).boxed()
+            }
             Some(Step::Hang) => stream::pending().boxed(),
             None => {
                 stream::iter([Err(ProviderError::Protocol("mock script exhausted".into()))]).boxed()

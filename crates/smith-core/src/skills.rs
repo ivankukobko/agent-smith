@@ -5,10 +5,16 @@
 //! folder's) and `description` (required: it's how the model knows when to use the skill). The model sees the
 //! list in the `skill` tool's description and loads a skill's instructions, or one of its other files, with it.
 
-use std::path::{Path, PathBuf};
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use cap_std::fs::Dir;
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use smith_policy::{Action, ToolKind};
 use smith_providers::ToolDef;
+use smith_tools::{Activity, CallSummary, Tool, ToolError, ToolResult, Workspace};
 
 pub const SKILL_TOOL: &str = "skill";
 /// The project's skills, under the workspace root.
@@ -70,12 +76,9 @@ list them).\n\nSkills:\n{}",
         })
     }
 
-    /// Runs a `skill` call: the skill's instructions and the list of its other files, or one of its files.
-    pub(crate) fn call(
-        &self,
-        input: &Value,
-        guard: Option<&smith_policy::PathGuard>,
-    ) -> Result<String, String> {
+    /// The skill and the file (relative to its folder) a `skill` call asks for: `SKILL.md` without `file`.
+    /// Refuses a `file` that is absolute or climbs out with `..`.
+    fn target(&self, input: &Value) -> Result<(&Skill, PathBuf), String> {
         let name = input
             .get("name")
             .and_then(Value::as_str)
@@ -85,65 +88,215 @@ list them).\n\nSkills:\n{}",
             let names: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
             format!("no skill {name:?}; there are: {}", names.join(", "))
         })?;
-        let canon_dir = dunce::canonicalize(&skill.dir)
-            .map_err(|_| format!("skill {} folder is unavailable", skill.name))?;
         let file = input
             .get("file")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|f| !f.is_empty());
-        match file {
-            None => {
-                let skill_file = dunce::canonicalize(canon_dir.join(SKILL_FILE))
-                    .map_err(|e| format!("{SKILL_FILE}: {e}"))?;
-                if !skill_file.starts_with(&canon_dir) || !skill_file.is_file() {
-                    return Err(format!("{SKILL_FILE} isn't inside skill {}", skill.name));
-                }
-                if guard.is_some_and(|g| g.is_read_denied(&skill_file)) {
-                    return Err(format!("{SKILL_FILE} is denied by policy.paths.read_deny"));
-                }
-                let text = read(&skill_file)?;
-                let (_, body) = crate::commands::front_matter(&text);
-                let safe_body = body.trim().replace("</skill>", "<\\/skill>");
-                let files = files(&canon_dir);
-                let mut out = format!("<skill name=\"{}\">\n{safe_body}\n</skill>", skill.name);
-                if !files.is_empty() {
-                    out.push_str(&format!(
-                        "\n\nOther files of this skill (read them with this tool's `file`): {}",
-                        files.join(", ")
-                    ));
-                }
-                Ok(out)
-            }
-            Some(file) => {
-                let path = canon_dir.join(file);
-                // Only files inside the skill's folder; read the canonical path to avoid TOCTOU.
-                let canonical = dunce::canonicalize(&path)
-                    .ok()
-                    .filter(|p| p.starts_with(&canon_dir) && p.is_file())
-                    .ok_or_else(|| format!("{file} isn't a file of the skill {}", skill.name))?;
-                if guard.is_some_and(|g| g.is_read_denied(&canonical)) {
-                    return Err(format!("{file} is denied by policy.paths.read_deny"));
-                }
-                read(&canonical)
+        let Some(file) = file else {
+            return Ok((skill, PathBuf::from(SKILL_FILE)));
+        };
+        let mut rel = PathBuf::new();
+        for part in Path::new(file).components() {
+            match part {
+                Component::Normal(part) => rel.push(part),
+                Component::CurDir => {}
+                _ => return Err(format!("{file} isn't a file of the skill {}", skill.name)),
             }
         }
+        if rel.as_os_str().is_empty() {
+            return Err(format!("{file} isn't a file of the skill {}", skill.name));
+        }
+        Ok((skill, rel))
+    }
+
+    /// Runs a `skill` call: the skill's instructions and the list of its other files, or one of its files.
+    /// `workspace` is the workspace root, where the project's skills are.
+    pub(crate) fn call(
+        &self,
+        input: &Value,
+        workspace: &Path,
+        guard: Option<&smith_policy::PathGuard>,
+    ) -> Result<String, String> {
+        let (skill, rel) = self.target(input)?;
+        let shown = rel.to_string_lossy().replace('\\', "/");
+        // No symlink is followed below, so the path as written is the file that is read.
+        if guard.is_some_and(|g| g.is_read_denied(&skill.dir.join(&rel))) {
+            return Err(format!("{shown} is denied by policy.paths.read_deny"));
+        }
+        let text = read_in_skill(&skill.dir, skill.project.then_some(workspace), &rel)
+            .map_err(|e| format!("{shown}: {e}"))?;
+        if input
+            .get("file")
+            .and_then(Value::as_str)
+            .is_some_and(|f| !f.trim().is_empty())
+        {
+            return Ok(text);
+        }
+        let (_, body) = crate::commands::front_matter(&text);
+        let safe_body = body.trim().replace("</skill>", "<\\/skill>");
+        let files = files(&skill.dir);
+        let mut out = format!("<skill name=\"{}\">\n{safe_body}\n</skill>", skill.name);
+        if !files.is_empty() {
+            out.push_str(&format!(
+                "\n\nOther files of this skill (read them with this tool's `file`): {}",
+                files.join(", ")
+            ));
+        }
+        Ok(out)
     }
 }
 
-fn read(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+/// The `skill` tool for one prompt's skills. It is a tool like the others, so its calls go through
+/// `Session::execute`: the policy (which sees the file it reads), approvals, hooks and the audit log.
+#[derive(Debug)]
+pub(crate) struct SkillTool {
+    skills: Arc<Skills>,
+    def: ToolDef,
+}
+
+impl SkillTool {
+    /// `None` without any skills: then there is no `skill` tool.
+    pub(crate) fn new(skills: Arc<Skills>) -> Option<Self> {
+        let def = skills.tool_def()?;
+        Some(Self { skills, def })
     }
+}
+
+impl Tool for SkillTool {
+    fn name(&self) -> &str {
+        SKILL_TOOL
+    }
+
+    fn description(&self) -> &str {
+        &self.def.description
+    }
+
+    fn input_schema(&self) -> Value {
+        self.def.input_schema.clone()
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::Read
+    }
+
+    fn action(&self, _: &Workspace, input: &Value) -> Result<Action, ToolError> {
+        let (skill, rel) = self.skills.target(input).map_err(ToolError::Failed)?;
+        Ok(Action::new(ToolKind::Read).reading(skill.dir.join(rel)))
+    }
+
+    fn call(&self, workspace: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult> {
+        let skills = self.skills.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                skills.call(&input, workspace.root(), Some(workspace.guard()))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("reading the skill failed: {e}")))
+            .map_err(ToolError::Failed)
+        })
+    }
+
+    fn summarize(&self, input: &Value) -> CallSummary {
+        let skill = input.get("name").and_then(Value::as_str).unwrap_or("?");
+        let title = match input.get("file").and_then(Value::as_str) {
+            Some(file) => format!("Skill {skill}: {file}"),
+            None => format!("Skill {skill}"),
+        };
+        CallSummary::new(title, Activity::Read)
+    }
+}
+
+/// Reads `rel` in the skill folder `dir` without following a symlink anywhere on the way. A project's skills
+/// (`workspace` is given) are in the workspace, where a command left running can swap a file or folder for a
+/// symlink at any moment, so the path is walked from the workspace root one part at a time, and each part that
+/// is opened must be the one that was checked. The user's skill folders may be symlinks (to a dotfiles
+/// repository, say); the files in them may not.
+fn read_in_skill(dir: &Path, workspace: Option<&Path>, rel: &Path) -> io::Result<String> {
+    let (root, path) = match workspace {
+        Some(workspace) => {
+            let workspace = dunce::canonicalize(workspace)?;
+            let inside = dir.strip_prefix(&workspace).map_err(|_| {
+                io::Error::new(io::ErrorKind::NotFound, "the skill isn't in the workspace")
+            })?;
+            (workspace, inside.join(rel))
+        }
+        None => (dunce::canonicalize(dir)?, rel.to_path_buf()),
+    };
+    let root = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+    let file = open_nofollow(&root, &path)?;
+    let meta = file.metadata()?;
     if meta.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "{} is larger than {} KiB",
-            path.display(),
+        return Err(io::Error::other(format!(
+            "larger than {} KiB",
             MAX_FILE_BYTES / 1024
-        ));
+        )));
     }
-    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+    let mut text = String::new();
+    io::Read::take(&file, MAX_FILE_BYTES).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Opens the regular file `rel` under `root`, refusing a symlink in any part of it.
+fn open_nofollow(root: &Dir, rel: &Path) -> io::Result<cap_std::fs::File> {
+    let not_plain = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{what} (symlinks are not followed in skills)"),
+        )
+    };
+    let mut parts = Vec::new();
+    for part in rel.components() {
+        match part {
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
+            _ => return Err(not_plain("not a plain relative path")),
+        }
+    }
+    let Some((name, dirs)) = parts.split_last() else {
+        return Err(not_plain("no file name"));
+    };
+    let mut dir = root.try_clone()?;
+    for part in dirs {
+        let seen = dir.symlink_metadata(part)?;
+        if !seen.is_dir() {
+            return Err(not_plain("a part of the path is not a folder"));
+        }
+        let next = dir.open_dir(part)?;
+        same_file(&seen, &next.dir_metadata()?)?;
+        dir = next;
+    }
+    let seen = dir.symlink_metadata(name)?;
+    if !seen.is_file() {
+        return Err(not_plain("not a regular file"));
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    // A file swapped for a FIFO after the check would block the open forever.
+    #[cfg(unix)]
+    cap_std::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = dir.open_with(name, &options)?;
+    same_file(&seen, &file.metadata()?)?;
+    Ok(file)
+}
+
+/// Whether what was opened is what was checked before: a symlink swapped in between (which the open would
+/// follow) is a different file. Without a sandbox (Windows) a command can read any file itself, so there is
+/// nothing for this to protect.
+fn same_file(seen: &cap_std::fs::Metadata, opened: &cap_std::fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        if (seen.dev(), seen.ino()) != (opened.dev(), opened.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the file changed while it was being opened",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (seen, opened);
+    Ok(())
 }
 
 /// The skill's files other than SKILL.md, relative to its folder (two levels deep, at most 50).
@@ -189,10 +342,14 @@ fn files(dir: &Path) -> Vec<String> {
 pub fn load_skills(workspace: &Path, user_dir: Option<&Path>) -> Skills {
     let mut found = Skills::default();
     if let Some(dir) = user_dir {
-        read_dir(dir, false, &mut found);
+        read_dir(dir, None, &mut found);
     }
     let mut project = Skills::default();
-    read_dir(&workspace.join(PROJECT_SKILLS_DIR), true, &mut project);
+    read_dir(
+        &workspace.join(PROJECT_SKILLS_DIR),
+        Some(workspace),
+        &mut project,
+    );
     found.skills.retain(|s| project.get(&s.name).is_none());
     found.skills.extend(project.skills);
     found.problems.extend(project.problems);
@@ -206,7 +363,9 @@ pub fn load_skills(workspace: &Path, user_dir: Option<&Path>) -> Skills {
     found
 }
 
-fn read_dir(dir: &Path, project: bool, found: &mut Skills) {
+/// The skills in `dir`: the project's when `workspace` is given, else the user's.
+fn read_dir(dir: &Path, workspace: Option<&Path>, found: &mut Skills) {
+    let project = workspace.is_some();
     let Ok(canon_dir) = dunce::canonicalize(dir) else {
         return;
     };
@@ -255,7 +414,9 @@ fn read_dir(dir: &Path, project: bool, found: &mut Skills) {
         if !file.is_file() {
             continue;
         }
-        match read_skill(&skill_dir, &file, project) {
+        let text =
+            read_in_skill(&skill_dir, workspace, Path::new(SKILL_FILE)).map_err(|e| e.to_string());
+        match text.and_then(|text| read_skill(&skill_dir, &text, project)) {
             Ok(skill) => {
                 if found.get(&skill.name).is_some() {
                     found.problems.push(format!(
@@ -274,9 +435,8 @@ fn read_dir(dir: &Path, project: bool, found: &mut Skills) {
     }
 }
 
-fn read_skill(dir: &Path, file: &Path, project: bool) -> Result<Skill, String> {
-    let text = read(file)?;
-    let (front, _) = crate::commands::front_matter(&text);
+fn read_skill(dir: &Path, text: &str, project: bool) -> Result<Skill, String> {
+    let (front, _) = crate::commands::front_matter(text);
     let mut name = None;
     let mut description = None;
     for line in front.lines() {
@@ -361,28 +521,86 @@ mod tests {
                 .contains("- pdf: Fill and read PDF forms\n- release: How we cut a release")
         );
 
-        let loaded = skills.call(&json!({"name": "pdf"}), None).expect("load");
+        let loaded = skills
+            .call(&json!({"name": "pdf"}), &root, None)
+            .expect("load");
         assert_eq!(
             loaded,
             "<skill name=\"pdf\">\n# PDF\nRun scripts/fill.py.\n</skill>\n\nOther files of this skill (read them with this tool's `file`): scripts/fill.py"
         );
         assert_eq!(
             skills
-                .call(&json!({"name": "pdf", "file": "scripts/fill.py"}), None)
+                .call(
+                    &json!({"name": "pdf", "file": "scripts/fill.py"}),
+                    &root,
+                    None
+                )
                 .expect("file"),
             "print('fill')\n"
         );
         assert!(
             skills
-                .call(&json!({"name": "pdf", "file": "../../secret.txt"}), None)
+                .call(
+                    &json!({"name": "pdf", "file": "../../secret.txt"}),
+                    &root,
+                    None
+                )
                 .is_err()
         );
         assert!(
             skills
-                .call(&json!({"name": "nope"}), None)
+                .call(&json!({"name": "nope"}), &root, None)
                 .is_err_and(|e| e.contains("pdf, release"))
         );
         assert_eq!(Skills::default().tool_def(), None);
+    }
+
+    /// A command left running in the workspace swaps a skill's file for a symlink to a secret outside it, over
+    /// and over. Reading the skill must never return the secret: once the path was checked and then read, which
+    /// followed the link if it was swapped in between.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_symlink_is_never_followed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        let dir = root.join(PROJECT_SKILLS_DIR).join("ok");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("SKILL.md"), "---\ndescription: ok\n---\nhi\n").expect("write");
+        fs::write(dir.join("notes.md"), "plain notes").expect("write");
+        let secret = tmp.path().join("id_rsa");
+        fs::write(&secret, "TOPSECRET").expect("write");
+        let skills = load_skills(&root, None);
+        assert!(skills.get("ok").is_some(), "{:?}", skills.problems);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, dir) = (stop.clone(), dir.clone());
+            std::thread::spawn(move || {
+                let (plain, link) = (dir.join(".plain"), dir.join(".link"));
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = fs::write(&plain, "plain notes");
+                    let _ = fs::rename(&plain, dir.join("notes.md"));
+                    let _ = std::os::unix::fs::symlink(&secret, &link);
+                    let _ = fs::rename(&link, dir.join("notes.md"));
+                }
+            })
+        };
+        let input = json!({"name": "ok", "file": "notes.md"});
+        let mut plain = 0;
+        for _ in 0..3000 {
+            match skills.call(&input, &root, None) {
+                Ok(text) if text.contains("TOPSECRET") => {
+                    stop.store(true, Ordering::Relaxed);
+                    panic!("read the secret through a swapped-in symlink");
+                }
+                Ok(_) => plain += 1,
+                Err(_) => {}
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().expect("swapper");
+        assert!(plain > 0, "the plain file was never read");
     }
 
     #[cfg(unix)]
@@ -410,7 +628,9 @@ mod tests {
 
         let skills = load_skills(&root, None);
         assert!(skills.get("ext").is_none(), "symlinked skill dir rejected");
-        let loaded = skills.call(&json!({"name": "ok"}), None).expect("load");
+        let loaded = skills
+            .call(&json!({"name": "ok"}), &root, None)
+            .expect("load");
         assert!(
             !loaded.contains("id_rsa"),
             "symlinked dir must not be listed: {loaded}"

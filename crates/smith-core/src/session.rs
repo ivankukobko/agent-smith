@@ -112,6 +112,10 @@ pub struct Session {
     /// Spent so far, priced request by request (prices can depend on a request's size).
     cost: Option<f64>,
     tool_calls: u64,
+    /// Successful calls that act rather than read (a `shell` call only when its command exited 0), for goal
+    /// mode's progress check. Counted here from the whole output: the result events carry a clipped copy that
+    /// can lose the exit status at the end.
+    acted: u64,
     budget: Option<ContextBudget>,
     audit: Option<Arc<AuditLog>>,
     /// Hides secrets in tool output before the model, the audit log or a frontend sees it.
@@ -194,6 +198,7 @@ impl SessionTemplate {
             usage: Usage::default(),
             cost: None,
             tool_calls: 0,
+            acted: 0,
             budget: self
                 .config
                 .context_window
@@ -251,6 +256,7 @@ impl Session {
             usage: Usage::default(),
             cost: None,
             tool_calls: 0,
+            acted: 0,
             budget,
             audit: None,
             redactor: Arc::default(),
@@ -375,6 +381,14 @@ impl Session {
     }
 
     /// A tool by name: a regular one, or a deferred one (loaded or not).
+    /// The `skill` tool, when `name` asks for it: this prompt has skills and no other tool takes the name.
+    fn skill_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if name != crate::SKILL_TOOL || self.find_tool(name).is_some() {
+            return None;
+        }
+        crate::skills::SkillTool::new(self.skills.clone()).map(|t| Arc::new(t) as Arc<dyn Tool>)
+    }
+
     fn find_tool(&self, name: &str) -> Option<&Arc<dyn Tool>> {
         self.tools
             .iter()
@@ -516,14 +530,6 @@ impl Session {
             ));
         }
         let max_rounds = self.config.limits.max_goal_rounds.max(1);
-        // Tools whose successful calls count as progress: everything that acts, not reads.
-        let acting: Vec<String> = self
-            .tools
-            .iter()
-            .chain(&self.deferred)
-            .filter(|t| t.kind() != ToolKind::Read)
-            .map(|t| t.name().to_owned())
-            .collect();
         let mut prompt = goal.first_prompt();
         let mut last_todos = self.todos();
         let mut last_check: Option<String> = None;
@@ -543,24 +549,9 @@ impl Session {
             } else {
                 format!("(goal, round {round}) {}", goal.text)
             });
-            let mut progressed = false;
-            let mut report = {
-                let mut watch = |e: AgentEvent| {
-                    if let AgentEvent::ToolResult {
-                        name,
-                        is_error: false,
-                        output,
-                        ..
-                    } = &e
-                        && acting.contains(name)
-                        && (name != "shell" || check_passed(output))
-                    {
-                        progressed = true;
-                    }
-                    on_event(e);
-                };
-                self.run(&prompt, &mut watch, cancel).await?
-            };
+            let acted_before = self.acted;
+            let mut report = self.run(&prompt, on_event, cancel).await?;
+            let mut progressed = self.acted > acted_before;
             let stop = |report: TurnReport, outcome: GoalOutcome, why: String| {
                 (
                     update(match &outcome {
@@ -1070,13 +1061,18 @@ impl Session {
             let next = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
+                    // Whatever the provider reported so far was still billed, and the limits must see it.
+                    self.add_usage(usage);
                     return Err(CoreError::Compact("cancelled; the conversation is unchanged".into()));
                 }
                 next = stream.next() => next,
             };
             match next {
                 None => break,
-                Some(Err(e)) => return Err(e.into()),
+                Some(Err(e)) => {
+                    self.add_usage(usage);
+                    return Err(e.into());
+                }
                 Some(Ok(StreamEvent::TextDelta(delta))) => summary.push_str(&delta),
                 Some(Ok(StreamEvent::Usage(u))) => usage.add(u),
                 Some(Ok(_)) => {}
@@ -1412,6 +1408,7 @@ impl Session {
             sub.usage = self.usage;
             sub.cost = self.cost;
             sub.tool_calls = self.tool_calls;
+            sub.acted = self.acted;
             // The subagent takes the workspace lock itself when it changes something.
             self.edit_guard = None;
             let parent_context_tokens = self.last_context_tokens;
@@ -1459,6 +1456,7 @@ impl Session {
             self.usage = sub.usage;
             self.cost = sub.cost;
             self.tool_calls = sub.tool_calls;
+            self.acted = sub.acted;
             let checkpoints: Vec<String> = sub
                 .marks
                 .iter()
@@ -1668,6 +1666,8 @@ impl Session {
                     }
                     Ok(None) => break,
                     Ok(Some(Err(e))) => {
+                        // What the provider reported before failing was still billed, and the limits must see it.
+                        self.add_usage(std::mem::take(&mut step_usage));
                         // A provider that checks reasoning blocks against the conversation refused one: send
                         // the conversation again without any (removing all of them is always accepted).
                         if !thinking_retried && is_thinking_rejection(&e) && self.has_thinking() {
@@ -1926,23 +1926,6 @@ impl Session {
                             stop_after = Some(StopReason::Cancelled);
                         }
                         Some(done)
-                    } else if name == crate::SKILL_TOOL
-                        && self.find_tool(&name).is_none()
-                        && !self.skills.skills.is_empty()
-                    {
-                        let skills = self.skills.clone();
-                        let input_clone = input.clone();
-                        let guard = self.policy.paths().clone();
-                        let cap = bounds.output_cap;
-                        let result = tokio::task::spawn_blocking(move || {
-                            skills.call(&input_clone, Some(&guard))
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(format!("skill task failed: {e}")));
-                        Some(match result {
-                            Ok(text) => (redact_and_cut(&self.redactor, text, cap), false),
-                            Err(e) => (e, true),
-                        })
                     } else {
                         None
                     };
@@ -1970,6 +1953,15 @@ impl Session {
                     // Every result, also a subagent's or an after-edit hook's, goes through the redactor.
                     let executed = executed
                         .map(|(output, is_error)| (self.redactor.redact_owned(output), is_error));
+                    // Before anything is appended to the output (a stuck notice), which would hide its exit status.
+                    if let Some((output, false)) = &executed
+                        && self
+                            .find_tool(&name)
+                            .is_some_and(|t| t.kind() != ToolKind::Read)
+                        && (name != "shell" || check_passed(output))
+                    {
+                        self.acted += 1;
+                    }
                     let Some((mut output, is_error)) = executed else {
                         stop_after = Some(StopReason::Cancelled);
                         let output = "cancelled by the user".to_owned();
@@ -2178,13 +2170,8 @@ impl Session {
     }
 
     fn summarize(&self, name: &str, input: &Value) -> smith_tools::CallSummary {
-        if name == crate::SKILL_TOOL && self.find_tool(name).is_none() {
-            let skill = input.get("name").and_then(Value::as_str).unwrap_or("?");
-            let title = match input.get("file").and_then(Value::as_str) {
-                Some(file) => format!("Skill {skill}: {file}"),
-                None => format!("Skill {skill}"),
-            };
-            return smith_tools::CallSummary::new(title, smith_tools::Activity::Read);
+        if let Some(skill) = self.skill_tool(name) {
+            return skill.summarize(input);
         }
         if name == crate::SUBAGENT_TOOL && self.subagents {
             let what = crate::subagent::parse(input).map_or_else(|_| "?".to_owned(), |(d, _)| d);
@@ -2229,7 +2216,8 @@ impl Session {
                 true,
             );
         }
-        let Some(tool) = self.find_tool(name) else {
+        let skill_tool = self.skill_tool(name);
+        let Some(tool) = self.find_tool(name).or(skill_tool.as_ref()) else {
             let names: Vec<_> = self.tools.iter().map(|t| t.name()).collect();
             return (
                 format!(
