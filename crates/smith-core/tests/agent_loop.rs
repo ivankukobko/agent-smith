@@ -374,6 +374,53 @@ async fn failed_first_request_rolls_back_history() {
     assert_eq!(s.messages().len(), 2);
 }
 
+/// Tokens a provider reported before its stream broke were still billed, so they count towards the session's
+/// usage, its cost and so its limits: for a prompt and for a compaction.
+#[tokio::test]
+async fn usage_reported_before_a_stream_fails_is_counted() {
+    use smith_providers::{StreamEvent, Usage};
+    let broken = || {
+        Step::EventsThenFail(
+            vec![StreamEvent::Usage(Usage {
+                input_tokens: 1000,
+                ..Usage::default()
+            })],
+            ProviderError::Network("down".into()),
+        )
+    };
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        broken(),
+        Step::text("hi"),
+        broken(),
+    ]));
+    let price = Some(Price {
+        input_usd_per_mtok: 10.0,
+        ..Price::default()
+    });
+    let mut s = session_with(
+        &fx,
+        p,
+        Limits::default(),
+        vec![],
+        Arc::new(DenyApprovals),
+        price,
+    );
+    let cancel = CancellationToken::new();
+    s.run("go", &mut |_| {}, &cancel)
+        .await
+        .expect_err("provider error");
+    assert_eq!(s.usage().input_tokens, 1000);
+    assert!(s.cost_usd().is_some_and(|c| c > 0.0), "{:?}", s.cost_usd());
+
+    run(&mut s, "go again").await;
+    assert_eq!(s.usage().input_tokens, 1010);
+    s.compact("", &mut |_| {}, &cancel)
+        .await
+        .expect_err("provider error");
+    assert_eq!(s.usage().input_tokens, 2010);
+}
+
 fn assert_roles_alternate(messages: &[smith_providers::Message]) {
     for pair in messages.windows(2) {
         assert_ne!(pair[0].role, pair[1].role, "{messages:?}");
@@ -1394,6 +1441,35 @@ async fn a_goal_stops_without_progress_or_after_its_rounds() {
     );
 }
 
+/// A command that succeeds counts as progress however much it prints: the result events clip long output, which
+/// once cut off the `[exit code 0]` at its end and made busy rounds look stalled.
+#[tokio::test]
+async fn a_goal_counts_a_long_successful_command_as_progress() {
+    let fx = fixture(ApprovalMode::Ask);
+    let long = json!({"command": "head -c 5000 /dev/zero | tr '\\0' x"});
+    let mut steps = Vec::new();
+    for round in 0..smith_core::STALL_ROUNDS {
+        steps.push(Step::tool(&round.to_string(), "shell", long.clone()));
+        steps.push(Step::text("still working"));
+    }
+    steps.push(Step::text("GOAL: DONE"));
+    let (mut s, _) = goal_session(&fx, steps, 20);
+    let (report, events) = goal(&mut s, "do it").await;
+    assert_eq!(
+        report.outcome,
+        smith_core::GoalOutcome::Met,
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(report.rounds, smith_core::STALL_ROUNDS + 1);
+    // The case this guards: the event frontends see has lost the exit status.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolResult { name, output, .. }
+            if name == "shell" && !output.contains("[exit code 0]")
+    )));
+}
+
 /// `/compact` replaces the conversation with the model's summary, keeping the to-do list; earlier prompts can't
 /// be rewound to. Failing leaves the conversation as it was.
 #[tokio::test]
@@ -1674,7 +1750,8 @@ async fn a_subagent_does_a_task_in_a_fresh_context() {
     );
 }
 
-/// The project's skills are listed in the `skill` tool, and loading one gives the model its instructions.
+/// The project's skills are listed in the `skill` tool, and loading one gives the model its instructions. The
+/// call goes through the policy and is in the audit log like any other.
 #[tokio::test]
 async fn the_model_loads_a_skill_when_a_task_matches() {
     let fx = fixture(ApprovalMode::Ask);
@@ -1693,9 +1770,19 @@ async fn the_model_loads_a_skill_when_a_task_matches() {
         Step::tool("k1", "skill", json!({"name": "release"})),
         Step::text("Bumped and tagged."),
     ]));
-    let mut s = session(&fx, provider.clone(), Limits::default());
+    let state = tempfile::tempdir().expect("state dir");
+    let audit = Arc::new(smith_tools::AuditLog::new(state.path(), fx.ws.root()));
+    let mut s = session(&fx, provider.clone(), Limits::default()).with_audit(audit.clone());
     let (report, events) = run(&mut s, "cut a release").await;
     assert_eq!(report.text, "Bumped and tagged.");
+    let log = fs::read_to_string(audit.path()).expect("audit log");
+    let skill_lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json line"))
+        .filter(|l: &Value| l["tool"] == "skill")
+        .collect();
+    assert_eq!(skill_lines.len(), 2, "a decision and a result: {log}");
+    assert_eq!(skill_lines[0]["decision"], "allow", "{log}");
     let requests = provider.requests();
     let tool = requests[0]
         .tools
