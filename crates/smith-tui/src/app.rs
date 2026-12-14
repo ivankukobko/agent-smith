@@ -91,6 +91,10 @@ pub enum PickerKind {
     RewindTo,
     /// What goes back (the conversation, the files): for the rewind point at this place in `rewind_points`.
     RewindHow(usize),
+    /// Close a chat that is working: its prompt is stopped first.
+    CloseChat,
+    /// Confirming the deletion of the saved conversation in `delete_target`.
+    DeleteSession,
 }
 
 /// Lines of a tool's output shown under it.
@@ -159,6 +163,8 @@ pub enum Action {
     Sessions,
     /// Resume the saved conversation with this id.
     Resume(String),
+    /// Delete the saved conversation with this id.
+    DeleteSession(String),
     /// Set how hard the model thinks; `None` goes back to the model's default.
     SetEffort(Option<smith_config::Effort>),
     /// Work towards a goal over as many prompts as it takes.
@@ -224,6 +230,35 @@ pub struct Status {
     pub effort: Option<smith_config::Effort>,
 }
 
+/// A local model server, as the footer shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerState {
+    /// The provider's name in the config, such as `lmstudio`.
+    pub provider: String,
+    pub up: bool,
+}
+
+/// Whether an error from a model request means the server isn't reachable at all.
+pub fn is_connection_error(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("connection refused") || error.contains("connect error")
+}
+
+/// What to do when the model's local server isn't running.
+pub fn server_hint(model: &str) -> String {
+    match model.split_once('/').map(|(provider, _)| provider) {
+        Some("lmstudio") => {
+            "LM Studio isn't running. Start it, or run `lms server start`, then `lms load <model>`."
+                .into()
+        }
+        Some("ollama") => "Ollama isn't running. Start it, or run `ollama serve`.".into(),
+        _ => {
+            "The model's server isn't running at its address. Start it, then send the prompt again."
+                .into()
+        }
+    }
+}
+
 /// A goal, as the status line and the panel show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalView {
@@ -264,6 +299,10 @@ pub struct App {
     pub viewer: Option<Viewer>,
     /// The ids of the conversations in the resume picker, in its order.
     pub session_ids: Vec<String>,
+    /// The current model's local server, when it is one; `up` says whether it answered its last check.
+    pub server: Option<ServerState>,
+    /// The saved conversation a delete confirmation is about.
+    pub delete_target: Option<String>,
     /// The prompts `/rewind` offers, newest first.
     pub rewind_points: Vec<smith_core::RewindPoint>,
     /// The model's to-do list in this chat, newest version.
@@ -302,16 +341,49 @@ pub struct App {
 /// Sent when the user accepts a plan.
 const PLAN_GO: &str = "Go ahead: carry out the plan.";
 
-pub const HELP: &str = "Shift+Tab switches mode (ask → auto-edit → auto → plan) · / lists commands · F2 or /panel shows the side panel · Enter sends · Alt+Enter adds a line · Ctrl+C cancels a running prompt, clears the input, or \
-quits · PageUp/PageDown, Shift+↑/↓ or the wheel scroll (select text with Option- or Shift-drag) · Up/Down recall \
-earlier prompts\n\
-Enter while a prompt runs queues the next one · @path attaches a file (Tab completes) · !command runs a command \
-in your shell and shows the model its output\n\
-/mode shows the modes · Ctrl+O opens the latest tool call in full · /diff shows the workspace's changes · /model picks a model (or /model provider/name) · /effort sets how hard it thinks · /undo reverts the files changed by the last prompt · /rewind goes back to before an earlier prompt · /goal <goal> [--until \"<command>\"] keeps working until it's met · /compact [what to keep] replaces the conversation with a summary · /reload [tokens] loads the model again in LM Studio with that context (default: context_window) · /new (or /clear) starts \
-a new conversation · /resume picks up a saved one\n\
-Ctrl+N opens another chat on this workspace · /worktree new [name] opens one in its own git worktree, to edit \
-alongside this one · Alt+1…9, Alt+←/→ or a click on a tab switch chats · /chat lists them · /chat close \
-· /help · /quit";
+/// The help page, as markdown: `/help` shows it in the viewer.
+pub const HELP: &str = "\
+# Keys
+
+| Key | What it does |
+|---|---|
+| Enter | send (while a prompt runs, queues the next one) |
+| Alt+Enter | add a line |
+| Shift+Tab | switch mode: ask → auto-edit → auto → plan |
+| Up / Down | recall earlier prompts |
+| PageUp / PageDown, Shift+↑/↓, wheel | scroll (select text with Option- or Shift-drag) |
+| Ctrl+O | open the latest tool call in full |
+| F2 or `/panel` | show or hide the side panel |
+| Ctrl+C | cancel a prompt; when idle, clear the input, then quit |
+| Ctrl+N | open another chat on this workspace |
+| Alt+1…9, Alt+←/→, or a click on a tab | switch chats |
+
+# Typing
+
+- `/` lists the commands; Tab completes them.
+- `@path` attaches a file (Tab completes).
+- `!command` runs a command in your shell and shows the model its output.
+
+# Commands
+
+| Command | What it does |
+|---|---|
+| `/mode` | show the modes |
+| `/model [provider/name]` | pick a model, or switch to one by name |
+| `/effort` | set how hard the model thinks |
+| `/diff` | show the workspace's changes |
+| `/undo` | revert the files changed by the last prompt |
+| `/rewind` | go back to before an earlier prompt |
+| `/goal <goal> [--until \"<command>\"]` | keep working until the goal is met |
+| `/compact [what to keep]` | replace the conversation with a summary |
+| `/reload [tokens]` | reload the LM Studio model with that context size |
+| `/new` or `/clear` | start a new conversation |
+| `/resume` | pick up a saved conversation |
+| `/worktree new [name]` | open a chat in its own git worktree |
+| `/chat` | list the chats; `/chat close` closes one |
+| `/help` | this page |
+| `/quit` | quit |
+";
 
 impl App {
     pub fn new(status: Status) -> Self {
@@ -508,6 +580,23 @@ impl App {
                     self.picker = None;
                     Action::None
                 }
+                Picked::Delete { index } if self.picker_kind == PickerKind::Session => {
+                    let Some(id) = self.session_ids.get(index).cloned() else {
+                        return Action::None;
+                    };
+                    self.delete_target = Some(id);
+                    self.picker_kind = PickerKind::DeleteSession;
+                    self.picker = Some(Picker::new(
+                        "Delete this conversation?",
+                        "It is removed from disk and can't be undone. The files it changed stay as they are.",
+                        vec![
+                            Choice::new("Yes, delete it", "remove the saved conversation"),
+                            Choice::new("No, keep it", "leave it saved"),
+                        ],
+                    ));
+                    Action::None
+                }
+                Picked::Delete { .. } => Action::None,
                 Picked::Chosen { index, save } => {
                     let id = picker.choices[index].label.clone();
                     self.picker = None;
@@ -539,6 +628,20 @@ impl App {
                                 }
                             }
                             None => Action::None,
+                        },
+                        PickerKind::DeleteSession => match index {
+                            0 => self
+                                .delete_target
+                                .take()
+                                .map_or(Action::None, Action::DeleteSession),
+                            _ => {
+                                self.delete_target = None;
+                                Action::None
+                            }
+                        },
+                        PickerKind::CloseChat => match index {
+                            0 => Action::CloseChat,
+                            _ => Action::None,
                         },
                         PickerKind::Plan => {
                             let mode = match index {
@@ -736,14 +839,17 @@ impl App {
                 "help" | "?" => {
                     let mut help = HELP.to_owned();
                     if !self.custom.is_empty() {
-                        let names: Vec<String> =
-                            self.custom.iter().map(|c| format!("/{}", c.name)).collect();
+                        let names: Vec<String> = self
+                            .custom
+                            .iter()
+                            .map(|c| format!("`/{}`", c.name))
+                            .collect();
                         help.push_str(&format!(
-                            "\ncustom commands (.agent-smith/commands and your config's commands/): {}",
+                            "\n# Custom commands\n\nFrom `.agent-smith/commands` and your config's `commands/`: {}\n",
                             names.join(" · ")
                         ));
                     }
-                    self.entries.push(Entry::Notice(help));
+                    self.viewer = Some(Viewer::markdown("smith help", help));
                     Action::None
                 }
                 "model" | "undo" | "clear" | "new" | "resume" | "rewind" | "effort"
@@ -969,6 +1075,22 @@ impl App {
         } else {
             viewer.text(text)
         });
+    }
+
+    /// Clicking × on a working chat asks first, since closing it stops the prompt.
+    pub fn ask_close(&mut self) {
+        self.picker_kind = PickerKind::CloseChat;
+        self.picker = Some(Picker::new(
+            "Close this chat?",
+            "It is still working. Closing stops its prompt; the files it has changed stay changed.",
+            vec![
+                Choice::new(
+                    "Yes, stop and close",
+                    "cancel the prompt, then close the chat",
+                ),
+                Choice::new("No, keep it", "leave it running"),
+            ],
+        ));
     }
 
     /// After a prompt in plan mode: offer to carry the plan out.
@@ -1308,11 +1430,14 @@ impl App {
             })
             .collect();
         self.session_ids = sessions.into_iter().map(|s| s.id).collect();
-        self.picker = Some(Picker::new(
-            "Resume a conversation",
-            "Its messages replace the current ones; the files stay as they are now.",
-            choices,
-        ));
+        self.picker = Some(
+            Picker::new(
+                "Resume a conversation",
+                "Its messages replace the current ones; the files stay as they are now.",
+                choices,
+            )
+            .with_delete_key(),
+        );
         self.picker_kind = PickerKind::Session;
     }
 
@@ -1572,7 +1697,13 @@ impl App {
                 };
                 self.entries.push(Entry::Notice(why));
             }
-            Err(e) => self.entries.push(Entry::Error(e)),
+            Err(e) => {
+                let hint = is_connection_error(&e).then(|| server_hint(&self.status.model));
+                self.entries.push(Entry::Error(e));
+                if let Some(hint) = hint {
+                    self.entries.push(Entry::Notice(hint));
+                }
+            }
         }
         if !ended_well {
             self.unqueue();
@@ -1698,6 +1829,82 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_failed_request_says_how_to_start_a_local_server() {
+        let status = Status {
+            model: "lmstudio/google/gemma".into(),
+            ..Status::default()
+        };
+        let mut app = App::new(status.clone());
+        app.finished(Err(
+            "network error: error sending request: tcp connect error: Connection refused (os error 61)"
+                .into(),
+        ));
+        assert!(
+            app.entries
+                .iter()
+                .any(|e| matches!(e, Entry::Notice(n) if n.contains("lms server start"))),
+            "{:#?}",
+            app.entries
+        );
+        let mut other = App::new(status);
+        other.finished(Err("invalid api key".into()));
+        assert!(
+            !other
+                .entries
+                .iter()
+                .any(|e| matches!(e, Entry::Notice(n) if n.contains("lms"))),
+            "{:#?}",
+            other.entries
+        );
+    }
+
+    #[test]
+    fn deleting_a_saved_conversation_asks_first() {
+        let mut app = App {
+            session_ids: vec!["1-a".into(), "2-b".into()],
+            picker_kind: PickerKind::Session,
+            ..App::default()
+        };
+        let choices = vec![Choice::new("1", "a"), Choice::new("2", "b")];
+        app.picker = Some(Picker::new("Resume", "", choices.clone()).with_delete_key());
+        assert_eq!(app.handle_key(key(KeyCode::Char('d'))), Action::None);
+        assert!(
+            app.picker
+                .as_ref()
+                .is_some_and(|p| p.title == "Delete this conversation?")
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::DeleteSession("1-a".into())
+        );
+        // "No" keeps it, and the list isn't touched.
+        app.session_ids = vec!["1-a".into(), "2-b".into()];
+        app.picker_kind = PickerKind::Session;
+        app.picker = Some(Picker::new("Resume", "", choices).with_delete_key());
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+    }
+
+    #[test]
+    fn closing_a_working_chat_asks_first() {
+        let mut app = App {
+            busy: true,
+            ..App::default()
+        };
+        app.ask_close();
+        assert!(app.picker.is_some(), "the confirmation shows");
+        assert_eq!(app.handle_key(key(KeyCode::Down)), Action::None);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::None,
+            "no keeps it"
+        );
+        app.ask_close();
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::CloseChat);
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)

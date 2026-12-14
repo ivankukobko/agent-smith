@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Entry, Tab, ToolState};
@@ -15,6 +15,9 @@ use crate::viewer::{LineKind, Viewer, diff_kind};
 
 /// Most rows the prompt box grows to, borders included.
 const MAX_INPUT_ROWS: u16 = 10;
+
+/// Background behind the user's prompts in the transcript: a faint grey that works on light and dark terminals.
+const USER_BAND: Color = Color::Indexed(236);
 
 /// `area` (below the tab row) split into the main part and the side panel, when the panel shows.
 fn split_panel(area: Rect, panel: &Panel) -> Option<(Rect, Rect)> {
@@ -28,29 +31,25 @@ fn split_panel(area: Rect, panel: &Panel) -> Option<(Rect, Rect)> {
 }
 
 /// Where the side panel is drawn in a screen of `screen`, if it is.
-pub(crate) fn panel_area(screen: Rect, app: &App, panel: &Panel) -> Option<Rect> {
+pub(crate) fn panel_area(screen: Rect, panel: &Panel) -> Option<Rect> {
     let mut area = screen;
-    if app.tabs.len() > 1 {
-        area.y += 1;
-        area.height = area.height.saturating_sub(1);
-    }
+    area.y += 1;
+    area.height = area.height.saturating_sub(1);
     split_panel(area, panel).map(|(_, side)| side)
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, panel: &Panel) {
-    let mut area = frame.area();
-    if app.tabs.len() > 1 {
-        let [tabs, rest] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
-        draw_tabs(frame, app, tabs);
-        area = rest;
-    }
+    let [tabs, rest] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(frame.area());
+    draw_tabs(frame, app, tabs);
+    let mut area = rest;
     let side_panel = split_panel(area, panel);
     if let Some((main, side)) = side_panel {
         crate::panel::draw(frame, side, app, panel);
         area = main;
     }
-    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    // Borders take two columns and the prompt glyph two more.
+    let inner_width = area.width.saturating_sub(4).max(1) as usize;
     let input_rows = wrap_hard(&app.input, inner_width)
         .len()
         .max(cursor_at(&app.input, app.cursor, inner_width).0 + 1);
@@ -120,12 +119,22 @@ fn entry_lines(entry: &Entry, width: usize, out: &mut Vec<Line<'static>>) {
         }
     };
     match entry {
-        Entry::User(text) => push(
-            out,
-            "› ".cyan().bold(),
-            text,
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
+        Entry::User(text) => {
+            // A band across the full width sets the prompt apart from the replies.
+            let mut band = Vec::new();
+            push(
+                &mut band,
+                "› ".cyan().bold(),
+                text,
+                Style::new().add_modifier(Modifier::BOLD),
+            );
+            for mut line in band {
+                let used = line.width();
+                line.spans
+                    .push(Span::raw(" ".repeat(width.saturating_sub(used))));
+                out.push(line.style(Style::new().bg(USER_BAND)));
+            }
+        }
         Entry::Assistant(text) => out.extend(crate::markdown::render(text, width)),
         Entry::Reasoning(text) => push(
             out,
@@ -195,39 +204,39 @@ fn entry_lines(entry: &Entry, width: usize, out: &mut Vec<Line<'static>>) {
 }
 
 fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
-    let title = if app.busy {
-        " working… Ctrl+C cancels "
+    let accent = if app.busy {
+        Color::DarkGray
     } else {
-        " prompt · /help "
+        Color::Cyan
     };
     let block = Block::bordered()
-        .title(title)
-        .border_style(Style::new().fg(if app.busy {
-            Color::DarkGray
-        } else {
-            Color::Cyan
-        }));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(accent));
     let inner = block.inner(area);
-    let width = inner.width.max(1) as usize;
+    frame.render_widget(block, area);
+    let [glyph, text_area] =
+        Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(Line::from("› ").fg(accent).bold()), glyph);
+    let width = text_area.width.max(1) as usize;
     let rows = wrap_hard(&app.input, width);
     let (row, col) = cursor_at(&app.input, app.cursor, width);
     // Keep the cursor's row in view.
-    let skip = (row + 1).saturating_sub(inner.height as usize);
+    let skip = (row + 1).saturating_sub(text_area.height as usize);
     let text: Vec<Line<'static>> = rows.into_iter().skip(skip).map(Line::from).collect();
-    frame.render_widget(Paragraph::new(text).block(block), area);
-    if inner.height > 0
-        && inner.width > 0
+    frame.render_widget(Paragraph::new(text), text_area);
+    if text_area.height > 0
+        && text_area.width > 0
         && app.pending.is_none()
         && app.picker.is_none()
         && app.viewer.is_none()
     {
-        let x = inner.x.saturating_add(u16::try_from(col).unwrap_or(0));
-        let y = inner
+        let x = text_area.x.saturating_add(u16::try_from(col).unwrap_or(0));
+        let y = text_area
             .y
             .saturating_add(u16::try_from(row.saturating_sub(skip)).unwrap_or(0));
         frame.set_cursor_position(Position::new(
-            x.min(inner.right().saturating_sub(1)),
-            y.min(inner.bottom().saturating_sub(1)),
+            x.min(text_area.right().saturating_sub(1)),
+            y.min(text_area.bottom().saturating_sub(1)),
         ));
     }
 }
@@ -243,6 +252,19 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, todos: bool) {
         }
         right.push(span);
     };
+    if let Some(server) = &app.server {
+        add(if server.up {
+            Span::styled(
+                format!("● {}", server.provider),
+                Style::new().fg(Color::Green),
+            )
+        } else {
+            Span::styled(
+                format!("○ {} not running", server.provider),
+                Style::new().fg(Color::Red).bold(),
+            )
+        });
+    }
     if app.scroll > 0 {
         add(Span::raw(format!("↑{} lines (PageDown)", app.scroll)).dark_gray());
     }
@@ -291,8 +313,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, todos: bool) {
         .effort
         .map(|e| format!(" · effort {}", e.as_str()))
         .unwrap_or_default();
+    // The hints come last so they are the first thing cut when the terminal is narrow.
+    let hints = if app.busy {
+        "  ·  working, Ctrl+C cancels"
+    } else {
+        "  ·  /help  ·  Shift+Tab mode"
+    };
     let left = format!(
-        " smith · {}{effort} · {} mode · {}",
+        " smith · {}{effort} · {} mode · {}{hints}",
         s.model, s.mode, s.root
     );
     let room = (area.width as usize).saturating_sub(right_width + 1);
@@ -492,16 +520,42 @@ fn tab_label(i: usize, tab: &Tab) -> String {
     format!(" {} {}{mark} ", i + 1, printable(&tab.name))
 }
 
-/// The chat whose tab is at `column` of the tab row (the top row, shown with more than one chat).
-pub(crate) fn tab_at(tabs: &[Tab], column: u16) -> Option<usize> {
-    if tabs.len() < 2 {
-        return None;
-    }
-    let mut end = 0usize;
+/// What a click on the tab row does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabHit {
+    /// Switch to this chat.
+    Chat(usize),
+    /// Close the active chat (shown when there is more than one).
+    Close,
+    /// Open a new chat.
+    New,
+}
+
+/// The close button after the active chat's label.
+const CLOSE_LABEL: &str = " × ";
+/// The button that opens a new chat.
+const NEW_LABEL: &str = " + ";
+
+/// The tab row's cells in order: what each does, and its label.
+fn tab_cells(tabs: &[Tab], active: usize) -> Vec<(TabHit, String)> {
+    let mut cells = Vec::new();
     for (i, tab) in tabs.iter().enumerate() {
-        end += tab_label(i, tab).width();
+        cells.push((TabHit::Chat(i), tab_label(i, tab)));
+        if i == active && tabs.len() > 1 {
+            cells.push((TabHit::Close, CLOSE_LABEL.to_owned()));
+        }
+    }
+    cells.push((TabHit::New, NEW_LABEL.to_owned()));
+    cells
+}
+
+/// What the tab row's cell at `column` does (the top row, which is always shown).
+pub(crate) fn tab_at(tabs: &[Tab], active: usize, column: u16) -> Option<TabHit> {
+    let mut end = 0usize;
+    for (hit, label) in tab_cells(tabs, active) {
+        end += label.width();
         if usize::from(column) < end {
-            return Some(i);
+            return Some(hit);
         }
     }
     None
@@ -509,14 +563,17 @@ pub(crate) fn tab_at(tabs: &[Tab], column: u16) -> Option<usize> {
 
 fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
-    for (i, tab) in app.tabs.iter().enumerate() {
-        let label = tab_label(i, tab);
-        spans.push(if i == app.active_tab {
-            Span::styled(label, Style::new().fg(Color::Black).bg(Color::Cyan).bold())
-        } else if tab.asking {
-            Span::styled(label, Style::new().fg(Color::Yellow))
-        } else {
-            Span::styled(label, Style::new().fg(Color::DarkGray))
+    for (hit, label) in tab_cells(&app.tabs, app.active_tab) {
+        spans.push(match hit {
+            TabHit::Chat(i) if i == app.active_tab => {
+                Span::styled(label, Style::new().fg(Color::Black).bg(Color::Cyan).bold())
+            }
+            TabHit::Chat(i) if app.tabs[i].asking => {
+                Span::styled(label, Style::new().fg(Color::Yellow))
+            }
+            TabHit::Chat(_) | TabHit::Close | TabHit::New => {
+                Span::styled(label, Style::new().fg(Color::DarkGray))
+            }
         });
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -552,10 +609,15 @@ pub(crate) fn draw_viewer(frame: &mut Frame, area: Rect, viewer: &mut Viewer) {
     frame.render_widget(block, area);
     let width = inner.width.max(1) as usize;
     let mut rows: Vec<Line<'static>> = Vec::new();
-    for (text, kind) in &viewer.lines {
-        let style = line_style(*kind);
-        for row in wrap_hard(&printable(text), width) {
-            rows.push(Line::from(row).style(style));
+    if let Some(markdown) = &viewer.markdown {
+        // The renderer wraps to the width itself, so each line is already a screen row.
+        rows = crate::markdown::render(&printable(markdown), width);
+    } else {
+        for (text, kind) in &viewer.lines {
+            let style = line_style(*kind);
+            for row in wrap_hard(&printable(text), width) {
+                rows.push(Line::from(row).style(style));
+            }
         }
     }
     let height = inner.height as usize;
@@ -604,6 +666,10 @@ pub(crate) fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker) {
     if picker.save_key {
         keys.push("s ".cyan().bold());
         keys.push(Span::raw("make it the default  "));
+    }
+    if picker.delete_key {
+        keys.push("d ".cyan().bold());
+        keys.push(Span::raw("delete  "));
     }
     keys.push("Esc ".cyan().bold());
     keys.push(Span::raw("cancel"));
@@ -881,14 +947,27 @@ mod tests {
             asking: false,
             model: String::new(),
         };
-        // " 1 one ● " is 9 columns, " 2 two " 7.
+        // " 1 one ● " is 9 columns, the active chat's × 3, " 2 two " 7, " + " 3.
         let tabs = [tab("one", true), tab("two", false)];
-        assert_eq!(tab_at(&tabs, 0), Some(0));
-        assert_eq!(tab_at(&tabs, 8), Some(0));
-        assert_eq!(tab_at(&tabs, 9), Some(1));
-        assert_eq!(tab_at(&tabs, 15), Some(1));
-        assert_eq!(tab_at(&tabs, 16), None);
-        assert_eq!(tab_at(&tabs[..1], 0), None, "no tab row with one chat");
+        assert_eq!(tab_at(&tabs, 0, 0), Some(TabHit::Chat(0)));
+        assert_eq!(tab_at(&tabs, 0, 8), Some(TabHit::Chat(0)));
+        assert_eq!(tab_at(&tabs, 0, 9), Some(TabHit::Close));
+        assert_eq!(tab_at(&tabs, 0, 11), Some(TabHit::Close));
+        assert_eq!(tab_at(&tabs, 0, 12), Some(TabHit::Chat(1)));
+        assert_eq!(tab_at(&tabs, 0, 18), Some(TabHit::Chat(1)));
+        assert_eq!(tab_at(&tabs, 0, 19), Some(TabHit::New));
+        assert_eq!(tab_at(&tabs, 0, 21), Some(TabHit::New));
+        assert_eq!(tab_at(&tabs, 0, 22), None);
+        // With the second chat active, its × follows " 2 two ".
+        assert_eq!(tab_at(&tabs, 1, 9), Some(TabHit::Chat(1)));
+        assert_eq!(tab_at(&tabs, 1, 16), Some(TabHit::Close));
+        // One chat: no × (it can't be closed), just the new-chat button after it.
+        assert_eq!(tab_at(&tabs[..1], 0, 3), Some(TabHit::Chat(0)));
+        assert_eq!(
+            tab_at(&tabs[..1], 0, 9),
+            Some(TabHit::New),
+            "no × with one chat"
+        );
     }
 
     #[test]

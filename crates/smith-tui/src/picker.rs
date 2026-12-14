@@ -27,6 +27,8 @@ pub struct Picker {
     pub selected: usize,
     /// Offer `s`: choose, and save the choice for next time.
     pub save_key: bool,
+    /// Whether `d` deletes the chosen row (the resume picker).
+    pub delete_key: bool,
 }
 
 /// What a key did to a picker.
@@ -37,6 +39,10 @@ pub enum Picked {
     Chosen {
         index: usize,
         save: bool,
+    },
+    /// The row at `index` should be deleted (the `d` key, when the picker offers it).
+    Delete {
+        index: usize,
     },
     Cancelled,
 }
@@ -49,7 +55,14 @@ impl Picker {
             choices,
             selected: 0,
             save_key: false,
+            delete_key: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_delete_key(mut self) -> Self {
+        self.delete_key = true;
+        self
     }
 
     #[must_use]
@@ -80,6 +93,11 @@ impl Picker {
                 return Picked::Chosen {
                     index: self.selected,
                     save: false,
+                };
+            }
+            KeyCode::Char('d') if self.delete_key && !self.choices.is_empty() => {
+                return Picked::Delete {
+                    index: self.selected,
                 };
             }
             KeyCode::Char('s') if self.save_key && !self.choices.is_empty() => {
@@ -225,6 +243,18 @@ mod tests {
             }
         );
         assert_eq!(p.handle_key(key(KeyCode::Esc)), Picked::Cancelled);
+    }
+
+    #[test]
+    fn d_deletes_only_where_the_picker_offers_it() {
+        let p = Picker::new("t", "b", vec![Choice::new("a", "x")]);
+        let mut plain = p.clone();
+        assert_eq!(plain.handle_key(key(KeyCode::Char('d'))), Picked::Open);
+        let mut p = p.with_delete_key();
+        assert_eq!(
+            p.handle_key(key(KeyCode::Char('d'))),
+            Picked::Delete { index: 0 }
+        );
     }
 
     #[test]

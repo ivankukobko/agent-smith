@@ -18,6 +18,8 @@ pub enum LineKind {
 pub struct Viewer {
     pub title: String,
     pub lines: Vec<(String, LineKind)>,
+    /// Markdown to render at the width the viewer is drawn at; when set, `lines` is not shown.
+    pub markdown: Option<String>,
     /// First row shown (of the wrapped rows).
     pub scroll: usize,
 }
@@ -26,6 +28,15 @@ impl Viewer {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            ..Self::default()
+        }
+    }
+
+    /// A page of markdown (headings, lists, tables, code), rendered when drawn.
+    pub fn markdown(title: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            markdown: Some(text.into()),
             ..Self::default()
         }
     }

@@ -159,11 +159,24 @@ enum Command {
         #[command(subcommand)]
         command: SecretCommand,
     },
+    /// List the saved conversations of every workspace, or delete one.
+    Sessions {
+        #[command(subcommand)]
+        command: SessionsCommand,
+    },
     /// List the configured MCP servers and their tools, accept changed tool descriptions, sign in to remote ones.
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsCommand {
+    /// Saved conversations, newest first: id, age, prompts, title and workspace.
+    List,
+    /// Delete the saved conversation with this id, whichever workspace it's in. Can't be undone.
+    Delete { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -343,9 +356,68 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Doctor { offline }) => return doctor::doctor(&mut out, &opts, offline),
         Some(Command::Mcp { command }) => mcp(&mut out, &opts, command)?,
         Some(Command::Secret { command }) => return secret(&mut out, command),
+        Some(Command::Sessions { command }) => return sessions(&mut out, command),
         None => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn sessions(out: &mut impl Write, command: SessionsCommand) -> Result<ExitCode> {
+    let Some(state) = setup::state_dir() else {
+        bail!("no state directory: set HOME or AGENT_SMITH_STATE_DIR");
+    };
+    match command {
+        SessionsCommand::List => {
+            let list = smith_core::SessionStore::list_everywhere(&state);
+            if list.is_empty() {
+                writeln!(
+                    out,
+                    "no saved conversations (in {})",
+                    state.join("sessions").display()
+                )?;
+            }
+            let now = smith_core::unix_now();
+            for s in list {
+                let title: String = s
+                    .title
+                    .replace(['\n', '\r'], " ")
+                    .chars()
+                    .take(50)
+                    .collect();
+                writeln!(
+                    out,
+                    "{}  {:>8}  {:>3} prompts  {title}  ({})",
+                    s.id,
+                    saved_age(now, s.updated),
+                    s.prompts,
+                    s.workspace.display()
+                )?;
+            }
+        }
+        SessionsCommand::Delete { id } => {
+            match smith_core::SessionStore::delete_everywhere(&state, &id)
+                .map_err(|e| anyhow!("{id}: {e}"))?
+            {
+                true => writeln!(out, "deleted {id}")?,
+                false => {
+                    writeln!(out, "no saved conversation {id}")?;
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How long ago a conversation was saved, for a list.
+fn saved_age(now: u64, then: u64) -> String {
+    let secs = now.saturating_sub(then);
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
 }
 
 fn secret(out: &mut impl Write, command: SecretCommand) -> Result<ExitCode> {

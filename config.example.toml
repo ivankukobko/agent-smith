@@ -117,6 +117,11 @@ editor_servers = true
 save = true
 keep = 50
 
+# The local model server (LM Studio, Ollama or llama.cpp on this machine) is checked while smith is idle, for the
+# footer and /model. check_every is in seconds; 0 turns the background check off (a failed prompt still checks).
+[server]
+check_every = 10
+
 # Hooks: commands run at points of the agent's work, in the command sandbox, without asking. A failing hook's
 # output goes to the model. after_edit: {files} is the edited files; before_command: {command} is the command
 # (failing blocks it); prompt_end: when the agent is done (failing makes it go on, up to 3 times a prompt).

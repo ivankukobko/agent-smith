@@ -63,6 +63,12 @@ pub trait Host: Send + Sync {
         let _ = (id, session);
         Err("saved conversations aren't available here".into())
     }
+    /// Deletes the saved conversation `id` from this workspace. Only the saved file goes: a chat that is open on it
+    /// keeps its messages, and its next save writes the file again.
+    fn delete_session(&self, id: &str) -> Result<(), String> {
+        let _ = id;
+        Err("deleting conversations isn't available here".into())
+    }
     /// Starts a new conversation: later saves go to a new file.
     fn new_session(&self) {}
     /// The id of the saved conversation this chat saves to; `None` when nothing is saved.
@@ -106,6 +112,10 @@ pub trait Host: Send + Sync {
     /// isn't on a server on this machine, an error when that server doesn't answer.
     fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
         Box::pin(async { None })
+    }
+    /// How long to wait between checks of the model's server while idle; `None` for no background checks.
+    fn server_check_every(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -183,7 +193,6 @@ fn refresh_panel(
     asking: &Arc<std::sync::atomic::AtomicBool>,
     updates: &mpsc::UnboundedSender<PanelUpdate>,
 ) {
-    use std::sync::atomic::Ordering;
     let sampler = sampler.clone();
     let tx = updates.clone();
     tokio::task::spawn_blocking(move || {
@@ -192,6 +201,18 @@ fn refresh_panel(
         };
         let _ = tx.send(PanelUpdate::Machine(sampler.sample()));
     });
+    check_server(host, model, asking, updates);
+}
+
+/// Asks `host` about `model`'s local server in the background, unless a question is still under way. The answer
+/// comes back as a [`PanelUpdate::Server`].
+fn check_server(
+    host: Option<Arc<dyn Host>>,
+    model: &str,
+    asking: &Arc<std::sync::atomic::AtomicBool>,
+    updates: &mpsc::UnboundedSender<PanelUpdate>,
+) {
+    use std::sync::atomic::Ordering;
     let Some(host) = host else {
         return;
     };
@@ -204,6 +225,19 @@ fn refresh_panel(
         asking.store(false, Ordering::Release);
         let _ = tx.send(PanelUpdate::Server(model, server));
     });
+}
+
+/// What the footer says about a model's server: `None` when the model isn't on a local server.
+fn server_state(
+    model: &str,
+    server: Option<&Result<panel::Server, String>>,
+) -> Option<app::ServerState> {
+    let up = server?.is_ok();
+    let (provider, _) = model.split_once('/')?;
+    Some(app::ServerState {
+        provider: provider.to_owned(),
+        up,
+    })
 }
 
 /// Lines one wheel step scrolls.
@@ -230,6 +264,10 @@ fn attach_mentions(
     let mut images = Vec::new();
     let mut total = 0usize;
     for path in complete::mentions(mentions_source) {
+        if is_folder(workspace, &path) {
+            attached.push(attach_folder(workspace, &path, &mut text));
+            continue;
+        }
         if complete::is_image_path(&path) {
             match read_image(workspace, &path) {
                 Ok(Some((image, size))) => {
@@ -267,6 +305,81 @@ fn attach_mentions(
         attached.push(format!("{path} ({} lines)", content.lines().count()));
     }
     (text, attached, images)
+}
+
+/// Whether a mention names a folder: a trailing `/`, or a real directory (a symlink to one is not followed).
+fn is_folder(workspace: &smith_tools::Workspace, path: &str) -> bool {
+    path.ends_with('/')
+        || workspace.relative(path).is_ok_and(|rel| {
+            std::fs::symlink_metadata(workspace.absolute(&rel)).is_ok_and(|m| m.is_dir())
+        })
+}
+
+/// Lists a folder the user `@mentioned` into the prompt: the names of the files in it, not their contents, so the
+/// model reads only what it needs (with `read_file`). Folders outside the workspace and anything the read rules
+/// deny are left out. Returns the note shown in the transcript.
+fn attach_folder(workspace: &smith_tools::Workspace, path: &str, text: &mut String) -> String {
+    const MAX_NAMES: usize = 200;
+    let outside = format!("{path} (not attached: folders must be inside the workspace)");
+    let folder = path.trim_end_matches('/');
+    let folder = if folder.is_empty() { "." } else { folder };
+    let Ok(rel) = workspace.relative(folder) else {
+        return outside;
+    };
+    // Resolve links, so a folder that is a link out of the workspace is not listed.
+    let Ok(canonical) = canonicalize_clean(&workspace.absolute(&rel)) else {
+        return format!("{path} (not attached: no such folder)");
+    };
+    if !canonical.starts_with(workspace.root()) {
+        return outside;
+    }
+    if workspace.guard().is_read_denied(&canonical) {
+        return format!("{path} (not attached: the read rules deny it)");
+    }
+    let names: Vec<String> = workspace
+        .walk_files(&canonical)
+        .into_iter()
+        .filter(|rel| !workspace.guard().is_read_denied(&workspace.absolute(rel)))
+        .map(|rel| smith_tools::Workspace::display(&rel))
+        .collect();
+    text.push_str(&format!("\n\n<folder path=\"{path}\">\n"));
+    if names.is_empty() {
+        text.push_str("(no files)\n");
+    }
+    text.push_str("(the files in it, by name; read the ones you need with read_file)\n");
+    for name in names.iter().take(MAX_NAMES) {
+        text.push_str(name);
+        text.push('\n');
+    }
+    if names.len() > MAX_NAMES {
+        text.push_str(&format!("… and {} more\n", names.len() - MAX_NAMES));
+    }
+    text.push_str("</folder>");
+    format!("{path} ({} files, names only)", names.len())
+}
+
+/// What the `@` popup completes: every workspace file that isn't read-denied, and each folder above them (with a
+/// trailing `/`). Names with spaces are left out, since a mention can't name them.
+fn listed_paths(workspace: &smith_tools::Workspace) -> Vec<String> {
+    let files: Vec<std::path::PathBuf> = workspace
+        .walk_files(workspace.root())
+        .into_iter()
+        .filter(|rel| !workspace.guard().is_read_denied(&workspace.absolute(rel)))
+        .collect();
+    let mut folders = std::collections::BTreeSet::new();
+    for rel in &files {
+        for dir in rel.ancestors().skip(1) {
+            if !dir.as_os_str().is_empty() {
+                folders.insert(format!("{}/", smith_tools::Workspace::display(dir)));
+            }
+        }
+    }
+    folders
+        .into_iter()
+        .chain(files.iter().map(|rel| smith_tools::Workspace::display(rel)))
+        .filter(|path| !path.contains(char::is_whitespace))
+        .take(MAX_LISTED_FILES)
+        .collect()
 }
 
 /// An image the user named: in the workspace (confined and read-deny checked after symlink resolution) or
@@ -419,6 +532,8 @@ enum Job {
     },
     Diff,
     Sessions,
+    /// Deletes a saved conversation, then shows the list again.
+    DeleteSession(String),
     RewindPoints,
     Rewind {
         index: usize,
@@ -634,18 +749,9 @@ async fn worker(
             }
             Job::ListFiles => {
                 let workspace = session.workspace().clone();
-                let files = tokio::task::spawn_blocking(move || {
-                    workspace
-                        .walk_files(workspace.root())
-                        .into_iter()
-                        .filter(|rel| !workspace.guard().is_read_denied(&workspace.absolute(rel)))
-                        .map(|rel| smith_tools::Workspace::display(&rel))
-                        .filter(|path| !path.contains(char::is_whitespace))
-                        .take(MAX_LISTED_FILES)
-                        .collect()
-                })
-                .await
-                .unwrap_or_default();
+                let files = tokio::task::spawn_blocking(move || listed_paths(&workspace))
+                    .await
+                    .unwrap_or_default();
                 let _ = out.send(Report::Files(files));
             }
             Job::Shell(command, cancel) => {
@@ -705,6 +811,27 @@ async fn worker(
                 let _ = out.send(report);
             }
             Job::Sessions => {
+                let list = models
+                    .as_ref()
+                    .map(|h| h.saved_sessions())
+                    .unwrap_or_default();
+                let _ = out.send(Report::Sessions(list));
+            }
+            Job::DeleteSession(id) => {
+                let report = match &models {
+                    None => Report::Failed("saved conversations aren't available here".into()),
+                    Some(host) if host.conversation().as_deref() == Some(id.as_str()) => {
+                        Report::Failed(format!(
+                            "{id} is this chat's conversation; start a new one with /new, then delete it"
+                        ))
+                    }
+                    Some(host) => match host.delete_session(&id) {
+                        Ok(()) => Report::Note(format!("deleted conversation {id}")),
+                        Err(e) => Report::Failed(format!("can't delete {id}: {e}")),
+                    },
+                };
+                let _ = out.send(report);
+                // Show the list again without the deleted conversation.
                 let list = models
                     .as_ref()
                     .map(|h| h.saved_sessions())
@@ -1065,7 +1192,8 @@ where
             .map_err(io::Error::other)?;
         match input.next().await {
             Some(Ok(Event::Key(key))) => match picker.handle_key(key) {
-                Picked::Open => {}
+                // This picker doesn't offer the delete key, so Delete never comes back.
+                Picked::Open | Picked::Delete { .. } => {}
                 Picked::Chosen { index, save } => return Ok(Some((index, save))),
                 Picked::Cancelled => return Ok(None),
             },
@@ -1388,6 +1516,7 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
             files,
         }),
         app::Action::Resume(id) => return Control::Resume(id),
+        app::Action::DeleteSession(id) => chat.send(Job::DeleteSession(id)),
         app::Action::Diff => chat.send(Job::Diff),
         app::Action::Shell(command) => chat.send(Job::Shell(command, CancellationToken::new())),
         app::Action::ListFiles => chat.send(Job::ListFiles),
@@ -1580,6 +1709,9 @@ where
     let mut panel = panel::Panel::default();
     let mut sampler: Option<Arc<std::sync::Mutex<panel::Sampler>>> = None;
     let asking_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_every = chats[0].host.as_ref().and_then(|h| h.server_check_every());
+    let mut server_tick = tokio::time::interval(server_every.unwrap_or(PANEL_REFRESH));
+    server_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (panel_tx, mut panel_updates) = mpsc::unbounded_channel();
     let mut tick = tokio::time::interval(PANEL_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1659,14 +1791,23 @@ where
                             let size = terminal.size().map_err(io::Error::other)?;
                             let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
                             let tab = (mouse.row == 0)
-                                .then(|| ui::tab_at(&app.tabs, mouse.column))
+                                .then(|| ui::tab_at(&app.tabs, app.active_tab, mouse.column))
                                 .flatten();
-                            let row = ui::panel_area(screen, app, &panel).and_then(|side| {
+                            let row = ui::panel_area(screen, &panel).and_then(|side| {
                                 panel::target_at(side, app, &panel, mouse.column, mouse.row)
                             });
                             match (tab, row) {
-                                (Some(i), _) | (None, Some(panel::Target::Chat(i))) => {
-                                    Control::Select(i)
+                                (Some(ui::TabHit::Chat(i)), _)
+                                | (None, Some(panel::Target::Chat(i))) => Control::Select(i),
+                                (Some(ui::TabHit::New), _) => Control::New(None),
+                                (Some(ui::TabHit::Close), _) => {
+                                    // Closing a working chat stops its prompt, so ask first.
+                                    if app.busy {
+                                        chats[active].app.ask_close();
+                                        Control::Stay
+                                    } else {
+                                        Control::Close
+                                    }
                                 }
                                 (None, Some(panel::Target::Saved(id))) => Control::OpenSaved(id),
                                 (None, None) => Control::Stay,
@@ -1684,6 +1825,11 @@ where
                 }
             },
             Some((id, report)) = reports.recv() => {
+                if matches!(report, Report::Finished(_))
+                    && let Some(chat) = chats.iter().find(|c| c.id == id)
+                {
+                    check_server(chat.host.clone(), &chat.app.status.model, &asking_server, &panel_tx);
+                }
                 // A prompt's end saves its conversation; a resume changes which one a chat has.
                 if matches!(report, Report::Finished(_) | Report::Resumed(..)) {
                     panel.recent_stale = true;
@@ -1728,6 +1874,11 @@ where
                 }
                 Control::Stay
             }
+            _ = server_tick.tick(), if server_every.is_some() && !panel.shown => {
+                let chat = &chats[active];
+                check_server(chat.host.clone(), &chat.app.status.model, &asking_server, &panel_tx);
+                Control::Stay
+            }
             _ = tick.tick(), if panel.shown => {
                 let sampler = sampler.get_or_insert_with(Default::default).clone();
                 let chat = &chats[active];
@@ -1747,6 +1898,9 @@ where
                     PanelUpdate::Machine(machine) => panel.record(machine),
                     PanelUpdate::Recent(list) => panel.recent = list,
                     PanelUpdate::Server(model, server) => {
+                        for chat in chats.iter_mut().filter(|c| c.app.status.model == model) {
+                            chat.app.server = server_state(&model, server.as_ref());
+                        }
                         panel.server_for = model;
                         panel.server = server;
                     }
@@ -1942,5 +2096,42 @@ mod tests {
         // Remembered from now on, without asking.
         assert!(approver.approve(request(Some("cargo test"))).await);
         assert!(inbox.asks.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::listed_paths;
+
+    #[test]
+    fn the_mention_popup_offers_folders_with_a_trailing_slash() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("src/deep")).expect("dirs");
+        std::fs::create_dir_all(tmp.path().join("docs")).expect("dirs");
+        std::fs::write(tmp.path().join("src/deep/b.rs"), "x").expect("write");
+        std::fs::write(tmp.path().join("docs/guide.md"), "x").expect("write");
+        std::fs::write(tmp.path().join("my notes.txt"), "x").expect("write");
+        let cfg = smith_config::Config {
+            approval: smith_config::ApprovalMode::Ask,
+            ..smith_config::Config::default()
+        };
+        let policy = smith_policy::Policy::new(&cfg, None)
+            .expect("policy")
+            .with_sandbox(true);
+        let ws = smith_tools::Workspace::open(tmp.path(), policy.paths().clone()).expect("ws");
+        let listed = listed_paths(&ws);
+        for want in [
+            "src/",
+            "src/deep/",
+            "src/deep/b.rs",
+            "docs/",
+            "docs/guide.md",
+        ] {
+            assert!(listed.iter().any(|p| p == want), "{want} in {listed:?}");
+        }
+        assert!(
+            !listed.iter().any(|p| p.contains("notes")),
+            "names with spaces can't be mentioned: {listed:?}"
+        );
     }
 }

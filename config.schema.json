@@ -133,6 +133,13 @@
         "keep": 50
       }
     },
+    "server": {
+      "description": "The local model server behind the current model, which the footer and `/model` report on.",
+      "$ref": "#/$defs/ServerConfig",
+      "default": {
+        "check_every": 10
+      }
+    },
     "notifications": {
       "$ref": "#/$defs/NotificationsConfig",
       "default": {
@@ -809,6 +816,20 @@
           "format": "uint",
           "minimum": 0,
           "default": 50
+        }
+      },
+      "additionalProperties": false
+    },
+    "ServerConfig": {
+      "description": "The local model server (LM Studio, Ollama, llama.cpp on this machine): whether it is running.",
+      "type": "object",
+      "properties": {
+        "check_every": {
+          "description": "Seconds between checks while smith is idle. 0 turns the background check off; a failed prompt still checks.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10
         }
       },
       "additionalProperties": false

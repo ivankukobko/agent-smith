@@ -38,6 +38,8 @@ pub struct Config {
     pub mcp: McpConfig,
     /// Saved conversations, for `/resume` and `smith --continue`.
     pub sessions: SessionsConfig,
+    /// The local model server behind the current model, which the footer and `/model` report on.
+    pub server: ServerConfig,
     pub notifications: NotificationsConfig,
     pub compaction: CompactionConfig,
     /// Offer the model a `subagent` tool: a helper agent with a fresh context for self-contained tasks (its
@@ -156,6 +158,20 @@ impl Default for SessionsConfig {
     }
 }
 
+/// The local model server (LM Studio, Ollama, llama.cpp on this machine): whether it is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Seconds between checks while smith is idle. 0 turns the background check off; a failed prompt still checks.
+    pub check_every: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self { check_every: 10 }
+    }
+}
+
 /// How MCP tools reach the model, and whether editors may add servers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -225,6 +241,7 @@ impl Default for Config {
             mcp_servers: BTreeMap::new(),
             mcp: McpConfig::default(),
             sessions: SessionsConfig::default(),
+            server: ServerConfig::default(),
             notifications: NotificationsConfig::default(),
             compaction: CompactionConfig::default(),
             hooks: Vec::new(),

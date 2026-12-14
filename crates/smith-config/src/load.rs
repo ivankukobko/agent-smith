@@ -384,6 +384,8 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                     }
                 }
             }
+            // How often smith checks the local model server is the user's own choice, not a project's.
+            "server" => ignored.push("server".to_owned()),
             "sessions" => {
                 for sk in sub("sessions").into_iter().flat_map(Table::keys) {
                     match sk.as_str() {

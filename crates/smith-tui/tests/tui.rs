@@ -8,6 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use futures_util::{StreamExt, stream};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
 use serde_json::json;
 use smith_config::{ApprovalMode, Config, Limits};
 use smith_core::{Approver, Session, SessionConfig};
@@ -126,6 +127,12 @@ async fn a_prompt_streams_into_the_transcript() {
     let shown = screen(&terminal);
     assert!(shown.contains("› what is the answer?"), "{shown}");
     assert!(shown.contains("✓ Read README.md"), "{shown}");
+    // The prompt is shaded across the full row, and the prompt box has rounded corners.
+    let buffer = terminal.backend().buffer();
+    // Row 0 is the tab row, so the prompt is on row 1.
+    assert_eq!(buffer[(0, 1)].bg, Color::Indexed(236), "{shown}");
+    assert_eq!(buffer[(59, 1)].bg, Color::Indexed(236), "{shown}");
+    assert!(shown.contains("╭") && shown.contains("╰"), "{shown}");
     assert!(
         shown.contains("smith · fake/m · ask mode · /repo"),
         "{shown}"
@@ -139,6 +146,11 @@ async fn slash_commands_run_without_the_model() {
     let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
     let mut input = keys("/help");
+    // The help page is a viewer, which takes every key until Esc closes it.
+    input.push(Ok(Event::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    ))));
     input.extend(keys("/nope"));
     input.extend(keys("/quit"));
     input.extend(keys("never sent"));
@@ -152,12 +164,47 @@ async fn slash_commands_run_without_the_model() {
     )
     .await
     .expect("run");
-    assert!(matches!(&app.entries[0], Entry::Notice(help) if help.contains("/undo")));
     assert_eq!(
-        app.entries[1],
+        app.entries.len(),
+        1,
+        "/help must not write to the transcript"
+    );
+    assert_eq!(
+        app.entries[0],
         Entry::Error("unknown command /nope; try /help".into())
     );
-    assert_eq!(app.entries.len(), 2, "quit stops reading input");
+    assert_eq!(app.entries.len(), 1, "quit stops reading input");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_is_a_formatted_page() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
+    run_app(
+        &mut terminal,
+        stream::iter(keys("/help")),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    let shown = screen(&terminal);
+    // Markdown is rendered: headings lose their hashes, and tables and bullets are drawn.
+    assert!(shown.contains("Keys"), "{shown}");
+    assert!(!shown.contains("# Keys"), "{shown}");
+    assert!(
+        shown.contains("Shift+Tab") && shown.contains("switch mode"),
+        "{shown}"
+    );
+    assert!(shown.contains("/undo"), "{shown}");
+    assert!(
+        shown.contains("• `@path`") || shown.contains("• @path"),
+        "{shown}"
+    );
 }
 
 /// Stands in for the CLI's model list: two models; remembers what it switched to and saved.
@@ -169,9 +216,22 @@ struct FakeModels {
     saves: std::sync::Mutex<Vec<usize>>,
     /// The saved conversation resumed here.
     conversation: std::sync::Mutex<Option<String>>,
+    /// The local server doesn't answer.
+    down: bool,
 }
 
 impl smith_tui::Host for FakeModels {
+    fn server(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Option<Result<smith_tui::Server, String>>> {
+        let down = self.down;
+        Box::pin(async move { down.then(|| Err("Connection refused".to_owned())) })
+    }
+
+    fn server_check_every(&self) -> Option<std::time::Duration> {
+        self.down.then(|| std::time::Duration::from_millis(20))
+    }
+
     fn models(&self) -> futures_util::future::BoxFuture<'static, Vec<smith_tui::Choice>> {
         Box::pin(async {
             vec![
@@ -588,8 +648,9 @@ async fn a_second_chat_has_its_own_transcript() {
         (vec![key(KeyCode::Char('n'), KeyModifiers::CONTROL)], 300),
         (keys("hello in two"), 500),
         (vec![key(KeyCode::Left, KeyModifiers::ALT)], 50),
-        // " 1 chat 1 " is ten columns, so column 12 is chat 2's tab; a click below the tab row switches nothing.
-        (vec![click(12, 0)], 50),
+        // " 1 chat 1 " is ten columns and the active chat's × three, so column 13 is chat 2's tab; a click
+        // below the tab row switches nothing.
+        (vec![click(13, 0)], 50),
         (vec![click(2, 5)], 0),
     ];
     let input = stream::iter(steps).then(|(events, pause)| async move {
@@ -675,6 +736,117 @@ async fn shell_output_and_mentioned_files_reach_the_model() {
     );
 }
 
+/// `@src/` lists the files in the folder by name, not their contents, and reaches the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn mentioned_folders_list_their_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("src/deep")).expect("dirs");
+    std::fs::write(tmp.path().join("src/a.rs"), "pub fn marker_a() {}\n").expect("write");
+    std::fs::write(tmp.path().join("src/deep/b.rs"), "pub fn marker_b() {}\n").expect("write");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("seen")]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("what is in @src/ ?")),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert!(
+        app.entries
+            .contains(&Entry::Notice("attached src/ (2 files, names only)".into())),
+        "{:#?}",
+        app.entries
+    );
+    let requests = provider.requests();
+    let sent = requests[0].messages.last().expect("message").text();
+    assert!(sent.contains("<folder path=\"src/\">"), "{sent}");
+    assert!(sent.contains("\nsrc/a.rs\n"), "{sent}");
+    assert!(sent.contains("\nsrc/deep/b.rs\n"), "{sent}");
+    assert!(
+        !sent.contains("marker_a"),
+        "contents are not attached: {sent}"
+    );
+}
+
+/// The tab row's + opens a chat, and the × after the active chat closes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tab_row_buttons_open_and_close_chats() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let host = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let click = |column, row| -> io::Result<Event> {
+        Ok(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
+    // " 1 chat 1 " is ten columns, so column 11 is the + after it. Then " 2 chat 2 " is ten columns and the
+    // active chat's × is three, so column 21 closes chat 2.
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> =
+        vec![(vec![click(11, 0)], 300), (vec![click(21, 0)], 300)];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        Some(host as Arc<dyn smith_tui::Host>),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.tabs.len(), 1, "+ opened chat 2 and × closed it again");
+    assert_eq!(app.active_tab, 0);
+}
+
+/// With the local server down, the footer says so, without waiting for a prompt to fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_footer_says_when_the_local_server_is_down() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let host = Arc::new(FakeModels {
+        down: true,
+        ..FakeModels::default()
+    });
+    let mut terminal = Terminal::new(TestBackend::new(100, 10)).expect("terminal");
+    // Idle for a while, so the background check runs a few times.
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![(Vec::new(), 300)];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        Some(host as Arc<dyn smith_tui::Host>),
+        App::new(Status {
+            model: "fake/m".into(),
+            ..Status::default()
+        }),
+    )
+    .await
+    .expect("run");
+    let shown = screen(&terminal);
+    assert!(shown.contains("○ fake not running"), "{shown}");
+}
+
 /// The context gauge and token count stay on screen however long the workspace path is.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_status_line_keeps_the_numbers() {
@@ -715,7 +887,8 @@ async fn the_wheel_scrolls_the_transcript() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (approver, inbox) = approvals();
     let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
-    let mut terminal = Terminal::new(TestBackend::new(40, 8)).expect("terminal");
+    // Nine rows: the tab row takes one of them, and the transcript keeps the four it had.
+    let mut terminal = Terminal::new(TestBackend::new(40, 9)).expect("terminal");
     let mut app = App::new(Status::default());
     for i in 0..30 {
         app.entries.push(Entry::Notice(format!("line {i}")));
@@ -818,8 +991,9 @@ async fn the_panel_opens_saved_conversations_once() {
             modifiers: KeyModifiers::NONE,
         }))
     };
-    // The panel's text starts at column 130 - 34 + 2. With one chat: "Chats", "1 chat 1", the label, then the
-    // saved conversation on row 3. With two, a tab row pushes it down one: chat 1 is on row 2.
+    // The panel's text starts at column 130 - 34 + 2. The tab row is always there, so with one chat: "Chats" on
+    // row 1, "1 chat 1" on row 2, the label on row 3, then the saved conversation on row 4. With two chats, chat 1
+    // is on row 2.
     let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
         (
             vec![Ok(Event::Key(KeyEvent::new(
@@ -828,7 +1002,7 @@ async fn the_panel_opens_saved_conversations_once() {
             )))],
             0,
         ),
-        (vec![click(100, 3)], 500),
+        (vec![click(100, 4)], 500),
         (vec![click(100, 2)], 500),
         (keys("/resume 1-a"), 100),
         (Vec::new(), 300),

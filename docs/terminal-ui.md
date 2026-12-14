@@ -42,11 +42,17 @@ What needs approval depends on the [approval mode](safety.md#approval-modes).
 
 ## Keys
 
+The bottom line shows the model, mode and project, then the key hints (`/help`, Shift+Tab mode, or Ctrl+C while
+working). On a narrow terminal the hints go first. When the model runs on a local server, the footer shows `● lmstudio` while
+that server answers and `○ lmstudio not running` when it doesn't. smith checks while idle (every `[server] check_every`
+seconds, 10 by default) and after each prompt. In `/model`, a configured local server that isn't running keeps its
+models, marked "not running", and a prompt that fails because the server is down says how to start it. Your prompts show shaded across the row in the transcript.
+
 | Key | |
 |---|---|
 | Enter / Alt+Enter | send / new line (pasted text keeps its newlines); while a prompt runs, Enter queues the next |
 | `/` | list the commands with what each does (Enter runs one, Tab completes it to add an argument) |
-| `@` | complete a workspace file path (fuzzy; Tab or Enter takes it, Esc closes) |
+| `@` | complete a workspace file or folder path (fuzzy; folders end in `/`; Tab or Enter takes it, Esc closes) |
 | Ctrl+C | cancel the running prompt; when idle, clear the input, then quit |
 | Shift+Tab | switch mode: ask → auto-edit → auto → plan |
 | Up / Down | earlier prompts |
@@ -77,7 +83,8 @@ smith takes the mouse for wheel scrolling, so to select text hold Option while d
 | `/chat`, `/worktree` | several chats (below) |
 | `/panel` | show or hide the side panel |
 | `/init`, `/review` | built-in prompts; see [customizing](customizing.md#built-in-commands) |
-| `/help`, `/quit` | |
+| `/help` | the keys and commands, as a page you scroll (Esc closes) |
+| `/quit` | |
 
 Your own commands show up here too: see [custom commands](customizing.md#custom-commands).
 
@@ -126,6 +133,9 @@ scripts as [`smith exec --goal`](exec.md#goals).
 **`@path`** in a prompt attaches that file's contents (up to 100 KB each), and the agent counts it as read, so
 it can edit it straight away. Files `read_deny` covers aren't listed or attached.
 
+**`@folder/`** lists the files in that folder by name (up to 200, from the workspace only), so the agent knows what is
+there and reads the ones it needs. The contents aren't attached, to keep the prompt small.
+
 **Images.** `@shot.png` (PNG, JPEG, GIF or WebP, up to 3.75 MB) attaches an image for models that take them. It
 can be anywhere by an absolute or `~/` path, `@"…"` quotes a path with spaces, and dragging an image file into
 the terminal types its mention for you. Old images are the first thing dropped when the context window fills up.
@@ -153,8 +163,9 @@ Settings, under `[compaction]`: `auto` (`remote`, `always`, `never`) and `at_per
 ## Several chats
 
 Ctrl+N (or `/chat new [name]`) opens another chat on the same workspace, with the same model and mode. A tab bar
-lists them, marking the ones working (●) or waiting for an approval (?). Each has its own conversation, saved
-separately.
+lists them, marking the ones working (●) or waiting for an approval (?). Its **+** opens a chat, and the **×** after
+the active chat closes it; closing a working chat asks first, since it stops that chat's prompt. Each has its own
+conversation, saved separately.
 
 Chats read freely, but **only one changes the workspace at a time**: the first prompt to edit a file or run a
 command holds the workspace until it finishes, and another chat's edit waits for it (and says so).
@@ -195,6 +206,13 @@ Resuming brings back the messages, not the files: they stay as they are now.
 
 The files hold whatever the model read, so they are readable only by you (0600) and only the newest 50 per
 workspace are kept. `[sessions] save = false` turns saving off and `keep` changes the number.
+
+To delete one, open `/resume`, pick it, and press **d**. A confirmation comes first, since the file can't be recovered.
+The conversation your chat is in can't be deleted this way: start a new one with `/new` first. If another open chat
+is on the deleted conversation, its next save writes it again.
+
+From the shell, `smith sessions list` shows every workspace's saved conversations, newest first, and
+`smith sessions delete <id>` removes one.
 
 ## The side panel
 

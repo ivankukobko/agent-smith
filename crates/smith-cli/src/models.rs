@@ -184,7 +184,22 @@ async fn find_at(
                     continue;
                 };
                 lmstudio_configured |= is_lmstudio_port(base);
-                for (model, detail, context_window, loaded) in probe(&client, base).await {
+                let probed = probe(&client, base).await;
+                // A server that doesn't answer keeps its configured models, marked, so the list says why they
+                // aren't usable right now.
+                let models_url = format!("{}/models", base.trim_end_matches('/'));
+                if probed.is_empty() && get_json(&client, &models_url).await.is_none() {
+                    for (model, info) in &provider.models {
+                        add(Found {
+                            id: format!("{name}/{model}"),
+                            detail: "not running (start the server)".into(),
+                            context_window: info.context_window,
+                            new_provider: None,
+                            loaded: false,
+                        });
+                    }
+                }
+                for (model, detail, context_window, loaded) in probed {
                     add(Found {
                         id: format!("{name}/{model}"),
                         detail,
@@ -994,6 +1009,17 @@ impl smith_tui::Host for Switcher {
             .map_err(|e| format!("{}: {e}", store.dir().display()))
     }
 
+    fn delete_session(&self, id: &str) -> Result<(), String> {
+        let Some(store) = &self.sessions else {
+            return Err("saving conversations is off, so there are none to delete".into());
+        };
+        match store.delete(id) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("there is no saved conversation with that id".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn saved_sessions(&self) -> Vec<SessionInfo> {
         self.sessions
             .as_ref()
@@ -1107,6 +1133,11 @@ impl smith_tui::Host for Switcher {
             .await
             .map_err(|e| e.to_string())?
         })
+    }
+
+    fn server_check_every(&self) -> Option<Duration> {
+        let secs = lock(&self.config).server.check_every;
+        (secs > 0).then(|| Duration::from_secs(secs))
     }
 
     fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
@@ -1349,6 +1380,34 @@ mod tests {
             Some(SecretRef::Keyring("openai".into()))
         );
         assert_eq!(config.providers["openai"].base_url, None, "its own API");
+    }
+
+    #[tokio::test]
+    async fn a_local_server_that_is_not_running_marks_its_models() {
+        // A port nothing listens on: bind one, then let it go.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let mut config = Config::default();
+        config.providers.clear();
+        config.providers.insert(
+            "lm".into(),
+            ProviderConfig {
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                api_key: None,
+                api: None,
+                models: BTreeMap::from([("gemma".to_owned(), smith_config::ModelInfo::default())]),
+            },
+        );
+        let found = find_at(&config, &BTreeMap::new(), None, None).await;
+        let row = found
+            .iter()
+            .find(|f| f.id == "lm/gemma")
+            .expect("the configured model stays listed");
+        assert_eq!(row.detail, "not running (start the server)");
     }
 
     #[tokio::test]
