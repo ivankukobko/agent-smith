@@ -4,3 +4,5 @@
 # local, possibly secret
 .env
 .env.*
+# minisign secret keys: the release-signing key belongs only in the release environment's secret
+minisign*.key

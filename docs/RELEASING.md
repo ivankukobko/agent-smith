@@ -42,6 +42,17 @@ The signing job is `.github/workflows/sign-release.yml`, which `release.yml` cal
 Until this is done, `release-keys.pub` holds only a placeholder comment: the signing job fails, so no release is
 published, and `smith update` refuses every release without `--skip-signature`.
 
+Steps 1, 3, 4 and 6 in one go, from the repository root, with minisign and gh installed (gh signed in as the
+repository's admin). It makes the key in a private temporary directory, never in the repository:
+
+```bash
+R=ivankukobko/agent-smith; d=$(mktemp -d) && minisign -G -E -W -p "$d/minisign.pub" -s "$d/minisign.key" && gh api -X PUT "repos/$R/environments/release" -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true' >/dev/null && gh api -X POST "repos/$R/environments/release/deployment-branch-policies" -f name='v*' -f type=tag >/dev/null && gh secret set MINISIGN_SECRET_KEY -R "$R" --env release < "$d/minisign.key" && { sed '/^# PLACEHOLDER/,$d' crates/smith-cli/release-keys.pub; sed -n 2p "$d/minisign.pub"; } > "$d/keys" && cp "$d/keys" crates/smith-cli/release-keys.pub && echo "Back up $d/minisign.key offline, then: rm -r $d"
+```
+
+Then back up the secret key and delete the directory (step 2), protect tags (step 5), and commit
+`release-keys.pub`. Run it once: a second run stops at the tag rule, which already exists, before touching the
+secret. Step by step:
+
 1. Install minisign (`brew install minisign`, or your package manager) and make an **Ed25519** key pair without a
    password (the secret store protects it; the workflow can't type one):
 
