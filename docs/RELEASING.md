@@ -42,15 +42,16 @@ The signing job is `.github/workflows/sign-release.yml`, which `release.yml` cal
 Until this is done, `release-keys.pub` holds only a placeholder comment: the signing job fails, so no release is
 published, and `smith update` refuses every release without `--skip-signature`.
 
-1. Install minisign (`brew install minisign`, or your package manager) and make an Ed25519 key pair without a
+1. Install minisign (`brew install minisign`, or your package manager) and make an **Ed25519** key pair without a
    password (the secret store protects it; the workflow can't type one):
 
    ```bash
-   minisign -G -W -p minisign.pub -s minisign.key
+   minisign -G -E -W -p minisign.pub -s minisign.key
    ```
 
-   The workflow signs with Ubuntu's minisign 0.11, so the key must be an Ed25519 one (what minisign 0.11 and 0.12
-   make); a post-quantum key from a newer minisign won't load there.
+   `-E` matters: minisign 2 (Homebrew's) makes a post-quantum SLH-DSA key by default, and the workflow signs with
+   Ubuntu's minisign 0.11, which only knows Ed25519. Minisign 0.11 and 0.12 have no `-E` and make Ed25519 keys
+   anyway: drop the flag there. An Ed25519 public key starts with `RW`.
 2. Keep a backup of `minisign.key` somewhere offline (a password manager). Whoever has it can sign releases that
    every installed smith accepts.
 3. In the repository's Settings → Environments, create an environment named `release`. Under "Deployment branches
