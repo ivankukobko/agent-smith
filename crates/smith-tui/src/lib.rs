@@ -466,9 +466,8 @@ enum Report {
     Note(String),
     Failed(String),
     Models(Vec<Choice>),
-    /// Now on this model.
-    /// Now using this model, at this effort.
-    Model(String, Option<smith_config::Effort>),
+    /// Now using this model, at this effort, with this context window.
+    Model(String, Option<smith_config::Effort>, Option<u64>),
     Effort(Option<smith_config::Effort>),
     /// Now in this mode.
     Mode(Mode),
@@ -870,7 +869,12 @@ fn switch_model(
     if let Err(e) = host.switch_model(id, session) {
         return vec![Report::Failed(format!("can't switch to {id}: {e}"))];
     }
-    let mut reports = vec![Report::Model(id.to_owned(), session.config().effort)];
+    let config = session.config();
+    let mut reports = vec![Report::Model(
+        id.to_owned(),
+        config.effort,
+        config.context_window,
+    )];
     let mut note = format!("now using {id}");
     if save {
         match host.save_default_model(id) {
@@ -1393,10 +1397,7 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
             }
             app.open_models(list);
         }
-        Report::Model(id, effort) => {
-            app.status.model = id;
-            app.status.effort = effort;
-        }
+        Report::Model(id, effort, window) => app.switched_model(id, effort, window),
         Report::Effort(effort) => {
             app.status.effort = effort;
             app.entries.push(Entry::Notice(match effort {

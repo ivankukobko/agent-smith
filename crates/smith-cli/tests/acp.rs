@@ -431,3 +431,114 @@ async fn running_outside_the_sandbox_asks_even_in_auto_mode() {
         .expect("timed out")
         .expect("test thread");
 }
+
+/// Switching the model takes the editor's context meter to the new model's window at once, and the new model's
+/// price (none, for a local one) from then on; what was spent stays in the total.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_switch_brings_the_new_window_and_price() {
+    let answer = |input: u64| {
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{input},\"completion_tokens\":100}}}}\n\n\
+             data: [DONE]\n\n"
+        )
+    };
+    let server =
+        FakeServer::start_model_api(vec![Reply::sse(&answer(4000)), Reply::sse(&answer(5000))])
+            .await
+            .expect("server");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "default_model = \"fake/big\"\n[providers.fake]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\n\
+             [providers.fake.models.big]\ncontext_window = 1000000\ninput_usd_per_mtok = 10.0\n\
+             output_usd_per_mtok = 10.0\n[providers.fake.models.small]\ncontext_window = 8192\n",
+            server.url
+        ),
+    )
+    .expect("write");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
+
+    let run = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_smith"))
+            .arg("acp")
+            .current_dir(tmp.path())
+            .env("AGENT_SMITH_CONFIG_DIR", &user)
+            .env("AGENT_SMITH_STATE_DIR", user.join("state"))
+            .env_remove("AGENT_SMITH_MODEL")
+            .env_remove("AGENT_SMITH_APPROVAL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn smith acp");
+        let mut agent = Agent {
+            stdin: child.stdin.take().expect("stdin"),
+            stdout: BufReader::new(child.stdout.take().expect("stdout")),
+            child,
+            frames: Vec::new(),
+        };
+        agent.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+        agent.response(1);
+        agent.send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": work, "mcpServers": []}}));
+        let session = agent.response(2);
+        let id = session["result"]["sessionId"].clone();
+        let prompt = |agent: &mut Agent, n: i64| {
+            agent.send(
+                json!({"jsonrpc": "2.0", "id": n, "method": "session/prompt",
+                "params": {"sessionId": id, "prompt": [{"type": "text", "text": "hi"}]}}),
+            );
+            let done = agent.response(n);
+            assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        };
+        prompt(&mut agent, 3);
+        agent.send(
+            json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
+            "params": {"sessionId": id, "configId": "model", "value": "fake/small"}}),
+        );
+        let switched = agent.response(4);
+        assert!(switched.get("error").is_none(), "{switched}");
+        prompt(&mut agent, 5);
+        drop(agent.stdin);
+        agent.child.wait().expect("wait");
+
+        let meter: Vec<(u64, u64, f64)> = agent
+            .frames
+            .iter()
+            .filter(|f| f["method"] == "session/update")
+            .map(|f| &f["params"]["update"])
+            .filter(|u| u["sessionUpdate"] == "usage_update")
+            .map(|u| {
+                (
+                    u["used"].as_u64().expect("used"),
+                    u["size"].as_u64().expect("size"),
+                    u["cost"]["amount"].as_f64().expect("cost"),
+                )
+            })
+            .collect();
+        // 4000 tokens in and 100 out at $10 per million each.
+        let spent = 0.041;
+        assert_eq!(meter.len(), 3, "{meter:?}");
+        assert_eq!((meter[0].0, meter[0].1), (4000, 1_000_000), "{meter:?}");
+        assert_eq!(
+            (meter[1].0, meter[1].1),
+            (4000, 8192),
+            "switched: {meter:?}"
+        );
+        assert_eq!((meter[2].0, meter[2].1), (5000, 8192), "{meter:?}");
+        for (_, _, cost) in &meter {
+            assert!((cost - spent).abs() < 1e-9, "{meter:?}");
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("timed out")
+        .expect("test thread");
+}

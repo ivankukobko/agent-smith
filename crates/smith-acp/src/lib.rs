@@ -341,8 +341,9 @@ struct Slot {
 }
 
 impl Slot {
-    /// Sets config option `option` to `value`, once no prompt is running.
-    async fn choose(&self, option: &str, value: &str) -> Result<(), Error> {
+    /// Sets config option `option` to `value`, once no prompt is running. Returns an update for the client to
+    /// have once it has the answer, if the change needs one.
+    async fn choose(&self, option: &str, value: &str) -> Result<Option<acp::SessionUpdate>, Error> {
         let invalid = |message: String| error(ErrorCode::INVALID_PARAMS, message);
         let mut session = self.session.lock().await;
         match (option, &self.controls) {
@@ -359,10 +360,22 @@ impl Slot {
                 controls
                     .switch_model(value, &mut session)
                     .map_err(|e| invalid(format!("cannot switch to {value}: {e}")))?;
-                let mut choices = lock(&self.choices);
-                choices.model = value.to_owned();
-                // The new model's own setting.
-                choices.effort = session.config().effort;
+                {
+                    let mut choices = lock(&self.choices);
+                    choices.model = value.to_owned();
+                    // The new model's own setting.
+                    choices.effort = session.config().effort;
+                }
+                // The editor's context meter shows the old model's window until the next answer otherwise.
+                let tokens = session.context_tokens();
+                if let Some(window) = session.config().context_window
+                    && tokens > 0
+                {
+                    return Ok(Some(acp::SessionUpdate::UsageUpdate(
+                        acp::UsageUpdate::new(tokens, window)
+                            .cost(session.cost_usd().map(|usd| acp::Cost::new(usd, "USD"))),
+                    )));
+                }
             }
             (controls::EFFORT, _) => {
                 let effort = controls::parse_effort(value).map_err(invalid)?;
@@ -371,7 +384,7 @@ impl Slot {
             }
             _ => return Err(invalid(format!("unknown config option {option:?}"))),
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -680,9 +693,10 @@ impl Shared {
         let notices = self.notices.load(Ordering::Relaxed);
         let cx = cx.clone();
         cx.clone().spawn(async move {
-            if let Err(e) = slot.choose(&req.config_id.0, &value).await {
-                return responder.respond_with_error(e);
-            }
+            let after = match slot.choose(&req.config_id.0, &value).await {
+                Ok(after) => after,
+                Err(e) => return responder.respond_with_error(e),
+            };
             let (options, mode) = {
                 let choices = lock(&slot.choices);
                 (
@@ -691,10 +705,14 @@ impl Shared {
                 )
             };
             responder.respond(acp::SetSessionConfigOptionResponse::new(options))?;
+            let updates = Updates::bare(&cx, &req.session_id, notices);
             if &*req.config_id.0 == controls::MODE {
-                Updates::bare(&cx, &req.session_id, notices).send(
-                    acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(mode)),
-                );
+                updates.send(acp::SessionUpdate::CurrentModeUpdate(
+                    acp::CurrentModeUpdate::new(mode),
+                ));
+            }
+            if let Some(update) = after {
+                updates.send(update);
             }
             Ok(())
         })
