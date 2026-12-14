@@ -170,8 +170,9 @@ the sandbox; on Windows v1 it does not.
   which workflow built the archive. The key is only rotated by a release signed with the old key that adds the new
   one, so a leaked key can't be revoked from a distance: a release that drops it protects only those who install
   it, and everyone else must reinstall with the installer, which trusts HTTPS and GitHub rather than the key.
-  Nor does it stop a freeze: whoever controls what GitHub's API answers can hide newer releases, and `smith update`
-  then says there is nothing newer.
+  Nor does it stop a freeze: whoever controls where github.com's `releases/latest` redirects can hide newer
+  releases, and `smith update` then says there is nothing newer. (It can't point at an older release: smith
+  refuses to go back a version unless `--version` asks for it.)
 - The audit log is append-only by convention, not enforced: anything running as you can edit it. Sandboxed
   commands can't (the state directory isn't writable for them). It has no retention limit yet.
 - Pinning is trust on first use: a server that is malicious from the start gets pinned as it is. Tool *results*

@@ -1,6 +1,9 @@
 //! `smith update`: replaces this `smith` with a newer release, when the release installer put it where it is.
 //!
-//! The release comes from GitHub's API (the latest, or the tag `--version` names). Its `sha256.sum` must carry a
+//! The release comes from github.com: the latest is where `<repo>/releases/latest` redirects to, and its files are
+//! at `<repo>/releases/download/<tag>/<file>`, as the installer fetches them. GitHub's API isn't used: without
+//! signing in it allows 60 requests an hour, shared by everyone on the same network address, and nothing it says
+//! is trusted anyway. The release's `sha256.sum` must carry a
 //! minisign signature by a key compiled into smith (`release-keys.pub`), made by the release workflow with a
 //! secret key only tag builds can use, and naming this release. Then the archive for this platform is downloaded
 //! next to the binary and must match its line in the signed `sha256.sum`. When the GitHub CLI is installed and
@@ -22,7 +25,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use semver::Version;
 use serde::Deserialize;
 
-const API: &str = "https://api.github.com";
+/// Where releases are published.
+const GITHUB: &str = "https://github.com";
 /// The minisign public keys a release's `sha256.sum` may be signed with, one per line. While the file holds only
 /// comments (the placeholder before the maintainer adds a key), every release is refused without
 /// `--skip-signature`.
@@ -64,17 +68,24 @@ struct ReceiptSource {
     name: String,
 }
 
-#[derive(Debug, Deserialize)]
+/// A release on github.com: its version, and where its files are.
+#[derive(Debug, PartialEq)]
 struct Release {
-    tag_name: String,
-    #[serde(default)]
-    assets: Vec<Asset>,
+    version: Version,
+    /// `…/releases/download/v<version>`, with no slash at the end.
+    downloads: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
+impl Release {
+    fn new(github: &str, repo: &str, version: Version) -> Self {
+        let downloads = format!("{github}/{repo}/releases/download/v{version}");
+        Self { version, downloads }
+    }
+
+    /// The URL of the release's file `name`.
+    fn url(&self, name: &str) -> String {
+        format!("{}/{name}", self.downloads)
+    }
 }
 
 fn exe_name() -> &'static str {
@@ -121,26 +132,37 @@ fn repository(receipt: Option<&Receipt>) -> String {
         })
 }
 
+/// The client for downloads, which follows redirects: github.com sends release files from another host.
 fn client() -> Result<reqwest::Client> {
+    client_with(reqwest::redirect::Policy::default())
+}
+
+/// The client for finding a release, which reads the redirect itself rather than following it.
+fn lookup_client() -> Result<reqwest::Client> {
+    client_with(reqwest::redirect::Policy::none())
+}
+
+fn client_with(redirects: reqwest::redirect::Policy) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent(concat!("smith/", env!("CARGO_PKG_VERSION")))
+        .redirect(redirects)
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(600))
         .build()?)
 }
 
-/// Reads at most `cap` bytes of `url`'s body.
-async fn download(client: &reqwest::Client, url: &str, cap: usize) -> Result<Vec<u8>> {
+/// Reads at most `cap` bytes of `url`'s body; `None` when there is nothing there (HTTP 404).
+async fn fetch(client: &reqwest::Client, url: &str, cap: usize) -> Result<Option<Vec<u8>>> {
     let mut response = client
         .get(url)
-        .header(
-            "accept",
-            "application/vnd.github+json, application/octet-stream",
-        )
+        .header("accept", "application/octet-stream")
         .send()
         .await
         .with_context(|| format!("cannot reach {url}"))?;
     let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !status.is_success() {
         bail!("{url}: HTTP {status}");
     }
@@ -151,29 +173,60 @@ async fn download(client: &reqwest::Client, url: &str, cap: usize) -> Result<Vec
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(Some(body))
 }
 
-/// The release `version` names, or the latest one.
+/// The release `version` names, or the latest one. `client` must not follow redirects (`lookup_client`).
 async fn release(
     client: &reqwest::Client,
-    api: &str,
+    github: &str,
     repo: &str,
     version: Option<&Version>,
 ) -> Result<Release> {
-    let url = match version {
-        Some(v) => format!("{api}/repos/{repo}/releases/tags/v{v}"),
-        None => format!("{api}/repos/{repo}/releases/latest"),
-    };
-    let body = download(client, &url, MAX_SMALL)
+    let tags = format!("{github}/{repo}/releases/tag/");
+    if let Some(v) = version {
+        let url = format!("{tags}v{v}");
+        let status = client
+            .head(&url)
+            .send()
+            .await
+            .with_context(|| format!("cannot reach {url}"))?
+            .status();
+        return match status {
+            s if s.is_success() => Ok(Release::new(github, repo, v.clone())),
+            reqwest::StatusCode::NOT_FOUND => bail!("there is no release {v} of {repo}"),
+            s => bail!("{url}: HTTP {s}"),
+        };
+    }
+    // `releases/latest` redirects to the latest release's page, `releases/tag/<tag>`.
+    let url = format!("{github}/{repo}/releases/latest");
+    let response = client
+        .head(&url)
+        .send()
         .await
-        .map_err(|e| match version {
-            Some(v) if e.to_string().contains("404") => {
-                anyhow!("there is no release {v} of {repo}")
-            }
-            _ => e,
+        .with_context(|| format!("cannot reach {url}"))?;
+    let status = response.status();
+    if !status.is_redirection() {
+        bail!("{url}: HTTP {status}, not the redirect to the latest release");
+    }
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .and_then(|l| response.url().join(l).ok())
+        .ok_or_else(|| anyhow!("{url} redirects nowhere"))?;
+    let tag = location
+        .as_str()
+        .strip_prefix(&tags)
+        .filter(|t| !t.contains(['/', '?', '#']))
+        .ok_or_else(|| {
+            anyhow!("{repo} has no latest release: {url} leads to {location}, not a release")
         })?;
-    serde_json::from_slice(&body).with_context(|| format!("{url}: not a GitHub release"))
+    let latest = tag
+        .strip_prefix('v')
+        .and_then(|v| Version::parse(v).ok())
+        .ok_or_else(|| anyhow!("the latest release's tag {tag} isn't a version"))?;
+    Ok(Release::new(github, repo, latest))
 }
 
 /// The keys in a `release-keys.pub` text: one base64 minisign public key per line; blank lines, `#` comments and
@@ -350,47 +403,35 @@ fn attest_with(program: &str, archive: &Path, repo: &str) -> Result<()> {
     Ok(())
 }
 
-/// The download URLs of `sha256.sum` and its signature. The signature is required unless `skip_signature`.
-fn sums_urls(
-    release: &Release,
-    version: &Version,
-    skip_signature: bool,
-) -> Result<(String, Option<String>)> {
-    let url = |n: &str| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name == n)
-            .map(|a| a.browser_download_url.clone())
-    };
-    let sums = url(SUMS).ok_or_else(|| anyhow!("release {version} has no {SUMS}"))?;
-    if skip_signature {
-        return Ok((sums, None));
-    }
-    let sig = url(SUMS_SIG).ok_or_else(|| {
-        anyhow!(
-            "release {version} has no signature ({SUMS_SIG}), so nothing was installed. Releases made before \
-             signing began have none: smith update --skip-signature installs one with its GitHub build \
-             attestation checked by gh instead"
-        )
-    })?;
-    Ok((sums, Some(sig)))
-}
-
 /// Downloads the release's `sha256.sum` and, unless `skip_signature`, its signature, which must verify with
-/// one of `keys`; returns the checksums.
+/// one of `keys`; returns the checksums. The signature comes first, so an unsigned release is refused before
+/// anything else is downloaded.
 async fn signed_sums(
     client: &reqwest::Client,
     release: &Release,
-    version: &Version,
     keys: &[minisign_verify::PublicKey],
     skip_signature: bool,
 ) -> Result<Vec<u8>> {
-    let (sums_url, sig_url) = sums_urls(release, version, skip_signature)?;
-    let sums = download(client, &sums_url, MAX_SMALL).await?;
-    if let Some(sig_url) = &sig_url {
-        let sig = download(client, sig_url, MAX_SMALL).await?;
-        verify_sums(&sums, &sig, keys, version).context("nothing was installed")?;
+    let version = &release.version;
+    let sig = if skip_signature {
+        None
+    } else {
+        let sig = fetch(client, &release.url(SUMS_SIG), MAX_SMALL)
+            .await?
+            .ok_or_else(|| {
+                anyhow!(
+                    "release {version} has no signature ({SUMS_SIG}), so nothing was installed. Releases made \
+                     before signing began have none: smith update --skip-signature installs one with its GitHub \
+                     build attestation checked by gh instead"
+                )
+            })?;
+        Some(sig)
+    };
+    let sums = fetch(client, &release.url(SUMS), MAX_SMALL)
+        .await?
+        .ok_or_else(|| anyhow!("release {version} has no {SUMS}"))?;
+    if let Some(sig) = &sig {
+        verify_sums(&sums, sig, keys, version).context("nothing was installed")?;
     }
     Ok(sums)
 }
@@ -584,10 +625,8 @@ pub(crate) fn run(args: Args) -> Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let client = client()?;
-    let release = runtime.block_on(release(&client, API, &repo, wanted.as_ref()))?;
-    let version = Version::parse(release.tag_name.trim_start_matches('v'))
-        .with_context(|| format!("the release tag {} isn't a version", release.tag_name))?;
+    let release = runtime.block_on(release(&lookup_client()?, GITHUB, &repo, wanted.as_ref()))?;
+    let version = release.version.clone();
     if version == current {
         writeln!(out, "smith {current} is installed already")?;
         return Ok(ExitCode::SUCCESS);
@@ -650,28 +689,19 @@ pub(crate) fn run(args: Args) -> Result<ExitCode> {
     let (triple, ext) =
         target().ok_or_else(|| anyhow!("there are no release builds for this platform"))?;
     let name = format!("smith-cli-{triple}.{ext}");
-    let archive_url = release
-        .assets
-        .iter()
-        .find(|a| a.name == name)
-        .map(|a| a.browser_download_url.clone())
-        .ok_or_else(|| anyhow!("release {version} has no {name}"))?;
     let dir = exe
         .parent()
         .ok_or_else(|| anyhow!("{} has no directory", exe.display()))?;
-    let sums = runtime.block_on(signed_sums(
-        &client,
-        &release,
-        &version,
-        &keys,
-        args.skip_signature,
-    ))?;
+    let client = client()?;
+    let sums = runtime.block_on(signed_sums(&client, &release, &keys, args.skip_signature))?;
     let work = tempfile::Builder::new()
         .prefix(".smith-update-")
         .tempdir_in(dir)
         .with_context(|| format!("cannot write in {}", dir.display()))?;
     writeln!(std::io::stderr(), "downloading smith {version} ({name})…")?;
-    let archive = runtime.block_on(download(&client, &archive_url, MAX_ARCHIVE))?;
+    let archive = runtime
+        .block_on(fetch(&client, &release.url(&name), MAX_ARCHIVE))?
+        .ok_or_else(|| anyhow!("release {version} has no {name}"))?;
     install(
         &exe,
         work.path(),
@@ -829,25 +859,6 @@ mod tests {
         )
         .expect_err("no keys");
         assert!(err.to_string().contains("no key"), "{err}");
-        // A release without sha256.sum.minisig is refused before anything is downloaded, unless told.
-        let release: Release = serde_json::from_str(
-            r#"{"tag_name":"v9.9.9","assets":[{"name":"sha256.sum","browser_download_url":"https://x/s"}]}"#,
-        )
-        .expect("release");
-        let err = sums_urls(&release, &v("9.9.9"), false).expect_err("unsigned");
-        assert!(err.to_string().contains("has no signature"), "{err}");
-        assert_eq!(
-            sums_urls(&release, &v("9.9.9"), true).expect("skipped"),
-            ("https://x/s".to_owned(), None)
-        );
-        let signed: Release = serde_json::from_str(
-            r#"{"tag_name":"v9.9.9","assets":[{"name":"sha256.sum","browser_download_url":"https://x/s"},{"name":"sha256.sum.minisig","browser_download_url":"https://x/m"}]}"#,
-        )
-        .expect("release");
-        assert_eq!(
-            sums_urls(&signed, &v("9.9.9"), false).expect("signed"),
-            ("https://x/s".to_owned(), Some("https://x/m".to_owned()))
-        );
     }
 
     #[test]
@@ -1109,71 +1120,173 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn releases_are_found_by_tag_or_as_the_latest() {
+    async fn the_latest_release_is_where_github_redirects() {
+        use smith_testkit::Reply;
         let server = smith_testkit::FakeServer::start(vec![
-            smith_testkit::Reply::status(
-                200,
-                r#"{"tag_name":"v0.7.0","assets":[{"name":"smith-cli-x.tar.xz","browser_download_url":"{{url}}/a"}]}"#,
-            ),
-            smith_testkit::Reply::status(404, r#"{"message":"Not Found"}"#),
+            // An absolute Location, as github.com sends it.
+            Reply::status(302, "").header("location", "{{url}}/o/n/releases/tag/v0.7.0"),
+            // A relative one works as well.
+            Reply::status(302, "").header("location", "/o/n/releases/tag/v0.8.1"),
         ])
         .await
         .expect("server");
-        let client = client().expect("client");
+        let client = lookup_client().expect("client");
         let latest = release(&client, &server.url, "o/n", None)
             .await
             .expect("latest");
-        assert_eq!(latest.tag_name, "v0.7.0");
-        assert!(
-            latest.assets[0]
-                .browser_download_url
-                .starts_with(&server.url)
+        assert_eq!(
+            latest,
+            Release {
+                version: v("0.7.0"),
+                downloads: format!("{}/o/n/releases/download/v0.7.0", server.url),
+            }
         );
-        let missing = Version::parse("0.1.0").expect("version");
-        let err = release(&client, &server.url, "o/n", Some(&missing))
+        assert_eq!(
+            latest.url("sha256.sum"),
+            format!("{}/o/n/releases/download/v0.7.0/sha256.sum", server.url)
+        );
+        let relative = release(&client, &server.url, "o/n", None)
+            .await
+            .expect("relative");
+        assert_eq!(relative.version, v("0.8.1"));
+        let requests = server.requests();
+        assert!(requests.iter().all(|r| r.method == "HEAD"), "{requests:?}");
+        assert!(requests.iter().all(|r| r.path == "/o/n/releases/latest"));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_anywhere_but_a_release_tag_is_refused() {
+        use smith_testkit::Reply;
+        let server = smith_testkit::FakeServer::start(vec![
+            // What github.com does for a repository without releases.
+            Reply::status(302, "").header("location", "{{url}}/o/n/releases"),
+            // Another repository's release.
+            Reply::status(302, "").header("location", "{{url}}/evil/n/releases/tag/v9.0.0"),
+            // Another host.
+            Reply::status(302, "")
+                .header("location", "https://example.com/o/n/releases/tag/v9.0.0"),
+            // A tag that isn't a version, or that has more path after it.
+            Reply::status(302, "").header("location", "{{url}}/o/n/releases/tag/nightly"),
+            Reply::status(302, "").header("location", "{{url}}/o/n/releases/tag/v1.0.0/x"),
+            // No redirect at all.
+            Reply::status(200, "<html>"),
+            Reply::status(302, ""),
+        ])
+        .await
+        .expect("server");
+        let client = lookup_client().expect("client");
+        let mut errors = Vec::new();
+        for _ in 0..7 {
+            let err = release(&client, &server.url, "o/n", None)
+                .await
+                .expect_err("not a release");
+            errors.push(err.to_string());
+        }
+        assert!(
+            errors[0].contains("o/n has no latest release"),
+            "{}",
+            errors[0]
+        );
+        assert!(errors[1].contains("not a release"), "{}", errors[1]);
+        assert!(errors[2].contains("not a release"), "{}", errors[2]);
+        assert!(
+            errors[3].contains("tag nightly isn't a version"),
+            "{}",
+            errors[3]
+        );
+        assert!(errors[4].contains("not a release"), "{}", errors[4]);
+        assert!(
+            errors[5].contains("HTTP 200 OK, not the redirect"),
+            "{}",
+            errors[5]
+        );
+        assert!(errors[6].contains("redirects nowhere"), "{}", errors[6]);
+    }
+
+    #[tokio::test]
+    async fn a_release_named_by_version_must_exist() {
+        use smith_testkit::Reply;
+        let server =
+            smith_testkit::FakeServer::start(vec![Reply::status(200, ""), Reply::status(404, "")])
+                .await
+                .expect("server");
+        let client = lookup_client().expect("client");
+        let found = release(&client, &server.url, "o/n", Some(&v("0.5.0")))
+            .await
+            .expect("found");
+        assert_eq!(found.version, v("0.5.0"));
+        assert_eq!(
+            found.url("a.zip"),
+            format!("{}/o/n/releases/download/v0.5.0/a.zip", server.url)
+        );
+        let err = release(&client, &server.url, "o/n", Some(&v("0.1.0")))
             .await
             .expect_err("no such release");
         assert_eq!(err.to_string(), "there is no release 0.1.0 of o/n");
         let paths: Vec<String> = server.requests().into_iter().map(|r| r.path).collect();
         assert_eq!(
             paths,
-            [
-                "/repos/o/n/releases/latest",
-                "/repos/o/n/releases/tags/v0.1.0"
-            ]
+            ["/o/n/releases/tag/v0.5.0", "/o/n/releases/tag/v0.1.0"]
         );
     }
 
     #[tokio::test]
     async fn a_release_is_checked_against_its_signature_without_gh() {
+        use smith_testkit::Reply;
         let sig = std::str::from_utf8(fixture!("sha256.sum.minisig")).expect("utf-8");
         let sums = std::str::from_utf8(SIGNED_SUMS).expect("utf-8");
         let tampered = sums.replacen("0123", "4567", 1);
         let server = smith_testkit::FakeServer::start(vec![
-            smith_testkit::Reply::status(200, sums),
-            smith_testkit::Reply::status(200, sig),
-            smith_testkit::Reply::status(200, &tampered),
-            smith_testkit::Reply::status(200, sig),
+            // Signed: the signature first, then the checksums.
+            Reply::status(200, sig),
+            Reply::status(200, sums),
+            // Tampered with.
+            Reply::status(200, sig),
+            Reply::status(200, &tampered),
+            // Unsigned: refused before the checksums are downloaded.
+            Reply::status(404, ""),
+            // Unsigned, with --skip-signature: only the checksums.
+            Reply::status(200, sums),
+            // Signed, but without checksums.
+            Reply::status(200, sig),
+            Reply::status(404, ""),
         ])
         .await
         .expect("server");
-        let release: Release = serde_json::from_str(
-            &r#"{"tag_name":"v9.9.9","assets":[{"name":"sha256.sum","browser_download_url":"{{url}}/s"},{"name":"sha256.sum.minisig","browser_download_url":"{{url}}/m"}]}"#
-                .replace("{{url}}", &server.url),
-        )
-        .expect("release");
+        let release = Release::new(&server.url, "o/n", v("9.9.9"));
         let client = client().expect("client");
-        let got = signed_sums(&client, &release, &v("9.9.9"), &test_keys(), false)
+        let got = signed_sums(&client, &release, &test_keys(), false)
             .await
             .expect("signed");
         assert_eq!(got, SIGNED_SUMS);
-        let err = signed_sums(&client, &release, &v("9.9.9"), &test_keys(), false)
+        let err = signed_sums(&client, &release, &test_keys(), false)
             .await
             .expect_err("tampered");
         assert!(
             format!("{err:#}").contains("nothing was installed"),
             "{err:#}"
         );
-        assert_eq!(server.requests().len(), 4);
+        let err = signed_sums(&client, &release, &test_keys(), false)
+            .await
+            .expect_err("unsigned");
+        assert!(err.to_string().contains("has no signature"), "{err}");
+        let got = signed_sums(&client, &release, &test_keys(), true)
+            .await
+            .expect("skipped");
+        assert_eq!(got, SIGNED_SUMS);
+        let err = signed_sums(&client, &release, &test_keys(), false)
+            .await
+            .expect_err("no checksums");
+        assert_eq!(err.to_string(), "release 9.9.9 has no sha256.sum");
+        let download = "/o/n/releases/download/v9.9.9";
+        let paths: Vec<String> = server.requests().into_iter().map(|r| r.path).collect();
+        let sig_path = format!("{download}/sha256.sum.minisig");
+        let sums_path = format!("{download}/sha256.sum");
+        let expected = [
+            &sig_path, &sums_path, &sig_path, &sums_path, &sig_path, &sums_path, &sig_path,
+            &sums_path,
+        ]
+        .map(String::clone);
+        assert_eq!(paths, expected);
     }
 }
