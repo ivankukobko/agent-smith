@@ -225,6 +225,77 @@ fn browser(seen: Arc<Mutex<Option<String>>>) -> impl Fn(&str) {
     }
 }
 
+/// Signs in to a fake server that answers discovery with `metadata` (protected resource, then authorization
+/// server); returns the error and the paths the server was asked for.
+fn sign_in_refused(metadata: [Value; 2]) -> (String, Vec<String>) {
+    let rt = runtime();
+    let [resource, server] = metadata;
+    let fake = rt
+        .block_on(FakeServer::start(vec![
+            Reply::status(401, "").header(
+                "www-authenticate",
+                "Bearer resource_metadata=\"{{url}}/.well-known/oauth-protected-resource/mcp\"",
+            ),
+            json_reply(resource),
+            json_reply(server),
+            json_reply(json!({"client_id": "cid-1"})),
+            json_reply(json!({"access_token": "at-1", "token_type": "Bearer"})),
+        ]))
+        .expect("fake");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = remote(&fake.url, false).oauth_target().expect("remote");
+    let seen = Arc::new(Mutex::new(None));
+    let error = smith_mcp::login(
+        &target,
+        &AuthStore::new(dir.path()),
+        &browser(seen.clone()),
+        Duration::from_secs(10),
+    )
+    .expect_err("refused")
+    .to_string();
+    assert!(
+        seen.lock().expect("lock").is_none(),
+        "no browser was opened"
+    );
+    let paths = fake.requests().iter().map(|r| r.path.clone()).collect();
+    (error, paths)
+}
+
+#[test]
+fn metadata_for_another_server_or_issuer_is_refused() {
+    let server = json!({
+        "issuer": "{{url}}",
+        "authorization_endpoint": "{{url}}/authorize",
+        "token_endpoint": "{{url}}/token",
+        "registration_endpoint": "{{url}}/register",
+        "code_challenge_methods_supported": ["S256"],
+    });
+    // Resource metadata copied from another server (RFC 9728 §3.3).
+    let (error, paths) = sign_in_refused([
+        json!({"resource": "https://other.example/mcp", "authorization_servers": ["{{url}}"]}),
+        server.clone(),
+    ]);
+    assert!(error.contains("other.example"), "{error}");
+    assert_eq!(paths, ["/mcp", "/.well-known/oauth-protected-resource/mcp"]);
+
+    // Authorization server metadata that names another issuer (RFC 8414 §3.3).
+    let mut posing = server;
+    posing["issuer"] = json!("https://auth.other.example");
+    let (error, paths) = sign_in_refused([
+        json!({"resource": "{{url}}/mcp", "authorization_servers": ["{{url}}"]}),
+        posing,
+    ]);
+    assert!(error.contains("auth.other.example"), "{error}");
+    assert_eq!(
+        paths,
+        [
+            "/mcp",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server"
+        ]
+    );
+}
+
 #[test]
 fn sign_in_with_oauth_then_refresh_a_refused_token() {
     let rt = runtime();

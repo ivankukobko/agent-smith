@@ -9,11 +9,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
 dunce.workspace = true
 cap-std.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 htmd.workspace = true
+http.workspace = true
+hyper-util.workspace = true
 ignore.workspace = true
 regex.workspace = true
 reqwest.workspace = true

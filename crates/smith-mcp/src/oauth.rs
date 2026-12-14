@@ -31,8 +31,8 @@ use sha2::{Digest, Sha256};
 
 use crate::client::McpError;
 use crate::http::{
-    TokenSource, auth_param, error_chain, http_client, oauth_endpoint_allowed, read_capped,
-    runtime, url_allowed,
+    OAuthHttp, TokenSource, auth_param, error_chain, oauth_endpoint_allowed, read_capped, runtime,
+    url_allowed,
 };
 
 /// Tokens expiring sooner than this are refreshed before use.
@@ -224,7 +224,7 @@ pub fn login(
             "{resource} is neither https:// nor http:// on this machine"
         )));
     }
-    let client = http_client(false)?;
+    let client = runtime().block_on(OAuthHttp::for_resource(&resource))?;
     let server = runtime()
         .block_on(async {
             tokio::time::timeout(OAUTH_HTTP_TIMEOUT, discover(&client, target, &resource)).await
@@ -324,13 +324,14 @@ pub fn login(
 
 /// Finds the authorization server of `resource`.
 async fn discover(
-    client: &reqwest::Client,
+    http: &OAuthHttp,
     target: &OAuthTarget,
     resource: &Url,
 ) -> Result<AuthServer, McpError> {
     // An unauthenticated request should get a 401 naming the resource metadata.
-    let mut probe = client
-        .post(resource.clone())
+    let mut probe = http
+        .client
+        .post(http.checked(resource.as_str()).await?)
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "application/json, text/event-stream")
         .body(
@@ -374,20 +375,34 @@ async fn discover(
         ));
     }
     candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
-    let metadata = first_json(client, &candidates).await;
+    let metadata = first_json(http, resource, &candidates).await;
     let (issuer, supported) = match &metadata {
-        Some(m) => (
-            m["authorization_servers"][0]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| origin.clone()),
-            strings(&m["scopes_supported"]),
-        ),
+        Some((from, m)) => {
+            // RFC 9728 §3.3: metadata for another resource (another server's, say) must not be used.
+            let claimed = m["resource"].as_str().unwrap_or_default();
+            if !describes(claimed, resource) {
+                return Err(McpError::Protocol(format!(
+                    "the resource metadata at {from} is for {claimed:?}, not {resource}; refusing to sign in"
+                )));
+            }
+            (
+                m["authorization_servers"][0]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| origin.clone()),
+                strings(&m["scopes_supported"]),
+            )
+        }
         // Servers from before RFC 9728 are their own authorization server.
         None => (origin.clone(), Vec::new()),
     };
     let issuer_url = Url::parse(&issuer)
         .map_err(|e| McpError::Protocol(format!("bad issuer {issuer:?}: {e}")))?;
+    if !oauth_endpoint_allowed(&issuer_url, resource) {
+        return Err(McpError::Protocol(format!(
+            "refusing the authorization server {issuer:?}: it must be a valid https:// address"
+        )));
+    }
     let issuer_origin = issuer_url.origin().ascii_serialization();
     let issuer_path = issuer_url.path().trim_end_matches('/');
     let candidates: Vec<String> = if issuer_path.is_empty() {
@@ -402,8 +417,16 @@ async fn discover(
             format!("{issuer_origin}{issuer_path}/.well-known/openid-configuration"),
         ]
     };
-    let server = match first_json(client, &candidates).await {
-        Some(m) => {
+    let server = match first_json(http, resource, &candidates).await {
+        Some((from, m)) => {
+            // RFC 8414 §3.3: the metadata must be the issuer's own, or another server could pose as it.
+            let claimed = m["issuer"].as_str().unwrap_or_default();
+            if claimed.trim_end_matches('/') != issuer.trim_end_matches('/') {
+                return Err(McpError::Protocol(format!(
+                    "the authorization server metadata at {from} is for issuer {claimed:?}, not {issuer:?}; \
+                     refusing to sign in"
+                )));
+            }
             // The MCP spec: without `code_challenge_methods_supported` the server doesn't support PKCE, and the
             // client must not go on (the code could then be redeemed by whoever intercepts it).
             if !supports_s256(&m) {
@@ -453,16 +476,21 @@ async fn discover(
     })
 }
 
-/// The first of `urls` that answers 200 with a JSON object.
-async fn first_json(client: &reqwest::Client, urls: &[String]) -> Option<Value> {
+/// The first of `urls` that answers 200 with a JSON object, and where it came from. The server named the first of
+/// them, so each is held to the rules for endpoints before it is asked.
+async fn first_json(http: &OAuthHttp, resource: &Url, urls: &[String]) -> Option<(String, Value)> {
     for url in urls {
         let Ok(parsed) = Url::parse(url) else {
             continue;
         };
-        if !url_allowed(&parsed) {
+        if !oauth_endpoint_allowed(&parsed, resource) {
             continue;
         }
-        let Ok(response) = client
+        let Ok(parsed) = http.checked(parsed.as_str()).await else {
+            continue;
+        };
+        let Ok(response) = http
+            .client
             .get(parsed)
             .header(ACCEPT, "application/json")
             .send()
@@ -477,10 +505,27 @@ async fn first_json(client: &reqwest::Client, urls: &[String]) -> Option<Value> 
             continue;
         };
         if let Ok(value @ Value::Object(_)) = serde_json::from_slice::<Value>(&body) {
-            return Some(value);
+            return Some((url.clone(), value));
         }
     }
     None
+}
+
+/// Whether protected resource metadata claiming to be for `claimed` describes `resource` (RFC 9728 §3.3): the
+/// same origin, and `resource` at or under its path, as the MCP SDKs accept.
+fn describes(claimed: &str, resource: &Url) -> bool {
+    let Ok(claimed) = Url::parse(claimed) else {
+        return false;
+    };
+    if claimed.origin() != resource.origin() {
+        return false;
+    }
+    let base = claimed.path().trim_end_matches('/');
+    let path = resource.path().trim_end_matches('/');
+    path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether authorization server metadata `m` says it does PKCE with S256; a missing list means it doesn't.
@@ -501,12 +546,13 @@ fn strings(value: &Value) -> Vec<String> {
 
 /// Dynamic client registration: a public client for this redirect URI.
 async fn register(
-    client: &reqwest::Client,
+    http: &OAuthHttp,
     endpoint: &str,
     redirect_uri: &str,
 ) -> Result<(String, Option<String>), McpError> {
-    let response = client
-        .post(endpoint)
+    let response = http
+        .client
+        .post(http.checked(endpoint).await?)
         .header(CONTENT_TYPE, "application/json")
         .body(
             json!({
@@ -566,14 +612,16 @@ impl fmt::Debug for Tokens {
 }
 
 async fn token_request(
-    client: &reqwest::Client,
+    http: &OAuthHttp,
     endpoint: &str,
     form: &[(&str, String)],
 ) -> Result<Tokens, McpError> {
+    let endpoint = http.checked(endpoint).await?;
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
         .finish();
-    let response = client
+    let response = http
+        .client
         .post(endpoint)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(ACCEPT, "application/json")
@@ -748,7 +796,6 @@ fn now() -> u64 {
 pub struct OAuthTokens {
     store: AuthStore,
     target: OAuthTarget,
-    client: reqwest::Client,
     /// One refresh at a time.
     refreshing: tokio::sync::Mutex<()>,
 }
@@ -758,7 +805,6 @@ impl OAuthTokens {
         Ok(Self {
             store,
             target,
-            client: http_client(false)?,
             refreshing: tokio::sync::Mutex::new(()),
         })
     }
@@ -808,7 +854,10 @@ impl TokenSource for OAuthTokens {
                     credentials.token_endpoint
                 ));
             }
-            let tokens = token_request(&self.client, &credentials.token_endpoint, &form)
+            let http = OAuthHttp::for_resource(&resource_url)
+                .await
+                .map_err(|e| e.to_string())?;
+            let tokens = token_request(&http, &credentials.token_endpoint, &form)
                 .await
                 .map_err(|e| self.hint(&format!("cannot refresh the sign-in ({e})")))?;
             let access_token = tokens.access_token.clone();
@@ -889,6 +938,41 @@ mod tests {
         }
         assert!(store.remove(&target()).expect("remove"));
         assert!(!store.remove(&target()).expect("remove again"));
+    }
+
+    #[test]
+    fn metadata_must_describe_this_server() {
+        let resource = Url::parse("https://mcp.example.com/mcp").expect("url");
+        assert!(describes("https://mcp.example.com/mcp", &resource));
+        assert!(describes("https://mcp.example.com/mcp/", &resource));
+        assert!(describes("https://mcp.example.com", &resource));
+        assert!(!describes("https://other.example.com/mcp", &resource));
+        assert!(!describes("https://mcp.example.com:8443/mcp", &resource));
+        assert!(!describes("https://mcp.example.com/mc", &resource));
+        assert!(!describes("https://mcp.example.com/mcp/other", &resource));
+        assert!(!describes("", &resource));
+    }
+
+    #[tokio::test]
+    async fn discovery_urls_the_server_names_follow_the_endpoint_rules() {
+        // Something on this machine that must never be asked.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let resource = Url::parse("https://mcp.example.com/mcp").expect("url");
+        let urls = [
+            format!("http://127.0.0.1:{port}/.well-known/oauth-protected-resource"),
+            format!("http://localhost:{port}/.well-known/oauth-authorization-server"),
+            "https://169.254.169.254/latest/meta-data/".to_owned(),
+        ];
+        assert_eq!(
+            first_json(&OAuthHttp::unguarded(), &resource, &urls).await,
+            None
+        );
+        assert!(
+            listener.accept().is_err(),
+            "a server on the internet sent smith to this machine"
+        );
     }
 
     #[test]
