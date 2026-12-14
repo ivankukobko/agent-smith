@@ -1,2 +1,7 @@
 # Built into the binary as is: keep LF on every OS.
 crates/smith-core/prompts/*.md text eol=lf
+# Signed test fixtures: their exact bytes are what was signed, so no line-ending conversion (Windows checks out
+# text as CRLF by default).
+crates/smith-cli/tests/data/minisign/** -text
+# Compiled into smith; keep it LF like the prompts.
+crates/smith-cli/release-keys.pub text eol=lf

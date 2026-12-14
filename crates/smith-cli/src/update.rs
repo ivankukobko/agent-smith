@@ -728,6 +728,11 @@ mod tests {
 
     #[test]
     fn a_valid_signature_for_this_release_verifies() {
+        // A checkout that converts line endings changes the signed bytes; .gitattributes keeps them as they are.
+        assert!(
+            !SIGNED_SUMS.contains(&b'\r'),
+            "the minisign fixtures were checked out with CRLF line endings (see .gitattributes)"
+        );
         verify_sums(
             SIGNED_SUMS,
             fixture!("sha256.sum.minisig"),
