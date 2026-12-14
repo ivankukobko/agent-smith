@@ -2,6 +2,8 @@
 //! session checks the goal (the `--until` command, the to-do list, the model's own "GOAL: DONE") and, if it
 //! isn't met, sends a "keep going" prompt that says why. See [`crate::Session::run_goal`].
 
+use std::ops::Range;
+
 use serde::Serialize;
 
 use crate::{StopReason, TurnReport};
@@ -27,8 +29,32 @@ impl Goal {
     /// Parses the argument of `/goal`: `<text> [--until <command>]`. The command may be quoted with `"` or `'`
     /// or run to the end of the line.
     pub fn parse(arg: &str) -> Result<Self, String> {
-        let (text, check) = match arg.split_once("--until") {
-            Some((text, rest)) => {
+        Self::parse_with_mentions(arg, &[])
+    }
+
+    /// [`Goal::parse`] for text in which `mentions` (byte ranges) were filled in from file names rather than
+    /// typed, as a frontend's @-mentions are. An `--until` inside one stays part of the goal's text, and the
+    /// command may not include one: a file named `x --until <command>` must not become a command that runs
+    /// without approval.
+    pub fn parse_with_mentions(arg: &str, mentions: &[Range<usize>]) -> Result<Self, String> {
+        let overlaps = |at: &Range<usize>| {
+            mentions
+                .iter()
+                .any(|m| m.start < at.end && at.start < m.end)
+        };
+        let until = arg
+            .match_indices("--until")
+            .map(|(at, flag)| at..at + flag.len())
+            .find(|at| !overlaps(at));
+        let (text, check) = match until {
+            Some(at) => {
+                if overlaps(&(at.end..arg.len())) {
+                    return Err(
+                        "the --until command can't include an @-mention: type the command itself"
+                            .into(),
+                    );
+                }
+                let (text, rest) = (&arg[..at.start], &arg[at.end..]);
                 let rest = rest.trim();
                 let command = match rest.chars().next() {
                     Some(q @ ('"' | '\'')) => match rest[1..].find(q) {
@@ -196,6 +222,26 @@ mod tests {
         assert!(Goal::parse("x --until").is_err());
         assert!(Goal::parse("x --until \"cargo test").is_err());
         assert!(Goal::parse("--until true").is_err());
+    }
+
+    /// An `--until` inside an @-mention (a file name) is part of the goal, and a typed command may not reach
+    /// into one.
+    #[test]
+    fn an_until_in_a_mention_is_not_a_check() {
+        let arg = "tidy @/w/a --until touch x.rs";
+        let mention = 5..arg.len();
+        let g = Goal::parse_with_mentions(arg, std::slice::from_ref(&mention)).expect("parse");
+        assert_eq!((g.text.as_str(), g.check), (arg, None));
+
+        let arg = "tidy @/w/a --until touch x.rs --until \"cargo test\"";
+        let mention = 5..29;
+        let g = Goal::parse_with_mentions(arg, std::slice::from_ref(&mention)).expect("parse");
+        assert_eq!(g.text, "tidy @/w/a --until touch x.rs");
+        assert_eq!(g.check.as_deref(), Some("cargo test"));
+
+        let arg = "tidy --until cat @/w/secret";
+        let mention = 17..arg.len();
+        assert!(Goal::parse_with_mentions(arg, std::slice::from_ref(&mention)).is_err());
     }
 
     #[test]
