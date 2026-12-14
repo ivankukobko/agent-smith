@@ -5,5 +5,4 @@
 # To rotate the key, add the new key here and release with the old one; once that release is out, sign with the
 # new key and remove the old one. See docs/RELEASING.md.
 #
-# PLACEHOLDER: no release-signing key yet. Until the maintainer pastes one in, smith update refuses every
-# release unless it is told --skip-signature, and the release workflow fails at the signing step.
+RWSkT2prIi973OO/RrAa8ME5eSQB/jcLFWnM+woP/vO1o0Sgk6uduj6U
