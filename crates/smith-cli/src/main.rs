@@ -101,8 +101,9 @@ enum Command {
     },
     /// Replace this smith with the latest release (when the release installer put it here).
     ///
-    /// The download is checked against the release's SHA-256 and, when the GitHub CLI (gh) is installed, its
-    /// GitHub build attestation.
+    /// The release's checksums must carry a signature by the project's release key, built into smith, and the
+    /// download must match them; when the GitHub CLI (gh) is installed and signed in, the download's GitHub build
+    /// attestation is checked too.
     Update {
         /// Only say whether there is a newer release.
         #[arg(long)]
@@ -110,7 +111,11 @@ enum Command {
         /// Install this version (say, 0.5.0) instead of the latest.
         #[arg(long, value_name = "VERSION")]
         version: Option<String>,
-        /// Install without checking the build attestation (checking it needs the GitHub CLI, gh).
+        /// Install without checking the release's signature (for releases made before signing began). The
+        /// GitHub build attestation, checked with gh, is then required.
+        #[arg(long)]
+        skip_signature: bool,
+        /// Don't check the GitHub build attestation, even when gh is installed and signed in.
         #[arg(long)]
         skip_attestation: bool,
     },
@@ -233,12 +238,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
     if let Some(Command::Update {
         check,
         version,
+        skip_signature,
         skip_attestation,
     }) = cli.command
     {
         return update::run(update::Args {
             check,
             version,
+            skip_signature,
             skip_attestation,
         });
     }

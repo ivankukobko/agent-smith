@@ -1,11 +1,15 @@
 //! `smith update`: replaces this `smith` with a newer release, when the release installer put it where it is.
 //!
-//! The release comes from GitHub's API (the latest, or the tag `--version` names). The archive for this platform
-//! is downloaded next to the binary and checked against the release's SHA-256, then against the build's GitHub
-//! attestation (`gh attestation verify`, signed by the repository's `release.yml` workflow). Then it is unpacked,
-//! the new binary is asked its version, and it is renamed over this one. The checksum comes from the same place as
-//! the archive, so it only catches a damaged download; the attestation shows the archive was built by the
-//! repository's release workflow. Without the GitHub CLI nothing is installed unless `--skip-attestation` says so.
+//! The release comes from GitHub's API (the latest, or the tag `--version` names). Its `sha256.sum` must carry a
+//! minisign signature by a key compiled into smith (`release-keys.pub`), made by the release workflow with a
+//! secret key only tag builds can use, and naming this release. Then the archive for this platform is downloaded
+//! next to the binary and must match its line in the signed `sha256.sum`. When the GitHub CLI is installed and
+//! signed in, the archive's GitHub build attestation (signed by the repository's `release.yml` workflow) is
+//! checked as well. Then it is unpacked, the new binary is asked its version, and it is renamed over this one.
+//!
+//! The signature shows that whoever holds the release key published this `sha256.sum`, and so these archives;
+//! the attestation, when gh can check it, independently shows GitHub's release workflow built them. Without a
+//! valid signature nothing is installed unless `--skip-signature` says so, and then the attestation is required.
 //!
 //! A `smith` the installer didn't put there (a `cargo` build, a package manager) is left alone: the installer's
 //! receipt (`~/.config/smith-cli/smith-cli-receipt.json`) must name this binary's directory.
@@ -19,6 +23,13 @@ use semver::Version;
 use serde::Deserialize;
 
 const API: &str = "https://api.github.com";
+/// The minisign public keys a release's `sha256.sum` may be signed with, one per line. While the file holds only
+/// comments (the placeholder before the maintainer adds a key), every release is refused without
+/// `--skip-signature`.
+const RELEASE_KEYS: &str = include_str!("../release-keys.pub");
+/// The signed list of every archive's SHA-256, and its signature.
+const SUMS: &str = "sha256.sum";
+const SUMS_SIG: &str = "sha256.sum.minisig";
 /// Largest archive downloaded.
 const MAX_ARCHIVE: usize = 256 << 20;
 /// Largest release description or checksum file read.
@@ -34,7 +45,9 @@ pub(crate) struct Args {
     pub check: bool,
     /// This version rather than the latest.
     pub version: Option<String>,
-    /// Install without checking the GitHub attestation (which needs `gh`).
+    /// Install without checking the release's signature; the build attestation is then required.
+    pub skip_signature: bool,
+    /// Don't check the GitHub build attestation, even when `gh` could.
     pub skip_attestation: bool,
 }
 
@@ -163,14 +176,108 @@ async fn release(
     serde_json::from_slice(&body).with_context(|| format!("{url}: not a GitHub release"))
 }
 
-/// Checks `bytes` against a `.sha256` file (`<hex> [*]<name>`).
-fn check_sum(bytes: &[u8], sums: &[u8]) -> Result<()> {
-    let text = String::from_utf8_lossy(sums);
-    let expected = text
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| anyhow!("the checksum file is empty"))?
-        .to_ascii_lowercase();
+/// The keys in a `release-keys.pub` text: one base64 minisign public key per line; blank lines, `#` comments and
+/// `untrusted comment:` lines (as in a `minisign.pub`) are skipped.
+fn parse_keys(text: &str) -> Result<Vec<minisign_verify::PublicKey>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("untrusted comment:"))
+        .map(|l| {
+            minisign_verify::PublicKey::from_base64(l)
+                .map_err(|e| anyhow!("{l:?} in release-keys.pub isn't a minisign public key: {e}"))
+        })
+        .collect()
+}
+
+/// The release-signing keys compiled into this smith.
+pub(crate) fn release_keys() -> Result<Vec<minisign_verify::PublicKey>> {
+    parse_keys(RELEASE_KEYS)
+}
+
+/// What the release workflow puts in the signature's trusted comment (which the signature covers), so a
+/// `sha256.sum` signed for one release can't be passed off as another's.
+fn trusted_comment(version: &Version) -> String {
+    format!("smith v{version} {SUMS}")
+}
+
+/// Checks that `sig` is a minisign signature of `sums` by one of `keys`, made for release `version`. Fails
+/// closed: no keys, an unreadable signature, an unknown key or a signature that doesn't verify all refuse.
+fn verify_sums(
+    sums: &[u8],
+    sig: &[u8],
+    keys: &[minisign_verify::PublicKey],
+    version: &Version,
+) -> Result<()> {
+    use minisign_verify::Error;
+    if keys.is_empty() {
+        bail!(
+            "this smith has no key to check release signatures with (it was built before releases were signed)"
+        );
+    }
+    let sig = std::str::from_utf8(sig)
+        .ok()
+        .and_then(|s| minisign_verify::Signature::decode(s).ok())
+        .ok_or_else(|| anyhow!("{SUMS_SIG} of release {version} isn't a minisign signature"))?;
+    // A signature names its key by ID; a key with another ID (or algorithm) says so without checking anything.
+    // Legacy (not pre-hashed) signatures are refused: the release workflow's minisign doesn't make them.
+    let mut result = Err(Error::UnexpectedKeyId);
+    for key in keys {
+        result = key.verify(sums, &sig, false);
+        if !matches!(
+            result,
+            Err(Error::UnexpectedKeyId | Error::UnexpectedAlgorithm)
+        ) {
+            break;
+        }
+    }
+    match result {
+        Ok(()) => {}
+        Err(Error::UnexpectedKeyId | Error::UnexpectedAlgorithm) => bail!(
+            "release {version}'s {SUMS} isn't signed by a key this smith trusts. If the project has since \
+             changed its release key, install the release with the installer again (see the README)"
+        ),
+        Err(_) => bail!(
+            "the signature on release {version}'s {SUMS} doesn't verify: the file or its signature was changed \
+             after it was signed"
+        ),
+    }
+    let expected = trusted_comment(version);
+    if sig.trusted_comment() != expected {
+        bail!(
+            "release {version}'s {SUMS} was signed as {:?}, not {expected:?}",
+            sig.trusted_comment()
+        );
+    }
+    Ok(())
+}
+
+/// The SHA-256 `sums` (`<hex> [*]<name>` per line, as in `sha256.sum`) lists for `name`.
+fn listed_sum(sums: &[u8], name: &str) -> Result<String> {
+    let text = std::str::from_utf8(sums).map_err(|_| anyhow!("{SUMS} isn't text"))?;
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hex), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if file.strip_prefix('*').unwrap_or(file) != name {
+            continue;
+        }
+        let hex = hex.to_ascii_lowercase();
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("{SUMS} has a malformed line for {name}");
+        }
+        if found.as_ref().is_some_and(|f| *f != hex) {
+            bail!("{SUMS} lists {name} twice, with different checksums");
+        }
+        found = Some(hex);
+    }
+    found.ok_or_else(|| anyhow!("{SUMS} has no checksum for {name}"))
+}
+
+/// Checks `bytes`, the file `name`, against its line in `sums`.
+fn check_sum(bytes: &[u8], sums: &[u8], name: &str) -> Result<()> {
+    let expected = listed_sum(sums, name)?;
     let actual = smith_config::sha256_hex(bytes);
     if expected != actual {
         bail!("the download doesn't match its checksum (expected {expected}, got {actual})");
@@ -178,16 +285,15 @@ fn check_sum(bytes: &[u8], sums: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Checks the archive's GitHub build attestation with the GitHub CLI; returns what to tell the user.
-/// What installing a release needs that isn't there: the GitHub CLI, signed in. `None` when it is ready.
-/// `signed_in`: also check that an account is signed in, which contacts GitHub.
-pub(crate) fn gh_missing(signed_in: bool) -> Option<String> {
-    gh_missing_with("gh", signed_in)
+/// Why the GitHub CLI can't check an attestation here (it isn't installed, won't run, or isn't signed in), or
+/// `None` when it can. `signed_in`: also check that an account is signed in, which contacts GitHub.
+pub(crate) fn gh_unready(signed_in: bool) -> Option<String> {
+    gh_unready_with("gh", signed_in)
 }
 
-/// [`gh_missing`] with `gh` at `program`. `gh auth status` exits non-zero when no account is signed in (it also
+/// [`gh_unready`] with `gh` at `program`. `gh auth status` exits non-zero when no account is signed in (it also
 /// takes `GH_TOKEN`).
-fn gh_missing_with(program: &str, signed_in: bool) -> Option<String> {
+fn gh_unready_with(program: &str, signed_in: bool) -> Option<String> {
     let run = |args: &[&str]| {
         Command::new(program)
             .args(args)
@@ -198,32 +304,16 @@ fn gh_missing_with(program: &str, signed_in: bool) -> Option<String> {
     };
     match run(&["--version"]) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some(
-                "smith update checks each release's build attestation with the GitHub CLI (gh), which isn't \
-                 installed: install it (https://cli.github.com) and run `gh auth login`"
-                    .into(),
-            );
+            return Some("the GitHub CLI (gh) isn't installed".into());
         }
-        Err(e) => {
-            return Some(format!(
-                "smith update needs the GitHub CLI (gh), which won't run: {e}"
-            ));
-        }
+        Err(e) => return Some(format!("the GitHub CLI (gh) won't run: {e}")),
         Ok(_) if !signed_in => return None,
         Ok(_) => {}
     }
     match run(&["auth", "status"]) {
         Ok(status) if status.success() => None,
-        _ => Some(
-            "smith update checks each release's build attestation with the GitHub CLI (gh), which isn't signed \
-             in: run `gh auth login`"
-                .into(),
-        ),
+        _ => Some("the GitHub CLI (gh) isn't signed in (`gh auth login`)".into()),
     }
-}
-
-fn attest(archive: &Path, repo: &str, skip: bool) -> Result<String> {
-    attest_with("gh", archive, repo, skip)
 }
 
 /// The arguments for `gh` that check `archive` was built by `repo`'s release workflow, not just by any workflow
@@ -240,34 +330,69 @@ fn attest_args(archive: &Path, repo: &str) -> Vec<std::ffi::OsString> {
     ]
 }
 
-/// [`attest`] with `gh` at `program`. Without `gh` nothing is installed: the checksum comes from the same release
-/// as the archive, so it alone shows nothing about who built it.
-fn attest_with(program: &str, archive: &Path, repo: &str, skip: bool) -> Result<String> {
-    if skip {
-        return Ok("the build attestation wasn't checked (--skip-attestation)".into());
-    }
-    let out = match Command::new(program)
+/// Checks the archive's GitHub build attestation with `gh` at `program`. Only called when gh is ready, so any
+/// failure refuses the release: an attestation that doesn't verify is a reason not to install, whatever the
+/// signature says.
+fn attest_with(program: &str, archive: &Path, repo: &str) -> Result<()> {
+    let out = Command::new(program)
         .args(attest_args(archive, repo))
         .stdin(Stdio::null())
         .output()
-    {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
-            "the GitHub CLI (gh) isn't installed, so the archive's build attestation can't be checked and nothing \
-             was installed: install gh and run `gh auth login`, or pass --skip-attestation to install without \
-             the check"
-        ),
-        Err(e) => bail!("cannot run gh to check the build attestation: {e}"),
-    };
+        .map_err(|e| anyhow!("cannot run gh to check the build attestation: {e}"))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
         bail!(
             "gh couldn't verify the archive's build attestation, so nothing was installed:\n{}\n\
-             (if gh just isn't signed in, `gh auth login` fixes it; --skip-attestation installs without the check)",
+             (smith update --skip-attestation leaves that check out)",
             why.trim()
         );
     }
-    Ok("its GitHub build attestation checks out".into())
+    Ok(())
+}
+
+/// The download URLs of `sha256.sum` and its signature. The signature is required unless `skip_signature`.
+fn sums_urls(
+    release: &Release,
+    version: &Version,
+    skip_signature: bool,
+) -> Result<(String, Option<String>)> {
+    let url = |n: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == n)
+            .map(|a| a.browser_download_url.clone())
+    };
+    let sums = url(SUMS).ok_or_else(|| anyhow!("release {version} has no {SUMS}"))?;
+    if skip_signature {
+        return Ok((sums, None));
+    }
+    let sig = url(SUMS_SIG).ok_or_else(|| {
+        anyhow!(
+            "release {version} has no signature ({SUMS_SIG}), so nothing was installed. Releases made before \
+             signing began have none: smith update --skip-signature installs one with its GitHub build \
+             attestation checked by gh instead"
+        )
+    })?;
+    Ok((sums, Some(sig)))
+}
+
+/// Downloads the release's `sha256.sum` and, unless `skip_signature`, its signature, which must verify with
+/// one of `keys`; returns the checksums.
+async fn signed_sums(
+    client: &reqwest::Client,
+    release: &Release,
+    version: &Version,
+    keys: &[minisign_verify::PublicKey],
+    skip_signature: bool,
+) -> Result<Vec<u8>> {
+    let (sums_url, sig_url) = sums_urls(release, version, skip_signature)?;
+    let sums = download(client, &sums_url, MAX_SMALL).await?;
+    if let Some(sig_url) = &sig_url {
+        let sig = download(client, sig_url, MAX_SMALL).await?;
+        verify_sums(&sums, &sig, keys, version).context("nothing was installed")?;
+    }
+    Ok(sums)
 }
 
 /// Unpacks the binary from a release archive into `dir`; returns its path.
@@ -359,8 +484,9 @@ fn replace(exe: &Path, new: &Path) -> Result<()> {
     }
 }
 
-/// Everything after the download: checks the archive, unpacks it in `work` and puts the binary in place of
-/// `exe`. `attest` checks the archive (written to `work` as `name`) before anything is unpacked.
+/// Everything after the download: checks the archive against `sums` (already verified, unless
+/// `--skip-signature`), unpacks it in `work` and puts the binary in place of `exe`. `attest` checks the archive
+/// (written to `work` as `name`) before anything is unpacked.
 fn install(
     exe: &Path,
     work: &Path,
@@ -368,16 +494,15 @@ fn install(
     archive: &[u8],
     sums: &[u8],
     version: &Version,
-    attest: impl FnOnce(&Path) -> Result<String>,
-) -> Result<String> {
-    check_sum(archive, sums)?;
+    attest: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    check_sum(archive, sums, name)?;
     let saved = work.join(name);
     std::fs::write(&saved, archive)?;
-    let attested = attest(&saved)?;
+    attest(&saved)?;
     let new = unpack(archive, work)?;
     check_version(&new, version)?;
-    replace(exe, &new)?;
-    Ok(attested)
+    replace(exe, &new)
 }
 
 /// Records the new version in the installer's receipt, so the installer and `smith update` agree.
@@ -458,8 +583,12 @@ pub(crate) fn run(args: Args) -> Result<ExitCode> {
             out,
             "smith {version} is available (this is {current}): smith update installs it"
         )?;
-        if let Some(missing) = gh_missing(true) {
-            writeln!(out, "first: {missing}")?;
+        if release_keys().is_ok_and(|k| k.is_empty()) {
+            writeln!(
+                out,
+                "note: this smith can't check release signatures (it has no release key), so smith update \
+                 refuses to install without --skip-signature; reinstalling with the installer fixes that"
+            )?;
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -470,55 +599,98 @@ pub(crate) fn run(args: Args) -> Result<ExitCode> {
             exe.display()
         );
     }
-    // Said before downloading anything, rather than after.
-    if !args.skip_attestation
-        && let Some(missing) = gh_missing(true)
-    {
+    // Everything that would refuse the release regardless of what it holds is said before downloading it.
+    let keys = release_keys()?;
+    if !args.skip_signature && keys.is_empty() {
         bail!(
-            "{missing}. Nothing was downloaded. To install without checking the attestation, run \
-             smith update --skip-attestation (then only the checksum, from the same release, is checked)"
+            "this smith has no key to check release signatures with, so nothing was downloaded. Install the \
+             release with the installer (see the README), or run smith update --skip-signature to rely on its \
+             GitHub build attestation, checked by gh, instead"
         );
     }
+    // The attestation is an extra check when gh can make it, and the only one left with --skip-signature.
+    let gh_unready = if args.skip_attestation {
+        None
+    } else {
+        gh_unready(true)
+    };
+    if args.skip_signature
+        && !args.skip_attestation
+        && let Some(why) = &gh_unready
+    {
+        bail!(
+            "with --skip-signature, smith update checks the release's GitHub build attestation instead, but \
+             {why}. Nothing was downloaded. Install gh (https://cli.github.com) and sign in, or add \
+             --skip-attestation to install with only the checksum checked, which shows nothing about who made \
+             the release"
+        );
+    }
+    let attest = !args.skip_attestation && gh_unready.is_none();
     let (triple, ext) =
         target().ok_or_else(|| anyhow!("there are no release builds for this platform"))?;
     let name = format!("smith-cli-{triple}.{ext}");
-    let asset = |n: &str| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name == n)
-            .map(|a| a.browser_download_url.clone())
-            .ok_or_else(|| anyhow!("release {version} has no {n}"))
-    };
-    let (archive_url, sums_url) = (asset(&name)?, asset(&format!("{name}.sha256"))?);
+    let archive_url = release
+        .assets
+        .iter()
+        .find(|a| a.name == name)
+        .map(|a| a.browser_download_url.clone())
+        .ok_or_else(|| anyhow!("release {version} has no {name}"))?;
     let dir = exe
         .parent()
         .ok_or_else(|| anyhow!("{} has no directory", exe.display()))?;
+    let sums = runtime.block_on(signed_sums(
+        &client,
+        &release,
+        &version,
+        &keys,
+        args.skip_signature,
+    ))?;
     let work = tempfile::Builder::new()
         .prefix(".smith-update-")
         .tempdir_in(dir)
         .with_context(|| format!("cannot write in {}", dir.display()))?;
     writeln!(std::io::stderr(), "downloading smith {version} ({name})…")?;
-    let (archive, sums) = runtime.block_on(async {
-        let archive = download(&client, &archive_url, MAX_ARCHIVE).await?;
-        let sums = download(&client, &sums_url, MAX_SMALL).await?;
-        anyhow::Ok((archive, sums))
-    })?;
-    let attested = install(
+    let archive = runtime.block_on(download(&client, &archive_url, MAX_ARCHIVE))?;
+    install(
         &exe,
         work.path(),
         &name,
         &archive,
         &sums,
         &version,
-        |file| attest(file, &repo, args.skip_attestation),
+        |file| {
+            if attest {
+                attest_with("gh", file, &repo)
+            } else {
+                Ok(())
+            }
+        },
     )?;
     if let Some(path) = &receipt_file {
         update_receipt(path, &version);
     }
+    let checked = match (args.skip_signature, attest) {
+        (false, true) => {
+            "its signature, checksum and GitHub build attestation check out".to_owned()
+        }
+        (false, false) => format!(
+            "its signature and checksum check out (the GitHub build attestation wasn't checked: {})",
+            gh_unready.as_deref().unwrap_or("--skip-attestation")
+        ),
+        (true, true) => {
+            "its checksum and GitHub build attestation check out; its signature wasn't checked \
+                         (--skip-signature)"
+                .to_owned()
+        }
+        (true, false) => {
+            "only its checksum was checked (--skip-signature --skip-attestation), which shows \
+                          nothing about who made it"
+                .to_owned()
+        }
+    };
     writeln!(
         out,
-        "updated smith {current} → {version} in {}; the checksum matches and {attested}.\n\
+        "updated smith {current} → {version} in {}; {checked}.\n\
          Running smith sessions (and editors using smith acp) keep the old version until they start it again.",
         dir.display()
     )?;
@@ -529,37 +701,172 @@ pub(crate) fn run(args: Args) -> Result<ExitCode> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn checksums_must_match() {
-        let sum = format!("{} *a.tar.xz\n", smith_config::sha256_hex(b"archive"));
-        check_sum(b"archive", sum.as_bytes()).expect("matches");
-        let err = check_sum(b"tampered", sum.as_bytes()).expect_err("differs");
-        assert!(err.to_string().contains("doesn't match"), "{err}");
-        assert!(check_sum(b"archive", b"").is_err());
+    /// Test fixtures made with minisign (see tests/data/minisign/README.md).
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_bytes!(concat!("../tests/data/minisign/", $name)).as_slice()
+        };
+    }
+    const SIGNED_SUMS: &[u8] = fixture!("sha256.sum");
+
+    fn test_keys() -> Vec<minisign_verify::PublicKey> {
+        let text = std::str::from_utf8(fixture!("test-key.pub")).expect("utf-8");
+        parse_keys(text).expect("test key")
+    }
+
+    fn v(version: &str) -> Version {
+        Version::parse(version).expect("version")
     }
 
     #[test]
-    fn attestation_is_pinned_to_the_release_workflow_and_fails_closed_without_gh() {
+    fn the_built_in_release_keys_parse() {
+        release_keys().expect("release-keys.pub");
+        // A minisign.pub pasted whole (comment line included) works too, and junk doesn't.
+        assert_eq!(test_keys().len(), 1);
+        assert!(parse_keys("# comment\n\nnot a key\n").is_err());
+    }
+
+    #[test]
+    fn a_valid_signature_for_this_release_verifies() {
+        verify_sums(
+            SIGNED_SUMS,
+            fixture!("sha256.sum.minisig"),
+            &test_keys(),
+            &v("9.9.9"),
+        )
+        .expect("valid");
+    }
+
+    #[test]
+    fn a_tampered_sha256_sum_is_refused() {
+        let tampered = String::from_utf8(SIGNED_SUMS.to_vec())
+            .expect("utf-8")
+            .replacen("0123", "4567", 1);
+        let err = verify_sums(
+            tampered.as_bytes(),
+            fixture!("sha256.sum.minisig"),
+            &test_keys(),
+            &v("9.9.9"),
+        )
+        .expect_err("tampered");
+        assert!(err.to_string().contains("doesn't verify"), "{err}");
+    }
+
+    #[test]
+    fn a_signature_by_another_key_is_refused() {
+        let err = verify_sums(
+            SIGNED_SUMS,
+            fixture!("other-key.minisig"),
+            &test_keys(),
+            &v("9.9.9"),
+        )
+        .expect_err("other key");
+        assert!(err.to_string().contains("key this smith trusts"), "{err}");
+    }
+
+    #[test]
+    fn a_signature_for_another_release_is_refused() {
+        let err = verify_sums(
+            SIGNED_SUMS,
+            fixture!("other-version.minisig"),
+            &test_keys(),
+            &v("9.9.9"),
+        )
+        .expect_err("other version");
+        assert!(err.to_string().contains("smith v9.9.8"), "{err}");
+        // The same signature is fine for the release it names.
+        verify_sums(
+            SIGNED_SUMS,
+            fixture!("other-version.minisig"),
+            &test_keys(),
+            &v("9.9.8"),
+        )
+        .expect("its own release");
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_signature_or_key_is_refused() {
+        let keys = test_keys();
+        for sig in [&b""[..], b"untrusted comment: x\nnot base64\n", b"\xff\xfe"] {
+            let err = verify_sums(SIGNED_SUMS, sig, &keys, &v("9.9.9")).expect_err("unreadable");
+            assert!(
+                err.to_string().contains("isn't a minisign signature"),
+                "{err}"
+            );
+        }
+        // No key at all (the placeholder release-keys.pub): nothing verifies.
+        let err = verify_sums(
+            SIGNED_SUMS,
+            fixture!("sha256.sum.minisig"),
+            &[],
+            &v("9.9.9"),
+        )
+        .expect_err("no keys");
+        assert!(err.to_string().contains("no key"), "{err}");
+        // A release without sha256.sum.minisig is refused before anything is downloaded, unless told.
+        let release: Release = serde_json::from_str(
+            r#"{"tag_name":"v9.9.9","assets":[{"name":"sha256.sum","browser_download_url":"https://x/s"}]}"#,
+        )
+        .expect("release");
+        let err = sums_urls(&release, &v("9.9.9"), false).expect_err("unsigned");
+        assert!(err.to_string().contains("has no signature"), "{err}");
+        assert_eq!(
+            sums_urls(&release, &v("9.9.9"), true).expect("skipped"),
+            ("https://x/s".to_owned(), None)
+        );
+        let signed: Release = serde_json::from_str(
+            r#"{"tag_name":"v9.9.9","assets":[{"name":"sha256.sum","browser_download_url":"https://x/s"},{"name":"sha256.sum.minisig","browser_download_url":"https://x/m"}]}"#,
+        )
+        .expect("release");
+        assert_eq!(
+            sums_urls(&signed, &v("9.9.9"), false).expect("signed"),
+            ("https://x/s".to_owned(), Some("https://x/m".to_owned()))
+        );
+    }
+
+    #[test]
+    fn checksums_must_match_the_archives_line() {
+        let sums = format!(
+            "{} *a.tar.xz\n{}  b.zip\n",
+            smith_config::sha256_hex(b"archive"),
+            smith_config::sha256_hex(b"other")
+        );
+        check_sum(b"archive", sums.as_bytes(), "a.tar.xz").expect("matches");
+        check_sum(b"other", sums.as_bytes(), "b.zip").expect("matches without *");
+        let err = check_sum(b"tampered", sums.as_bytes(), "a.tar.xz").expect_err("differs");
+        assert!(err.to_string().contains("doesn't match"), "{err}");
+        // Another archive's checksum doesn't do.
+        assert!(check_sum(b"other", sums.as_bytes(), "a.tar.xz").is_err());
+        let err = check_sum(b"archive", sums.as_bytes(), "c.tar.xz").expect_err("not listed");
+        assert!(
+            err.to_string().contains("no checksum for c.tar.xz"),
+            "{err}"
+        );
+        assert!(check_sum(b"archive", b"", "a.tar.xz").is_err());
+        let twice = format!("{sums}{} *a.tar.xz\n", smith_config::sha256_hex(b"evil"));
+        let err = check_sum(b"archive", twice.as_bytes(), "a.tar.xz").expect_err("twice");
+        assert!(err.to_string().contains("twice"), "{err}");
+        assert!(check_sum(b"archive", b"abc *a.tar.xz\n", "a.tar.xz").is_err());
+    }
+
+    #[test]
+    fn attestation_is_pinned_to_the_release_workflow() {
         let args = attest_args(Path::new("a.tar.xz"), "o/n");
         let pos = args
             .iter()
             .position(|a| a == "--signer-workflow")
             .expect("--signer-workflow");
         assert_eq!(args[pos + 1], "o/n/.github/workflows/release.yml");
-        let missing = "smith-test-no-such-gh-binary";
-        let err = attest_with(missing, Path::new("a.tar.xz"), "o/n", false)
-            .expect_err("no gh must install nothing");
-        assert!(err.to_string().contains("nothing was installed"), "{err}");
-        assert!(attest_with(missing, Path::new("a.tar.xz"), "o/n", true).is_ok());
+        // gh vanishing between the readiness check and the attestation refuses the release.
+        let err = attest_with("smith-test-no-such-gh-binary", Path::new("a.tar.xz"), "o/n")
+            .expect_err("no gh");
+        assert!(err.to_string().contains("cannot run gh"), "{err}");
     }
 
     #[test]
     fn a_missing_or_signed_out_gh_is_named() {
-        let missing = gh_missing_with("smith-test-no-such-gh-binary", false).expect("missing");
-        assert!(
-            missing.contains("isn't installed") && missing.contains("cli.github.com"),
-            "{missing}"
-        );
+        let missing = gh_unready_with("smith-test-no-such-gh-binary", false).expect("missing");
+        assert!(missing.contains("isn't installed"), "{missing}");
         // A gh that runs but has no account signed in.
         #[cfg(unix)]
         {
@@ -570,17 +877,25 @@ mod tests {
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
             let gh = gh.to_string_lossy().into_owned();
             assert_eq!(
-                gh_missing_with(&gh, false),
+                gh_unready_with(&gh, false),
                 None,
                 "installed is all --offline checks"
             );
-            let signed_out = gh_missing_with(&gh, true).expect("signed out");
+            let signed_out = gh_unready_with(&gh, true).expect("signed out");
             assert!(
                 signed_out.contains("gh auth login") && signed_out.contains("isn't signed in"),
                 "{signed_out}"
             );
             std::fs::write(dir.path().join("gh"), "#!/bin/sh\nexit 0\n").expect("write");
-            assert_eq!(gh_missing_with(&gh, true), None);
+            assert_eq!(gh_unready_with(&gh, true), None);
+            // A failing attestation refuses the release.
+            std::fs::write(
+                dir.path().join("gh"),
+                "#!/bin/sh\necho 'no attestation' >&2\nexit 1\n",
+            )
+            .expect("write");
+            let err = attest_with(&gh, Path::new("a.tar.xz"), "o/n").expect_err("unattested");
+            assert!(err.to_string().contains("no attestation"), "{err}");
         }
     }
 
@@ -618,7 +933,7 @@ mod tests {
         let work = tempfile::tempdir_in(dir.path()).expect("work");
         let version = Version::parse("9.9.9").expect("version");
         let archive = release_archive("#!/bin/sh\necho 'smith 9.9.9'\n");
-        let sums = smith_config::sha256_hex(&archive);
+        let sums = format!("{} *a.tar.xz\n", smith_config::sha256_hex(&archive));
 
         // A failed attestation installs nothing.
         let refused = install(
@@ -636,7 +951,7 @@ mod tests {
         // Nor does a binary that isn't the version expected.
         let work = tempfile::tempdir_in(dir.path()).expect("work");
         let liar = release_archive("#!/bin/sh\necho 'smith 1.0.0'\n");
-        let liar_sums = smith_config::sha256_hex(&liar);
+        let liar_sums = format!("{} *a.tar.xz\n", smith_config::sha256_hex(&liar));
         let err = install(
             &exe,
             work.path(),
@@ -644,14 +959,30 @@ mod tests {
             &liar,
             liar_sums.as_bytes(),
             &version,
-            |_| Ok(String::new()),
+            |_| Ok(()),
         )
         .expect_err("wrong version");
         assert!(err.to_string().contains("smith 1.0.0"), "{err}");
         assert_eq!(std::fs::read_to_string(&exe).expect("read"), "old");
 
+        // Nor does an archive that doesn't match its line in sha256.sum.
         let work = tempfile::tempdir_in(dir.path()).expect("work");
-        let attested = install(
+        let err = install(
+            &exe,
+            work.path(),
+            "a.tar.xz",
+            &liar,
+            sums.as_bytes(),
+            &version,
+            |_| Ok(()),
+        )
+        .expect_err("checksum");
+        assert!(err.to_string().contains("doesn't match"), "{err}");
+        assert_eq!(std::fs::read_to_string(&exe).expect("read"), "old");
+
+        let work = tempfile::tempdir_in(dir.path()).expect("work");
+        let mut attested = false;
+        install(
             &exe,
             work.path(),
             "a.tar.xz",
@@ -660,11 +991,12 @@ mod tests {
             &version,
             |file| {
                 assert!(file.is_file());
-                Ok("attested".into())
+                attested = true;
+                Ok(())
             },
         )
         .expect("install");
-        assert_eq!(attested, "attested");
+        assert!(attested);
         let out = Command::new(&exe).arg("--version").output().expect("run");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "smith 9.9.9");
     }
@@ -703,5 +1035,38 @@ mod tests {
                 "/repos/o/n/releases/tags/v0.1.0"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_release_is_checked_against_its_signature_without_gh() {
+        let sig = std::str::from_utf8(fixture!("sha256.sum.minisig")).expect("utf-8");
+        let sums = std::str::from_utf8(SIGNED_SUMS).expect("utf-8");
+        let tampered = sums.replacen("0123", "4567", 1);
+        let server = smith_testkit::FakeServer::start(vec![
+            smith_testkit::Reply::status(200, sums),
+            smith_testkit::Reply::status(200, sig),
+            smith_testkit::Reply::status(200, &tampered),
+            smith_testkit::Reply::status(200, sig),
+        ])
+        .await
+        .expect("server");
+        let release: Release = serde_json::from_str(
+            &r#"{"tag_name":"v9.9.9","assets":[{"name":"sha256.sum","browser_download_url":"{{url}}/s"},{"name":"sha256.sum.minisig","browser_download_url":"{{url}}/m"}]}"#
+                .replace("{{url}}", &server.url),
+        )
+        .expect("release");
+        let client = client().expect("client");
+        let got = signed_sums(&client, &release, &v("9.9.9"), &test_keys(), false)
+            .await
+            .expect("signed");
+        assert_eq!(got, SIGNED_SUMS);
+        let err = signed_sums(&client, &release, &v("9.9.9"), &test_keys(), false)
+            .await
+            .expect_err("tampered");
+        assert!(
+            format!("{err:#}").contains("nothing was installed"),
+            "{err:#}"
+        );
+        assert_eq!(server.requests().len(), 4);
     }
 }

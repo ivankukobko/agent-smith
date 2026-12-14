@@ -17,12 +17,88 @@ The workflow then:
 - publishes a GitHub Release with the archives, a `.sha256` for each plus `sha256.sum`, the source tarball, and
   `smith-cli-installer.sh` / `smith-cli-installer.ps1`;
 - records a GitHub build attestation for each archive (`gh attestation verify <file> --repo
-  ivankukobko/agent-smith`).
+  ivankukobko/agent-smith`);
+- signs `sha256.sum` with the release key (`sha256.sum.minisig`, see [Release signing](#release-signing)) in the
+  `custom-sign-release` job, and only then publishes the release (the `announce` job), so a release is never out
+  without its signature, and a failed signing step publishes nothing.
 
 A tag with a pre-release suffix (`v0.2.0-rc.1`) makes a pre-release, which `releases/latest` (and so the install
 commands in the README) skips.
 
 Pull requests run only `dist plan`: nothing is built or published.
+
+## Release signing
+
+`smith update` installs a release only if its `sha256.sum` carries a [minisign](https://jedisct1.github.io/minisign/)
+signature by a key in [`crates/smith-cli/release-keys.pub`](../crates/smith-cli/release-keys.pub), which is
+compiled into smith, with the trusted comment `smith <tag> sha256.sum` (for example `smith v0.9.0 sha256.sum`).
+The signing job is `.github/workflows/sign-release.yml`, which `release.yml` calls through dist's `publish-jobs`
+(see `dist-workspace.toml`). It runs in the `release` environment, reads the secret key from that environment's
+`MINISIGN_SECRET_KEY` secret, signs, checks the signature against `release-keys.pub` and hands
+`sha256.sum.minisig` to the `announce` job, which uploads it with everything else.
+
+### One-time setup (maintainer)
+
+Until this is done, `release-keys.pub` holds only a placeholder comment: the signing job fails, so no release is
+published, and `smith update` refuses every release without `--skip-signature`.
+
+1. Install minisign (`brew install minisign`, or your package manager) and make an Ed25519 key pair without a
+   password (the secret store protects it; the workflow can't type one):
+
+   ```bash
+   minisign -G -W -p minisign.pub -s minisign.key
+   ```
+
+   The workflow signs with Ubuntu's minisign 0.11, so the key must be an Ed25519 one (what minisign 0.11 and 0.12
+   make); a post-quantum key from a newer minisign won't load there.
+2. Keep a backup of `minisign.key` somewhere offline (a password manager). Whoever has it can sign releases that
+   every installed smith accepts.
+3. In the repository's Settings → Environments, create an environment named `release`. Under "Deployment branches
+   and tags" choose "Selected branches and tags" and add a **tag** rule `v*` (no branches), so only version-tag
+   builds can use it: a branch or pull-request run that changes the workflow to print the secret then can't start
+   the job. Required reviewers are optional: with one, each release waits for your approval before it is signed.
+   Do this before pushing a tag: a run that names a missing environment creates it with no protection (it then
+   fails anyway, for want of the secret).
+4. Add the secret key to that environment (the whole file, both lines):
+
+   ```bash
+   gh secret set MINISIGN_SECRET_KEY --env release < minisign.key
+   ```
+
+   Then delete `minisign.key` from the disk (keep only the backup).
+5. Protect version tags: in Settings → Rules → Rulesets, add a tag ruleset for `v*` that restricts creation,
+   updates and deletion to you. Anyone who can push a `v*` tag can get a release signed.
+6. Replace the placeholder comment in `crates/smith-cli/release-keys.pub` with the public key: the second line of
+   `minisign.pub` (the base64 starting with `RW`). Commit that (`minisign.pub` itself needn't be committed).
+   The next release is the first signed one, and its smith is the first that checks signatures.
+7. After that release, check it by hand:
+
+   ```bash
+   gh release download v0.9.0 -p sha256.sum -p sha256.sum.minisig
+   minisign -Vm sha256.sum -P "$(grep -v '^#' crates/smith-cli/release-keys.pub | head -1)"
+   ```
+
+smith releases made before this have no signature. A smith from before this checks the GitHub attestation with
+`gh` (as it always did), so it can still update to a signed release; installing an older, unsigned release with a
+newer smith takes `smith update --skip-signature`, which then requires the attestation.
+
+### Rotating the key
+
+A new key is trusted only through a release signed by the old one: the new public key travels inside a smith
+binary whose `sha256.sum` the old key signed.
+
+1. Make the new key pair (step 1 above) and add its public key as a **second** line in `release-keys.pub`. Release
+   as usual: it is still signed with the old key, and its smith trusts both.
+2. Once most users have that release (give it a few releases or a few weeks), replace the `MINISIGN_SECRET_KEY`
+   secret with the new key and remove the old line from `release-keys.pub`, in the commit you then release.
+3. A smith older than step 1 refuses releases signed with the new key and says so; it can update with
+   `smith update --version <the release from step 1>` and then again, or by running the installer again.
+
+If the secret key leaks, rotation can't help: the old key would sign anything, including a new key. Make a new
+key, put only it in `release-keys.pub` and the secret, release, and tell users to reinstall with the installer
+(which trusts HTTPS and GitHub, not the key). Smiths that still trust the leaked key accept whatever it signs,
+except that the GitHub attestation, when `gh` checks it, still has to come from this repository's release
+workflow.
 
 ## Changing the setup
 
@@ -40,12 +116,13 @@ Each of these needs an account or a secret only the maintainer has.
   `macos-sign = true` is set.
 - **Windows Authenticode.** Without it, SmartScreen may warn on the first run. dist supports SSL.com eSigner
   (`ssldotcom-windows-sign`).
-- **Homebrew.** Add `"homebrew"` to `installers`, set `tap = "ivankukobko/homebrew-tap"` and
-  `publish-jobs = ["homebrew"]`, create that repository, and add a `HOMEBREW_TAP_TOKEN` secret that can push to it.
+- **Homebrew.** Add `"homebrew"` to `installers`, set `tap = "ivankukobko/homebrew-tap"`, add `"homebrew"` to
+  `publish-jobs` (next to `"./sign-release"`), create that repository, and add a `HOMEBREW_TAP_TOKEN` secret that
+  can push to it.
 - **Other channels** (Scoop/winget, `cargo binstall`, AUR, Nix).
 
 `smith update` (`crates/smith-cli/src/update.rs`) relies on the release layout above: the archive
-`smith-cli-<target>.<tar.xz|zip>`, its `.sha256`, the attestation, and the installer's receipt
+`smith-cli-<target>.<tar.xz|zip>`, `sha256.sum` and `sha256.sum.minisig`, the attestation, and the installer's receipt
 (`~/.config/smith-cli/smith-cli-receipt.json`, `%LOCALAPPDATA%\smith-cli\` on Windows). Changing archive
 names or targets in `dist-workspace.toml` means changing it too. dist's own updater (`install-updater`) stays
-off: it reruns the installer, which doesn't check attestations.
+off: it reruns the installer, which checks neither signatures nor attestations.

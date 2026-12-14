@@ -34,7 +34,7 @@ wanted:
 - secrets (provider keys, tokens) reaching the model, a sandboxed command or a log;
 - smith itself (not a sandboxed command) following a symlink or path from the workspace to read or write
   elsewhere;
-- `smith update` installing something the release workflow didn't build.
+- `smith update` installing something the release key didn't sign or the release workflow didn't build.
 
 Not vulnerabilities, because they are documented limits: Windows has no sandbox; `sandbox.mode = "none"`,
 `sandbox.network = true` and `sandbox.allow_localhost` (macOS) do what they say; a command you approved to run
