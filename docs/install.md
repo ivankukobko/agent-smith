@@ -73,9 +73,11 @@ The signature shows the release was published by whoever holds the project's rel
 that only the release workflow, run for a version tag, can use), not just by anyone who could change the
 release's files. No other tools are needed.
 
-When the [GitHub CLI](https://cli.github.com) (`gh`) is installed and signed in, `smith update` also checks the
-archive's GitHub build attestation, which shows the repository's release workflow built it. A failed
-attestation installs nothing either (`--skip-attestation` leaves it out).
+When the [GitHub CLI](https://cli.github.com) (`gh`) is installed and signed in to github.com, `smith update`
+also checks the archive's GitHub build attestation, which shows the repository's release workflow built it. A
+failed attestation installs nothing either (`--skip-attestation` leaves it out). An account on GitHub
+Enterprise doesn't count: with gh signed in only there, `smith update` checks the signature alone, and
+`gh auth login --hostname github.com` adds the attestation.
 
 **Older releases.** Releases made before signing began have no signature. `smith update --skip-signature`
 installs one with the attestation checked by `gh` instead, and refuses if `gh` can't check it. Adding

@@ -103,8 +103,8 @@ enum Command {
     /// Replace this smith with the latest release (when the release installer put it here).
     ///
     /// The release's checksums must carry a signature by the project's release key, built into smith, and the
-    /// download must match them; when the GitHub CLI (gh) is installed and signed in, the download's GitHub build
-    /// attestation is checked too.
+    /// download must match them; when the GitHub CLI (gh) is installed and signed in to github.com, the
+    /// download's GitHub build attestation is checked too.
     Update {
         /// Only say whether there is a newer release.
         #[arg(long)]
@@ -116,7 +116,7 @@ enum Command {
         /// GitHub build attestation, checked with gh, is then required.
         #[arg(long)]
         skip_signature: bool,
-        /// Don't check the GitHub build attestation, even when gh is installed and signed in.
+        /// Don't check the GitHub build attestation, even when gh is installed and signed in to github.com.
         #[arg(long)]
         skip_attestation: bool,
     },

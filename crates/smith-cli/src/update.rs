@@ -7,8 +7,9 @@
 //! minisign signature by a key compiled into smith (`release-keys.pub`), made by the release workflow with a
 //! secret key only tag builds can use, and naming this release. Then the archive for this platform is downloaded
 //! next to the binary and must match its line in the signed `sha256.sum`. When the GitHub CLI is installed and
-//! signed in, the archive's GitHub build attestation (signed by the repository's `release.yml` workflow) is
-//! checked as well. Then it is unpacked, the new binary is asked its version, and it is renamed over this one.
+//! signed in to github.com, the archive's GitHub build attestation (signed by the repository's `release.yml`
+//! workflow) is checked as well. Then it is unpacked, the new binary is asked its version, and it is renamed
+//! over this one.
 //!
 //! The signature shows that whoever holds the release key published this `sha256.sum`, and so these archives;
 //! the attestation, when gh can check it, independently shows GitHub's release workflow built them. Without a
@@ -27,6 +28,9 @@ use serde::Deserialize;
 
 /// Where releases are published.
 const GITHUB: &str = "https://github.com";
+/// The host gh checks attestations on, named on every call: without it gh uses its default host, which on a
+/// machine signed in only to GitHub Enterprise is that server, where the release and its attestation aren't.
+const GH_HOSTNAME: &str = "github.com";
 /// The minisign public keys a release's `sha256.sum` may be signed with, one per line. While the file holds only
 /// comments (the placeholder before the maintainer adds a key), every release is refused without
 /// `--skip-signature`.
@@ -338,14 +342,16 @@ fn check_sum(bytes: &[u8], sums: &[u8], name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Why the GitHub CLI can't check an attestation here (it isn't installed, won't run, or isn't signed in), or
-/// `None` when it can. `signed_in`: also check that an account is signed in, which contacts GitHub.
+/// Why the GitHub CLI can't check an attestation here (it isn't installed, won't run, or isn't signed in to
+/// github.com), or `None` when it can. `signed_in`: also check that an account is signed in, which contacts
+/// GitHub.
 pub(crate) fn gh_unready(signed_in: bool) -> Option<String> {
     gh_unready_with("gh", signed_in)
 }
 
-/// [`gh_unready`] with `gh` at `program`. `gh auth status` exits non-zero when no account is signed in (it also
-/// takes `GH_TOKEN`).
+/// [`gh_unready`] with `gh` at `program`. `gh auth status --hostname github.com` exits non-zero when no account
+/// is signed in there (it also takes `GH_TOKEN`); an account on another host, such as GitHub Enterprise, can't
+/// check a github.com attestation.
 fn gh_unready_with(program: &str, signed_in: bool) -> Option<String> {
     let run = |args: &[&str]| {
         Command::new(program)
@@ -363,9 +369,11 @@ fn gh_unready_with(program: &str, signed_in: bool) -> Option<String> {
         Ok(_) if !signed_in => return None,
         Ok(_) => {}
     }
-    match run(&["auth", "status"]) {
+    match run(&["auth", "status", "--hostname", GH_HOSTNAME]) {
         Ok(status) if status.success() => None,
-        _ => Some("the GitHub CLI (gh) isn't signed in (`gh auth login`)".into()),
+        _ => Some(format!(
+            "the GitHub CLI (gh) isn't signed in to {GH_HOSTNAME} (`gh auth login --hostname {GH_HOSTNAME}`)"
+        )),
     }
 }
 
@@ -380,6 +388,8 @@ fn attest_args(archive: &Path, repo: &str) -> Vec<std::ffi::OsString> {
         repo.into(),
         "--signer-workflow".into(),
         format!("{repo}/.github/workflows/release.yml").into(),
+        "--hostname".into(),
+        GH_HOSTNAME.into(),
     ]
 }
 
@@ -934,6 +944,30 @@ mod tests {
             let err = attest_with(&gh, Path::new("a.tar.xz"), "o/n").expect_err("unattested");
             assert!(err.to_string().contains("no attestation"), "{err}");
         }
+    }
+
+    /// gh signed in only to GitHub Enterprise defaults to that server, which can't check a github.com release.
+    #[cfg(unix)]
+    #[test]
+    fn gh_is_asked_about_github_com_not_its_default_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gh = dir.path().join("gh");
+        let write = |script: &str| {
+            std::fs::write(&gh, script).expect("write");
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        };
+        let program = gh.to_string_lossy().into_owned();
+        // Signed in to an enterprise host only: plain `gh auth status` succeeds, github.com's doesn't.
+        write("#!/bin/sh\ncase \" $* \" in *\" --hostname github.com \"*) exit 1;; esac\nexit 0\n");
+        let why = gh_unready_with(&program, true).expect("not signed in to github.com");
+        assert!(why.contains("isn't signed in to github.com"), "{why}");
+        // The attestation is checked on github.com whatever gh's default host is.
+        write(
+            "#!/bin/sh\ncase \" $* \" in *\" --hostname github.com \"*) exit 0;; esac\n\
+             echo 'An unsupported host was detected.' >&2\nexit 1\n",
+        );
+        attest_with(&program, Path::new("a.tar.xz"), "o/n").expect("checked on github.com");
     }
 
     #[test]

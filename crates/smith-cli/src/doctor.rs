@@ -511,7 +511,7 @@ pub(crate) fn find_program(program: &str) -> Option<PathBuf> {
 }
 
 /// Whether `smith update` can work here: it checks each release's signature with a key built into smith, and its
-/// GitHub build attestation too when gh is installed and signed in.
+/// GitHub build attestation too when gh is installed and signed in to github.com.
 fn check_updates(findings: &mut Vec<(Level, String)>, offline: bool) {
     if !crate::update::installed_by_installer() {
         findings.push((
@@ -538,7 +538,7 @@ fn check_updates(findings: &mut Vec<(Level, String)>, offline: bool) {
         None if offline => findings.push((
             Level::Info,
             "the GitHub CLI (gh) is installed: smith update also checks each release's build attestation when \
-             gh is signed in (not checked: --offline)"
+             gh is signed in to github.com (not checked: --offline)"
                 .into(),
         )),
         None => findings.push((
