@@ -184,7 +184,9 @@ impl Printer {
                 }
             }
             AgentEvent::TurnStarted { .. } => self.thinking = false,
-            AgentEvent::ToolResult { .. } | AgentEvent::Usage { .. } => {}
+            AgentEvent::ToolResult { .. }
+            | AgentEvent::ToolOutputDelta { .. }
+            | AgentEvent::Usage { .. } => {}
         }
     }
 

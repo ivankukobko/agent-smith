@@ -1032,9 +1032,18 @@ async fn the_panel_opens_saved_conversations_once() {
         "{:#?}",
         app.entries
     );
-    assert!(app.entries.contains(&Entry::Notice(
-        "that conversation is open in this chat".into()
-    )));
+    assert!(
+        app.toasts
+            .iter()
+            .any(|t| t.message == "that conversation is open in this chat"),
+        "{:#?}",
+        app.toasts
+    );
+    assert!(
+        screen(&terminal).contains("that conversation is open in this chat"),
+        "{}",
+        screen(&terminal)
+    );
 }
 
 /// `/rewind` picks an earlier prompt, then what goes back: here the conversation and the file the agent made.
@@ -1508,4 +1517,131 @@ async fn a_pasted_key_is_shown_as_dots_and_returned() {
         .await
         .expect("ran");
     assert_eq!(back, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_persistent_history_and_narrow_drawer_work_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let history_path = tmp.path().join("history.jsonl");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text(
+        "Try:\n```rust\nprintln!(\"hi\");\n```",
+    )]));
+    let session = session(tmp.path(), provider, approver);
+    let copied = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = copied.clone();
+    let mut app = App::new(Status::default());
+    app.clipboard = Some(smith_tui::Clipboard::new(
+        false,
+        Arc::new(move |seq: &str| log.lock().expect("lock").push(seq.to_owned())),
+    ));
+    app.history_path = Some(history_path.clone());
+
+    // Narrow 80-col terminal: F2 opens the panel as a drawer, Esc closes it, then prompt + /copy code runs.
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (
+            vec![
+                Ok(Event::Key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))),
+                Ok(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+            ],
+            0,
+        ),
+        (keys("show a rust snippet"), 50),
+        (keys("/copy code"), 300),
+        (Vec::new(), 150),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        app,
+    )
+    .await
+    .expect("run");
+
+    // OSC 52 sequence contains base64(`println!("hi");`).
+    let seqs = copied.lock().expect("lock");
+    assert_eq!(seqs.len(), 1, "{seqs:?}");
+    assert!(seqs[0].starts_with("\x1b]52;c;"), "{seqs:?}");
+    assert!(
+        app.toasts
+            .iter()
+            .any(|t| t.message.contains("copied last rust code block")),
+        "{:#?}",
+        app.toasts
+    );
+    // Prompt was saved to persistent history.
+    assert_eq!(
+        smith_tui::history::load(&history_path),
+        ["show a rust snippet"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deny_with_feedback_reaches_the_model() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "w1",
+            "write_file",
+            json!({"path": "wrong.txt", "content": "hi\n"}),
+        ),
+        Step::text("okay, skipping wrong.txt"),
+    ]));
+    let mut tools = smith_tools::read_only_tools();
+    tools.push(Arc::new(smith_tools::WriteFile));
+    let session = session_with(tmp.path(), provider.clone(), approver, tools);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+
+    let mut deny_keys: Vec<io::Result<Event>> = vec![Ok(Event::Key(KeyEvent::new(
+        KeyCode::Char('f'),
+        KeyModifiers::NONE,
+    )))];
+    deny_keys.extend(keys("write right.txt instead"));
+
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (keys("create a file"), 0),
+        (deny_keys, 300),
+        (Vec::new(), 300),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+
+    assert!(!tmp.path().join("wrong.txt").exists());
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let tool_reply = requests[1].messages.last().expect("tool result message");
+    assert!(
+        tool_reply.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolResult { content, is_error: true, .. }
+            if content.contains("not approved by user: write right.txt instead")
+        )),
+        "{:#?}",
+        tool_reply.content
+    );
+    assert!(app.entries.iter().any(|e| matches!(
+        e,
+        Entry::Assistant(text) if text.contains("skipping wrong.txt")
+    )));
 }

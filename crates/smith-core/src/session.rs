@@ -1432,7 +1432,8 @@ impl Session {
                     preview,
                     change,
                 }),
-                result @ AgentEvent::ToolResult { .. } => on_event(result),
+                delta @ AgentEvent::ToolOutputDelta { .. }
+                | delta @ AgentEvent::ToolResult { .. } => on_event(delta),
                 AgentEvent::Notice { message } => on_event(AgentEvent::Notice {
                     message: format!("subagent ({description}): {message}"),
                 }),
@@ -2233,8 +2234,8 @@ impl Session {
             Err(e) => return (e.to_string(), true),
         };
         let verdict = self.policy.authorize(&action);
-        let approved = match verdict.decision {
-            Decision::Allow | Decision::Deny => None,
+        let (approved, deny_feedback) = match verdict.decision {
+            Decision::Allow | Decision::Deny => (None, None),
             Decision::Ask => {
                 let request = ApprovalRequest {
                     id: id.to_owned(),
@@ -2246,7 +2247,15 @@ impl Session {
                     preview,
                     unsandboxed: action.unsandboxed.is_some() && self.policy.sandboxed(),
                 };
-                Some(self.approver.approve(request).await)
+                match self.approver.decide(request).await {
+                    crate::ApprovalOutcome::Allow => (Some(true), None),
+                    crate::ApprovalOutcome::Deny(feedback) => (
+                        Some(false),
+                        feedback
+                            .map(|f| f.trim().to_owned())
+                            .filter(|f| !f.is_empty()),
+                    ),
+                }
             }
         };
         if let Some(audit) = &self.audit {
@@ -2273,7 +2282,13 @@ impl Session {
         }
         match (verdict.decision, approved) {
             (Decision::Deny, _) => return (format!("denied by policy: {}", verdict.reason), true),
-            (_, Some(false)) => return (format!("not approved ({})", verdict.reason), true),
+            (_, Some(false)) => {
+                let message = match deny_feedback {
+                    Some(feedback) => format!("not approved by user: {feedback}"),
+                    None => format!("not approved ({})", verdict.reason),
+                };
+                return (message, true);
+            }
             _ => {}
         }
         // Run `before_command` hooks only after policy and approval allow the command, so denied or
@@ -2288,11 +2303,31 @@ impl Session {
             .timeout
             .min(bounds.deadline.saturating_duration_since(Instant::now()));
         let started = Instant::now();
-        let ran = tokio::time::timeout(
+        let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let redactor = self.redactor.clone();
+        let sink: smith_tools::OutputSink = Arc::new(move |chunk: &str| {
+            let clean = redactor.redact(chunk).into_owned();
+            let _ = live_tx.send(clean);
+        });
+        let call = tokio::time::timeout(
             budget,
-            smith_tools::CALL_ID.scope(id.to_owned(), tool.call(self.workspace.clone(), input)),
-        )
-        .await;
+            smith_tools::CALL_ID.scope(
+                id.to_owned(),
+                smith_tools::OUTPUT_SINK.scope(sink, tool.call(self.workspace.clone(), input)),
+            ),
+        );
+        tokio::pin!(call);
+        let ran = loop {
+            tokio::select! {
+                res = &mut call => break res,
+                Some(text) = live_rx.recv() => {
+                    on_event(AgentEvent::ToolOutputDelta {
+                        id: id.to_owned(),
+                        text,
+                    });
+                }
+            }
+        };
         let (output, is_error) = match ran {
             Err(_) => (
                 format!("timed out after {:.1}s", budget.as_secs_f64()),

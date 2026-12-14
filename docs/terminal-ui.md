@@ -35,8 +35,9 @@ When a call needs approval, a popup shows what it is and why, and for file edits
 |---|---|
 | `y` | allow it |
 | `n` | deny it |
+| `f` | deny it and send inline feedback telling the agent why or what to do instead |
 | `a` | (when offered) allow that command or tool for the rest of the session |
-| `v` | show a long diff in full |
+| `v` | show a long diff in full (`s` toggles side-by-side split view, `/` searches, `c` copies) |
 
 What needs approval depends on the [approval mode](safety.md#approval-modes).
 
@@ -55,12 +56,22 @@ models, marked "not running", and a prompt that fails because the server is down
 | `@` | complete a workspace file or folder path (fuzzy; folders end in `/`; Tab or Enter takes it, Esc closes) |
 | Ctrl+C | cancel the running prompt; when idle, clear the input, then quit |
 | Shift+Tab | switch mode: ask → auto-edit → auto → plan |
-| Up / Down | earlier prompts |
+| Up / Down | move across lines in a multiline prompt, or recall earlier prompts |
+| Ctrl+← / →, Alt+B / F | jump a word backward / forward |
+| Ctrl+W, Alt+Backspace, Alt+D | delete a word backward / forward |
+| Ctrl+A / E, Ctrl+U / K | line start / end, kill to line start / end |
+| `/` (in `/model`, `/resume`, `/rewind`) | fuzzy-filter the list (Esc clears the filter) |
 | PageUp / PageDown, Shift+↑ / ↓, mouse wheel | scroll the transcript (on a Mac without PageUp: Fn+↑ in iTerm2, Shift+Fn+↑ in Terminal.app) |
-| Ctrl+O | the latest tool call in full: its diff and whole output (Esc closes) |
-| F2 or `/panel` | show or hide the side panel (on a Mac laptop: Fn+F2) |
+| Ctrl+P | open the command palette (fuzzy-search commands, modes and actions) |
+| Ctrl+F | search the transcript (`↑↓`/Enter step through matches, Esc closes) |
+| Ctrl+O / click a tool call | open the latest (or clicked) tool call in full (`/` searches, `s` toggles split diff, `c` copies, Esc closes) |
+| Ctrl+T / click thinking | expand or collapse thinking blocks |
+| Ctrl+R | fuzzy-search prompt history (persisted across sessions when saving is on) |
+| Ctrl+G | edit the prompt in `$VISUAL` or `$EDITOR` |
+| Alt+↑ / Alt+X | edit or drop queued prompts shown in the queue bar while a prompt runs |
+| F2 or `/panel [width]` | show or hide the side panel (floats as a drawer on narrow windows; drag its left border or press `Alt+[` / `Alt+]` to resize; wheel scrolls) |
 | Ctrl+N | open another chat on the same workspace |
-| Alt+1…9, Alt+← / →, a click on its tab | switch chats (or `/chat <n>`, for terminals where Option isn't Meta) |
+| Alt+1…9, Alt+← / →, a click on its tab | switch chats (or `/chat <n>`, for terminals where Option isn't Meta; `‹` / `›` scroll overflowing tabs) |
 
 smith takes the mouse for wheel scrolling, so to select text hold Option while dragging (iTerm2), Fn
 (Terminal.app) or Shift (most other terminals).
@@ -74,6 +85,7 @@ smith takes the mouse for wheel scrolling, so to select text hold Option while d
 | `/reload` | reload an LM Studio model with the configured context; see [models](models.md#local-models-need-a-bigger-context) |
 | `/mode` | list or switch modes (`/mode plan`, `/mode read-only`, …) |
 | `/diff` | the workspace's uncommitted changes (`git diff` against `HEAD`, plus untracked files) |
+| `/copy [code\|all]` | copy the last reply, last fenced code block, or whole conversation to clipboard (native OS clipboard locally, OSC 52 over SSH) |
 | `/undo` | revert the files the last prompt changed |
 | `/rewind` | go back to before an earlier prompt (below) |
 | `/new` or `/clear` | start a new conversation |
@@ -81,7 +93,7 @@ smith takes the mouse for wheel scrolling, so to select text hold Option while d
 | `/goal` | keep the agent working until a goal is met (below) |
 | `/compact` | summarize the conversation to free context (below) |
 | `/chat`, `/worktree` | several chats (below) |
-| `/panel` | show or hide the side panel |
+| `/panel [width]` | show, hide, or resize the side panel |
 | `/init`, `/review` | built-in prompts; see [customizing](customizing.md#built-in-commands) |
 | `/help` | the keys and commands, as a page you scroll (Esc closes) |
 | `/quit` | |
@@ -216,7 +228,7 @@ From the shell, `smith sessions list` shows every workspace's saved conversation
 
 ## The side panel
 
-F2 or `/panel`, in windows at least 100 columns wide. From top to bottom:
+F2 or `/panel` (docked on the right in windows at least 100 columns wide, or as a floating drawer on narrower windows; drag its left border, press `Alt+[` / `Alt+]`, or run `/panel <width>` to resize, and scroll with the mouse wheel). From top to bottom:
 
 1. **To-do list**, when the model keeps one for multi-step work (▶ in progress, ○ to do, ✓ done; with the panel
    hidden, the status line shows "to-do 2/5 done"). The list belongs to the chat's conversation: each chat has

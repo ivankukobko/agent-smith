@@ -2,12 +2,18 @@
 //! the other front ends use.
 
 mod app;
+mod appearance;
+pub mod clipboard;
 mod complete;
+mod diffview;
+mod highlight;
+pub mod history;
 mod markdown;
 pub mod notify;
 mod panel;
 mod picker;
 mod shell;
+mod toast;
 mod ui;
 mod viewer;
 
@@ -18,23 +24,33 @@ use std::time::Duration;
 
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, Event, EventStream, MouseButton, MouseEventKind,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyboardEnhancementFlags,
+    MouseButton, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use futures_util::future::{self, BoxFuture};
 use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use smith_core::{
-    AgentEvent, ApprovalRequest, Approver, CancellationToken, Session, SessionInfo,
-    SessionTemplate, TurnReport,
+    AgentEvent, ApprovalOutcome, ApprovalRequest, Approver, CancellationToken, Session,
+    SessionInfo, SessionTemplate, TurnReport,
 };
 use smith_providers::{ContentBlock, Role};
 use tokio::sync::{mpsc, oneshot};
 
-pub use app::{App, Entry, Mode, Status, ToolState, WorktreeCommand};
+pub use app::{
+    App, Entry, Mode, PanelResize, Status, ToolState, TranscriptSearch, WorktreeCommand,
+};
+pub use appearance::Appearance;
+pub use clipboard::Clipboard;
 pub use panel::{LoadedModel, Server};
 pub use picker::{Choice, Picked, Picker, SecretInput, Typed};
-pub use viewer::{LineKind, Viewer};
+pub use toast::{Toast, ToastKind};
+pub use viewer::{LineKind, Viewer, ViewerAction};
 
 /// What the TUI asks of the program hosting it, which knows the config: models to offer, and rebuilding the
 /// session for another model or mode.
@@ -175,6 +191,8 @@ pub fn transcript(session: &Session) -> Vec<Entry> {
 
 /// How often the side panel refreshes while it's shown.
 const PANEL_REFRESH: Duration = Duration::from_secs(2);
+/// How often the spinner and elapsed timer redraw while a prompt or command is running.
+const BUSY_TICK: Duration = Duration::from_millis(100);
 
 enum PanelUpdate {
     Machine(panel::Machine),
@@ -451,7 +469,7 @@ fn canonicalize_clean(path: &std::path::Path) -> std::io::Result<std::path::Path
 #[derive(Debug)]
 struct Ask {
     request: ApprovalRequest,
-    reply: oneshot::Sender<bool>,
+    reply: oneshot::Sender<ApprovalOutcome>,
 }
 
 type Remembered = Arc<Mutex<HashSet<String>>>;
@@ -465,6 +483,11 @@ struct TuiApprover {
 
 impl Approver for TuiApprover {
     fn approve(&self, request: ApprovalRequest) -> BoxFuture<'static, bool> {
+        let fut = self.decide(request);
+        Box::pin(async move { matches!(fut.await, ApprovalOutcome::Allow) })
+    }
+
+    fn decide(&self, request: ApprovalRequest) -> BoxFuture<'static, ApprovalOutcome> {
         let remembered = request.scope.as_ref().is_some_and(|scope| {
             self.always
                 .lock()
@@ -472,13 +495,13 @@ impl Approver for TuiApprover {
                 .contains(scope)
         });
         if remembered {
-            return Box::pin(future::ready(true));
+            return Box::pin(future::ready(ApprovalOutcome::Allow));
         }
         let (reply, answer) = oneshot::channel();
         if self.asks.send(Ask { request, reply }).is_err() {
-            return Box::pin(future::ready(false));
+            return Box::pin(future::ready(ApprovalOutcome::Deny(None)));
         }
-        Box::pin(async move { answer.await.unwrap_or(false) })
+        Box::pin(async move { answer.await.unwrap_or(ApprovalOutcome::Deny(None)) })
     }
 }
 
@@ -770,7 +793,23 @@ async fn worker(
                     preview: None,
                     change: None,
                 });
-                let ran = shell::run(&command, session.workspace().root(), &cancel).await;
+                let root = session.workspace().root().to_path_buf();
+                let (live_tx, mut live_rx) = mpsc::unbounded_channel::<String>();
+                let ran = {
+                    let run_fut = shell::run(&command, &root, &cancel, Some(live_tx));
+                    tokio::pin!(run_fut);
+                    loop {
+                        tokio::select! {
+                            ran = &mut run_fut => break ran,
+                            Some(text) = live_rx.recv() => {
+                                send(AgentEvent::ToolOutputDelta {
+                                    id: id.clone(),
+                                    text,
+                                });
+                            }
+                        }
+                    }
+                };
                 session.add_context(&ran.note_for_model(&command));
                 let mut output = ran.output.clone();
                 if let Some(why) = ran.stopped {
@@ -1045,8 +1084,10 @@ fn undo(session: &Session) -> Report {
 pub struct Tui {
     runtime: tokio::runtime::Runtime,
     terminal: ratatui::DefaultTerminal,
-    events: EventStream,
+    events: Option<EventStream>,
     notifications: smith_config::NotificationsConfig,
+    history_path: Option<std::path::PathBuf>,
+    appearance: Appearance,
 }
 
 impl std::fmt::Debug for Tui {
@@ -1055,7 +1096,152 @@ impl std::fmt::Debug for Tui {
     }
 }
 
+/// Tracks whether we pushed Kitty keyboard enhancement flags, so restore/suspend pops them cleanly.
+static KITTY_KEYBOARD_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn push_kitty_keyboard() {
+    use std::sync::atomic::Ordering;
+    if supports_keyboard_enhancement().unwrap_or(false)
+        && crossterm::execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KITTY_KEYBOARD_ENABLED.store(true, Ordering::Release);
+    }
+}
+
+fn pop_kitty_keyboard() {
+    use std::sync::atomic::Ordering;
+    if KITTY_KEYBOARD_ENABLED.swap(false, Ordering::AcqRel) {
+        let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
+}
+
+fn enter_terminal_modes() {
+    let _ = crossterm::execute!(
+        io::stdout(),
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        EnableFocusChange
+    );
+    push_kitty_keyboard();
+}
+
+fn suspend_for_editor() {
+    pop_kitty_keyboard();
+    let _ = crossterm::execute!(
+        io::stdout(),
+        DisableFocusChange,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
+    let _ = disable_raw_mode();
+}
+
+fn resume_from_editor() {
+    let _ = enable_raw_mode();
+    let _ = crossterm::execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        EnableFocusChange
+    );
+    push_kitty_keyboard();
+}
+
+/// Splits an editor command line (from `$VISUAL` / `$EDITOR`) into program + arguments, respecting single and
+/// double quotes without spawning a shell.
+fn split_command_words(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, q @ ('\'' | '"')) => quote = Some(q),
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Opens `initial` in `$VISUAL` or `$EDITOR` using a private temp file and returns the edited text (`Ok(None)`
+/// when unchanged).
+fn edit_in_editor(initial: &str) -> Result<Option<String>, String> {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| "set $VISUAL or $EDITOR to edit prompts in an external editor".to_owned())?;
+    edit_with_command(&editor, initial)
+}
+
+fn edit_with_command(editor_cmd: &str, initial: &str) -> Result<Option<String>, String> {
+    use std::io::Write;
+    let words = split_command_words(editor_cmd);
+    let Some((program, args)) = words.split_first() else {
+        return Err("set $VISUAL or $EDITOR to edit prompts in an external editor".into());
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix("smith-prompt-")
+        .suffix(".md")
+        .tempfile()
+        .map_err(|e| format!("couldn't create temp file: {e}"))?;
+    tmp.write_all(initial.as_bytes())
+        .and_then(|()| tmp.flush())
+        .map_err(|e| format!("couldn't write temp file: {e}"))?;
+    let path = tmp.into_temp_path();
+    let status = std::process::Command::new(program)
+        .args(args)
+        .arg(&path)
+        .status()
+        .map_err(|e| format!("couldn't start {program}: {e}"))?;
+    if !status.success() {
+        return Err(format!("{program} exited with {status}"));
+    }
+    let mut edited =
+        std::fs::read_to_string(&path).map_err(|e| format!("couldn't read edited prompt: {e}"))?;
+    // Most editors append a trailing newline; strip one if the original prompt didn't end with one.
+    if !initial.ends_with('\n') {
+        if edited.ends_with("\r\n") {
+            edited.truncate(edited.len() - 2);
+        } else if edited.ends_with('\n') {
+            edited.pop();
+        }
+    }
+    if edited == initial {
+        Ok(None)
+    } else {
+        Ok(Some(edited))
+    }
+}
+
 fn restore_terminal_modes() {
+    pop_kitty_keyboard();
     let _ = crossterm::execute!(
         io::stdout(),
         DisableFocusChange,
@@ -1082,23 +1268,25 @@ impl Tui {
         // The mouse is captured for wheel scrolling; selecting text then takes Option-drag (iTerm2), Fn-drag
         // (Terminal.app) or Shift-drag (most others).
         // Focus reports tell notifications whether the terminal is in front.
-        let _ = crossterm::execute!(
-            io::stdout(),
-            EnableBracketedPaste,
-            EnableMouseCapture,
-            EnableFocusChange
-        );
+        enter_terminal_modes();
         Ok(Self {
             runtime,
             terminal,
-            events: EventStream::new(),
+            events: Some(EventStream::new()),
             notifications: smith_config::NotificationsConfig::default(),
+            history_path: None,
+            appearance: Appearance::from_env(),
         })
     }
 
     /// When and how the chat tells you a prompt finished or an approval is waiting.
     pub fn set_notifications(&mut self, config: smith_config::NotificationsConfig) {
         self.notifications = config;
+    }
+
+    /// File where prompt history is loaded from and appended to across sessions.
+    pub fn set_history_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.history_path = path;
     }
 
     /// Runs `future` on the TUI's runtime (setup work between screens).
@@ -1108,7 +1296,9 @@ impl Tui {
 
     /// Shows `text` alone on screen, for work that takes a moment.
     pub fn message(&mut self, text: &str) -> io::Result<()> {
-        self.terminal.draw(|frame| ui::draw_message(frame, text))?;
+        let appearance = self.appearance;
+        self.terminal
+            .draw(|frame| ui::draw_message(frame, text, appearance))?;
         Ok(())
     }
 
@@ -1118,9 +1308,11 @@ impl Tui {
             runtime,
             terminal,
             events,
+            appearance,
             ..
         } = self;
-        runtime.block_on(pick_on(terminal, events, picker))
+        let stream = events.get_or_insert_with(EventStream::new);
+        runtime.block_on(pick_on_with(terminal, stream, picker, *appearance))
     }
 
     /// A full-screen input for a secret, such as an API key. `None`: the user went back.
@@ -1129,9 +1321,11 @@ impl Tui {
             runtime,
             terminal,
             events,
+            appearance,
             ..
         } = self;
-        runtime.block_on(ask_secret_on(terminal, events, input))
+        let stream = events.get_or_insert_with(EventStream::new);
+        runtime.block_on(ask_secret_on_with(terminal, stream, input, *appearance))
     }
 
     /// The chat, until the user quits.
@@ -1145,7 +1339,12 @@ impl Tui {
         resume: Option<String>,
     ) -> io::Result<()> {
         let mut app = App::new(status);
+        app.appearance = self.appearance;
         app.resume = resume;
+        app.history_path = self.history_path.clone();
+        if let Some(path) = &self.history_path {
+            app.load_history(history::load(path));
+        }
         for notice in notices {
             app.entries.push(Entry::Notice(notice));
         }
@@ -1153,13 +1352,17 @@ impl Tui {
             "Type a prompt and press Enter. /model switches models; /help lists the keys and commands.".into(),
         ));
         app.notifier = Some(notify::Notifier::to_terminal(self.notifications));
+        app.clipboard = Some(Clipboard::to_terminal());
         let Self {
             runtime,
             terminal,
             events,
             ..
         } = &mut self;
-        let app = runtime.block_on(run_app(terminal, events, session, approvals, models, app))?;
+        let mut live = LiveInput { events };
+        let app = runtime.block_on(run_app_inner(
+            terminal, &mut live, session, approvals, models, app, true,
+        ))?;
         drop(self);
         let mut summary = format!("smith: session ended · {} tokens", app.status.tokens);
         if let Some(cost) = app.status.cost_usd {
@@ -1170,6 +1373,63 @@ impl Tui {
     }
 }
 
+/// Wraps `&mut Option<EventStream>` so external editors (`$EDITOR`) can drop the crossterm reader cleanly before
+/// taking over stdin, then recreate it when returning to the TUI.
+struct LiveInput<'a> {
+    events: &'a mut Option<EventStream>,
+}
+
+impl LiveInput<'_> {
+    fn suspend(&mut self) {
+        *self.events = None;
+    }
+
+    fn resume(&mut self) {
+        *self.events = Some(EventStream::new());
+    }
+}
+
+impl Stream for LiveInput<'_> {
+    type Item = io::Result<Event>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let stream = self.events.get_or_insert_with(EventStream::new);
+        std::pin::Pin::new(stream).poll_next(cx)
+    }
+}
+
+trait InputStream: Stream<Item = io::Result<Event>> + Unpin {
+    fn suspend(&mut self) {}
+    fn resume(&mut self) {}
+}
+
+impl InputStream for LiveInput<'_> {
+    fn suspend(&mut self) {
+        LiveInput::suspend(self);
+    }
+    fn resume(&mut self) {
+        LiveInput::resume(self);
+    }
+}
+
+struct PlainInput<S>(S);
+
+impl<S: Stream<Item = io::Result<Event>> + Unpin> Stream for PlainInput<S> {
+    type Item = io::Result<Event>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.0).poll_next(cx)
+    }
+}
+
+impl<S: Stream<Item = io::Result<Event>> + Unpin> InputStream for PlainInput<S> {}
+
 impl Drop for Tui {
     fn drop(&mut self) {
         restore_terminal_modes();
@@ -1179,8 +1439,21 @@ impl Drop for Tui {
 /// [`Tui::pick`] on any backend and input stream.
 pub async fn pick_on<B>(
     terminal: &mut Terminal<B>,
+    input: impl Stream<Item = io::Result<Event>> + Unpin,
+    picker: Picker,
+) -> io::Result<Option<(usize, bool)>>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    pick_on_with(terminal, input, picker, Appearance::default()).await
+}
+
+async fn pick_on_with<B>(
+    terminal: &mut Terminal<B>,
     mut input: impl Stream<Item = io::Result<Event>> + Unpin,
     mut picker: Picker,
+    appearance: Appearance,
 ) -> io::Result<Option<(usize, bool)>>
 where
     B: Backend,
@@ -1188,7 +1461,7 @@ where
 {
     loop {
         terminal
-            .draw(|frame| ui::draw_picker(frame, frame.area(), &picker))
+            .draw(|frame| ui::draw_picker(frame, frame.area(), &picker, appearance))
             .map_err(io::Error::other)?;
         match input.next().await {
             Some(Ok(Event::Key(key))) => match picker.handle_key(key) {
@@ -1207,8 +1480,21 @@ where
 /// [`Tui::ask_secret`] on any backend and input stream.
 pub async fn ask_secret_on<B>(
     terminal: &mut Terminal<B>,
+    input: impl Stream<Item = io::Result<Event>> + Unpin,
+    secret: SecretInput,
+) -> io::Result<Option<String>>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    ask_secret_on_with(terminal, input, secret, Appearance::default()).await
+}
+
+async fn ask_secret_on_with<B>(
+    terminal: &mut Terminal<B>,
     mut input: impl Stream<Item = io::Result<Event>> + Unpin,
     mut secret: SecretInput,
+    appearance: Appearance,
 ) -> io::Result<Option<String>>
 where
     B: Backend,
@@ -1216,7 +1502,7 @@ where
 {
     loop {
         terminal
-            .draw(|frame| ui::draw_secret(frame, frame.area(), &secret))
+            .draw(|frame| ui::draw_secret(frame, frame.area(), &secret, appearance))
             .map_err(io::Error::other)?;
         match input.next().await {
             Some(Ok(Event::Key(key))) => match secret.handle_key(key) {
@@ -1300,7 +1586,7 @@ impl Chat {
         tokio::spawn(async move {
             while let Some(ask) = ask_rx.recv().await {
                 if let Err(mpsc::error::SendError((_, ask))) = asks.send((id, ask)) {
-                    let _ = ask.reply.send(false);
+                    let _ = ask.reply.send(ApprovalOutcome::Deny(None));
                 }
             }
         });
@@ -1356,7 +1642,7 @@ impl Chat {
 
     fn deny_all(&mut self) {
         for ask in self.asks.drain(..) {
-            let _ = ask.reply.send(false);
+            let _ = ask.reply.send(ApprovalOutcome::Deny(None));
         }
         self.app.pending = None;
     }
@@ -1382,6 +1668,12 @@ enum Control {
     Next(bool),
     Close,
     TogglePanel,
+    ResizePanel(app::PanelResize),
+    Copy {
+        text: String,
+        label: String,
+    },
+    OpenEditor,
     /// Continue this saved conversation in this chat (`/resume`).
     Resume(String),
     /// Open this saved conversation in a new chat (the panel).
@@ -1403,8 +1695,7 @@ fn open_chat(
         .clone();
     if chat.forking.is_some() {
         chat.app
-            .entries
-            .push(Entry::Notice("still opening the last chat".into()));
+            .toast(ToastKind::Info, "still opening the last chat");
         return None;
     }
     let (approver, approvals) = crate::approvals();
@@ -1439,8 +1730,7 @@ fn open_worktree_chat(chat: &mut Chat, name: Option<String>, inbox: &Inbox) {
     };
     if chat.forking.is_some() {
         chat.app
-            .entries
-            .push(Entry::Notice("still opening the last chat".into()));
+            .toast(ToastKind::Info, "still opening the last chat");
         return;
     }
     let (approver, approvals) = crate::approvals();
@@ -1463,9 +1753,9 @@ fn open_worktree_chat(chat: &mut Chat, name: Option<String>, inbox: &Inbox) {
 /// or two would save over each other.
 fn switch_to_open(chats: &mut [Chat], active: &mut usize, open: usize) {
     *active = open;
-    chats[open].app.entries.push(Entry::Notice(
-        "that conversation is open in this chat".into(),
-    ));
+    chats[open]
+        .app
+        .toast(ToastKind::Info, "that conversation is open in this chat");
 }
 
 /// Runs one chat's action.
@@ -1483,14 +1773,16 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         }
         app::Action::Undo => chat.send(Job::Undo),
         app::Action::Clear => chat.send(Job::Clear),
-        app::Action::Answer { allow, always } => {
-            answer(&mut chat.asks, &chat.always, allow, always);
+        app::Action::Answer {
+            allow,
+            always,
+            feedback,
+        } => {
+            answer(&mut chat.asks, &chat.always, allow, always, feedback);
             show_next(&mut chat.app, &mut chat.asks, &chat.always);
         }
         app::Action::Models => {
-            chat.app
-                .entries
-                .push(Entry::Notice("looking for models…".into()));
+            chat.app.toast(ToastKind::Info, "looking for models…");
             chat.send(Job::ListModels);
         }
         app::Action::SwitchModel { id, save } => chat.send(Job::SwitchModel { id, save }),
@@ -1525,6 +1817,9 @@ fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::Worktree(command) => chat.send(Job::Worktree(command)),
         app::Action::SelectChat(i) => return Control::Select(i),
         app::Action::TogglePanel => return Control::TogglePanel,
+        app::Action::ResizePanel(resize) => return Control::ResizePanel(resize),
+        app::Action::Copy { text, label } => return Control::Copy { text, label },
+        app::Action::OpenEditor => return Control::OpenEditor,
         app::Action::NextChat(forward) => return Control::Next(forward),
         app::Action::CloseChat => return Control::Close,
         app::Action::Quit => return Control::Quit,
@@ -1550,7 +1845,7 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
             app.update_completion();
         }
         Report::ShellDone => {
-            app.busy = false;
+            app.set_busy(false);
             chat.cancel = None;
             if let Some(next) = chat.app.next_queued() {
                 chat.prompt(next);
@@ -1559,26 +1854,27 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
         Report::Note(text) => app.entries.push(Entry::Notice(text)),
         Report::Failed(text) => app.entries.push(Entry::Error(text)),
         Report::Models(list) => {
-            if matches!(app.entries.last(), Some(Entry::Notice(n)) if n == "looking for models…")
-            {
-                app.entries.pop();
-            }
+            app.dismiss_toast("looking for models…");
             app.open_models(list);
         }
         Report::Model(id, effort, window) => app.switched_model(id, effort, window),
         Report::Effort(effort) => {
             app.status.effort = effort;
-            app.entries.push(Entry::Notice(match effort {
-                Some(e) => format!(
-                    "effort: {} for this chat, from the next request",
-                    e.as_str()
-                ),
-                None => "effort: the model's default for this chat, from the next request".into(),
-            }));
+            app.toast(
+                ToastKind::Info,
+                match effort {
+                    Some(e) => format!(
+                        "effort: {} for this chat, from the next request",
+                        e.as_str()
+                    ),
+                    None => {
+                        "effort: the model's default for this chat, from the next request".into()
+                    }
+                },
+            );
         }
         Report::Mode(mode) => {
-            app.entries
-                .push(Entry::Notice(format!("{mode} mode: {}", mode.describe())));
+            app.toast(ToastKind::Info, format!("{mode} mode: {}", mode.describe()));
         }
         Report::ModeKept(mode) => app.status.mode = mode,
         Report::Show(title, diff, text) => app.show(&title, diff, &text),
@@ -1597,6 +1893,7 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
         Report::Rewound(Err(e)) => app.entries.push(Entry::Error(format!("can't rewind: {e}"))),
         Report::Resumed(entries, note) => {
             app.entries = entries;
+            app.reset_transcript_state();
             app.entries.push(Entry::Notice(note));
             app.scroll = 0;
         }
@@ -1624,6 +1921,7 @@ fn on_report(chat: &mut Chat, report: Report, inbox: &Inbox, next_id: &mut u32) 
                         speed: None,
                         ..app.status.clone()
                     });
+                    new_app.appearance = app.appearance;
                     if notices.is_empty() {
                         new_app.entries.push(Entry::Notice(
                             "a new chat on the same workspace; only one chat changes files or runs commands at a time"
@@ -1675,13 +1973,30 @@ pub async fn run_app<B>(
     session: Session,
     approvals: Approvals,
     models: Option<Arc<dyn Host>>,
-    mut app: App,
+    app: App,
 ) -> io::Result<App>
 where
     B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let mut input = input;
+    let mut input = PlainInput(input);
+    run_app_inner(terminal, &mut input, session, approvals, models, app, false).await
+}
+
+async fn run_app_inner<B, S>(
+    terminal: &mut Terminal<B>,
+    input: &mut S,
+    session: Session,
+    approvals: Approvals,
+    models: Option<Arc<dyn Host>>,
+    mut app: App,
+    live_terminal: bool,
+) -> io::Result<App>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    S: InputStream,
+{
     let (report_tx, mut reports) = mpsc::unbounded_channel();
     let (ask_tx, mut asks) = mpsc::unbounded_channel();
     let inbox = Inbox {
@@ -1690,6 +2005,8 @@ where
     };
     let resume = app.resume.take();
     let mut notifier = app.notifier.take();
+    let clipboard = app.clipboard.take();
+    let history_path = app.history_path.take();
     let mut chats = vec![Chat::start(
         0,
         chat_name(0, None),
@@ -1715,10 +2032,16 @@ where
     let (panel_tx, mut panel_updates) = mpsc::unbounded_channel();
     let mut tick = tokio::time::interval(PANEL_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut busy_tick = tokio::time::interval(BUSY_TICK);
+    busy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let now = std::time::Instant::now();
         for chat in &mut chats {
             if chat.app.busy {
-                chat.busy_since.get_or_insert_with(std::time::Instant::now);
+                let started = *chat.busy_since.get_or_insert(now);
+                chat.app.busy_since.get_or_insert(started);
+            } else {
+                chat.app.busy_since = None;
             }
         }
         let tabs: Vec<app::Tab> = chats.iter().map(Chat::tab).collect();
@@ -1726,10 +2049,11 @@ where
             panel.open = chats.iter().filter_map(Chat::conversation).collect();
         }
         let shown = &mut chats[active].app;
+        shown.prune_toasts(now);
         shown.tabs = tabs;
         shown.active_tab = active;
         terminal
-            .draw(|frame| ui::draw(frame, shown, &panel))
+            .draw(|frame| ui::draw(frame, shown, &mut panel))
             .map_err(io::Error::other)?;
         if !input_open
             && chats
@@ -1738,30 +2062,64 @@ where
         {
             break;
         }
+        let toast_expiry = chats[active].app.next_toast_expiry();
         let control = tokio::select! {
             event = input.next(), if input_open => match event {
                 Some(Ok(Event::Key(key))) => {
-                    let mut action = chats[active].app.handle_key(key);
-                    // Reloading the model cuts off a prompt another chat is running on it.
-                    if matches!(action, app::Action::Reload(_)) {
-                        let model = chats[active].app.status.model.clone();
-                        let other_busy = chats.iter().enumerate().any(|(i, c)| {
-                            i != active && c.app.status.model == model && (c.app.busy || c.waiting > 0)
-                        });
-                        if other_busy {
-                            chats[active].app.busy = false;
-                            chats[active].app.entries.push(Entry::Notice(
-                                "another chat is running a prompt on this model; reload when it's done".into(),
-                            ));
-                            action = app::Action::None;
+                    // On narrow windows where the panel floats as a drawer, Esc closes the drawer first.
+                    let size = terminal.size().map_err(io::Error::other)?;
+                    let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                    let drawer_open = ui::panel_area(screen, &panel).is_some_and(|(_, is_drawer)| is_drawer);
+                    let app_ref = &chats[active].app;
+                    let has_modal = app_ref.viewer.is_some()
+                        || app_ref.pending.is_some()
+                        || app_ref.picker.is_some();
+                    if drawer_open
+                        && !has_modal
+                        && key.kind != crossterm::event::KeyEventKind::Release
+                        && key.code == crossterm::event::KeyCode::Esc
+                    {
+                        panel.shown = false;
+                        Control::Stay
+                    } else {
+                        let mut action = chats[active].app.handle_key(key);
+                        // Persist submitted prompts and shell commands to disk in the background.
+                        if let Some(path) = &history_path {
+                            let to_save = match &action {
+                                app::Action::Submit(p) => Some(p.clone()),
+                                app::Action::Shell(cmd) => Some(format!("!{cmd}")),
+                                app::Action::Goal(g) => Some(format!("/goal {}", g.text)),
+                                _ => None,
+                            };
+                            if let Some(text) = to_save {
+                                let path = path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = history::append(&path, &text);
+                                });
+                            }
                         }
+                        // Reloading the model cuts off a prompt another chat is running on it.
+                        if matches!(action, app::Action::Reload(_)) {
+                            let model = chats[active].app.status.model.clone();
+                            let other_busy = chats.iter().enumerate().any(|(i, c)| {
+                                i != active && c.app.status.model == model && (c.app.busy || c.waiting > 0)
+                            });
+                            if other_busy {
+                                chats[active].app.set_busy(false);
+                                chats[active].app.toast(
+                                    ToastKind::Warn,
+                                    "another chat is running a prompt on this model; reload when it's done",
+                                );
+                                action = app::Action::None;
+                            }
+                        }
+                        let chat = &mut chats[active];
+                        // The `/` popup opened: read the custom commands again (a running prompt's end does it).
+                        if std::mem::take(&mut chat.app.wants_commands) && !chat.app.busy {
+                            chat.send(Job::Commands);
+                        }
+                        dispatch(chat, action)
                     }
-                    let chat = &mut chats[active];
-                    // The `/` popup opened: read the custom commands again (a running prompt's end does it).
-                    if std::mem::take(&mut chat.app.wants_commands) && !chat.app.busy {
-                        chat.send(Job::Commands);
-                    }
-                    dispatch(chat, action)
                 }
                 Some(Ok(Event::FocusGained | Event::FocusLost)) => {
                     let focused = matches!(event, Some(Ok(Event::FocusGained)));
@@ -1774,48 +2132,124 @@ where
                     chats[active].app.paste(&text);
                     Control::Stay
                 }
-                Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
-                    MouseEventKind::ScrollUp => {
-                        chats[active].app.scroll_lines(WHEEL_LINES);
-                        Control::Stay
-                    }
-                    MouseEventKind::ScrollDown => {
-                        chats[active].app.scroll_lines(-WHEEL_LINES);
-                        Control::Stay
-                    }
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        let app = &chats[active].app;
-                        if app.pending.is_some() || app.picker.is_some() || app.viewer.is_some() {
+                Some(Ok(Event::Mouse(mouse))) => {
+                    let size = terminal.size().map_err(io::Error::other)?;
+                    let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                    let panel_rect = ui::panel_area(screen, &panel);
+                    let in_panel = panel_rect.is_some_and(|(r, _)| {
+                        mouse.column >= r.x
+                            && mouse.column < r.right()
+                            && mouse.row >= r.y
+                            && mouse.row < r.bottom()
+                    });
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            let has_modal = chats[active].app.pending.is_some()
+                                || chats[active].app.picker.is_some()
+                                || chats[active].app.viewer.is_some();
+                            if !has_modal && in_panel {
+                                panel.scroll_lines(WHEEL_LINES);
+                            } else {
+                                chats[active].app.scroll_lines(WHEEL_LINES);
+                            }
                             Control::Stay
-                        } else {
-                            let size = terminal.size().map_err(io::Error::other)?;
-                            let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-                            let tab = (mouse.row == 0)
-                                .then(|| ui::tab_at(&app.tabs, app.active_tab, mouse.column))
-                                .flatten();
-                            let row = ui::panel_area(screen, &panel).and_then(|side| {
-                                panel::target_at(side, app, &panel, mouse.column, mouse.row)
-                            });
-                            match (tab, row) {
-                                (Some(ui::TabHit::Chat(i)), _)
-                                | (None, Some(panel::Target::Chat(i))) => Control::Select(i),
-                                (Some(ui::TabHit::New), _) => Control::New(None),
-                                (Some(ui::TabHit::Close), _) => {
-                                    // Closing a working chat stops its prompt, so ask first.
-                                    if app.busy {
-                                        chats[active].app.ask_close();
+                        }
+                        MouseEventKind::ScrollDown => {
+                            let has_modal = chats[active].app.pending.is_some()
+                                || chats[active].app.picker.is_some()
+                                || chats[active].app.viewer.is_some();
+                            if !has_modal && in_panel {
+                                panel.scroll_lines(-WHEEL_LINES);
+                            } else {
+                                chats[active].app.scroll_lines(-WHEEL_LINES);
+                            }
+                            Control::Stay
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) if panel.dragging => {
+                            panel.set_width(size.width.saturating_sub(mouse.column), size.width);
+                            Control::Stay
+                        }
+                        MouseEventKind::Up(MouseButton::Left) if panel.dragging => {
+                            panel.dragging = false;
+                            Control::Stay
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let has_modal = chats[active].app.pending.is_some()
+                                || chats[active].app.picker.is_some()
+                                || chats[active].app.viewer.is_some();
+                            if has_modal {
+                                Control::Stay
+                            } else if let Some((side, false)) = panel_rect
+                                && mouse.column == side.x
+                                && mouse.row >= side.y
+                            {
+                                // Left border of the docked side panel: begin drag-resize.
+                                panel.dragging = true;
+                                Control::Stay
+                            } else {
+                                let tab = (mouse.row == 0)
+                                    .then(|| {
+                                        ui::tab_at(
+                                            &chats[active].app.tabs,
+                                            chats[active].app.active_tab,
+                                            size.width,
+                                            mouse.column,
+                                        )
+                                    })
+                                    .flatten();
+                                let row = panel_rect.and_then(|(side, drawer)| {
+                                    panel::target_at(
+                                        side,
+                                        drawer,
+                                        &chats[active].app,
+                                        &panel,
+                                        mouse.column,
+                                        mouse.row,
+                                    )
+                                });
+                                let drawer_open = panel_rect.is_some_and(|(_, d)| d);
+                                match (tab, row) {
+                                    (Some(ui::TabHit::Chat(i)), _) => Control::Select(i),
+                                    (None, Some(panel::Target::Chat(i))) => {
+                                        if drawer_open {
+                                            panel.shown = false;
+                                        }
+                                        Control::Select(i)
+                                    }
+                                    (Some(ui::TabHit::Prev), _) => Control::Next(false),
+                                    (Some(ui::TabHit::Next), _) => Control::Next(true),
+                                    (Some(ui::TabHit::New), _) => Control::New(None),
+                                    (Some(ui::TabHit::Close), _) => {
+                                        // Closing a working chat stops its prompt, so ask first.
+                                        if chats[active].app.busy {
+                                            chats[active].app.ask_close();
+                                            Control::Stay
+                                        } else {
+                                            Control::Close
+                                        }
+                                    }
+                                    (None, Some(panel::Target::Saved(id))) => {
+                                        if drawer_open {
+                                            panel.shown = false;
+                                        }
+                                        Control::OpenSaved(id)
+                                    }
+                                    (None, None) => {
+                                        if drawer_open && !in_panel && mouse.row > 0 {
+                                            panel.shown = false;
+                                        } else if !in_panel {
+                                            chats[active]
+                                                .app
+                                                .click_transcript(mouse.column, mouse.row);
+                                        }
                                         Control::Stay
-                                    } else {
-                                        Control::Close
                                     }
                                 }
-                                (None, Some(panel::Target::Saved(id))) => Control::OpenSaved(id),
-                                (None, None) => Control::Stay,
                             }
                         }
+                        _ => Control::Stay,
                     }
-                    _ => Control::Stay,
-                },
+                }
                 Some(Ok(_)) => Control::Stay,
                 Some(Err(e)) => return Err(e),
                 None => {
@@ -1874,6 +2308,12 @@ where
                 }
                 Control::Stay
             }
+            _ = busy_tick.tick(), if chats[active].app.busy => Control::Stay,
+            _ = async {
+                if let Some(deadline) = toast_expiry {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+            }, if toast_expiry.is_some() => Control::Stay,
             _ = server_tick.tick(), if server_every.is_some() && !panel.shown => {
                 let chat = &chats[active];
                 check_server(chat.host.clone(), &chat.app.status.model, &asking_server, &panel_tx);
@@ -1921,7 +2361,7 @@ where
                         show_next(&mut chat.app, &mut chat.asks, &chat.always);
                     }
                     _ => {
-                        let _ = ask.reply.send(false);
+                        let _ = ask.reply.send(ApprovalOutcome::Deny(None));
                     }
                 }
                 Control::Stay
@@ -1932,7 +2372,10 @@ where
             Control::Quit => break,
             Control::NewWorktree(name) => open_worktree_chat(&mut chats[active], name, &inbox),
             Control::New(name) => {
-                if let Some(new) = open_chat(&mut chats[active], name, &inbox, &mut next_id) {
+                if let Some(mut new) = open_chat(&mut chats[active], name, &inbox, &mut next_id) {
+                    if let Some(path) = &history_path {
+                        new.app.load_history(history::load(path));
+                    }
                     chats.push(new);
                     active = chats.len() - 1;
                     panel.recent_stale = true;
@@ -1965,13 +2408,63 @@ where
             }
             Control::TogglePanel => {
                 panel.shown = !panel.shown;
+                panel.scroll = 0;
+                panel.dragging = false;
                 panel.recent_stale = panel.shown;
+            }
+            Control::ResizePanel(resize) => {
                 let width = terminal.size().map_err(io::Error::other)?.width;
-                if panel.shown && width < panel::MIN_WINDOW {
-                    chats[active].app.entries.push(Entry::Notice(format!(
-                        "the panel shows in windows at least {} columns wide (this one is {width})",
-                        panel::MIN_WINDOW
-                    )));
+                if !panel.shown {
+                    panel.shown = true;
+                    panel.recent_stale = true;
+                }
+                match resize {
+                    app::PanelResize::Delta(delta) => panel.nudge_width(delta, width),
+                    app::PanelResize::Set(target) => panel.set_width(target, width),
+                }
+                chats[active].app.toast(
+                    ToastKind::Info,
+                    format!("panel width: {} cols", panel.width),
+                );
+            }
+            Control::Copy { text, label } => match &clipboard {
+                Some(cb) => {
+                    let cb = cb.clone();
+                    let res = tokio::task::spawn_blocking(move || cb.copy(&text))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("clipboard task failed: {e}")));
+                    match res {
+                        Ok(()) => chats[active].app.toast(ToastKind::Info, label),
+                        Err(e) => chats[active].app.toast(ToastKind::Warn, e),
+                    }
+                }
+                None => chats[active]
+                    .app
+                    .toast(ToastKind::Warn, "clipboard isn't available here"),
+            },
+            Control::OpenEditor => {
+                if !live_terminal {
+                    chats[active]
+                        .app
+                        .toast(ToastKind::Warn, "external editor isn't available here");
+                } else {
+                    let initial = chats[active].app.input.clone();
+                    input.suspend();
+                    suspend_for_editor();
+                    let result = tokio::task::spawn_blocking(move || edit_in_editor(&initial))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("editor task failed: {e}")));
+                    resume_from_editor();
+                    let _ = terminal.clear();
+                    input.resume();
+                    match result {
+                        Ok(Some(edited)) => {
+                            chats[active].app.set_input(edited);
+                            chats[active].app.update_completion();
+                        }
+                        Ok(None) => {}
+                        Err(e) => chats[active].app.toast(ToastKind::Warn, e),
+                    }
                 }
             }
             Control::Select(i) if i < chats.len() => active = i,
@@ -1988,8 +2481,7 @@ where
                 if chats.len() == 1 {
                     chats[0]
                         .app
-                        .entries
-                        .push(Entry::Notice("this is the only chat; /quit exits".into()));
+                        .toast(ToastKind::Info, "this is the only chat; /quit exits");
                 } else {
                     stopped.push(chats.remove(active).stop());
                     active = active.min(chats.len() - 1);
@@ -2013,7 +2505,13 @@ where
 }
 
 /// Answers the approval on screen.
-fn answer(asks: &mut VecDeque<Ask>, always: &Remembered, allow: bool, remember: bool) {
+fn answer(
+    asks: &mut VecDeque<Ask>,
+    always: &Remembered,
+    allow: bool,
+    remember: bool,
+    feedback: Option<String>,
+) {
     let Some(ask) = asks.pop_front() else {
         return;
     };
@@ -2026,7 +2524,12 @@ fn answer(asks: &mut VecDeque<Ask>, always: &Remembered, allow: bool, remember: 
             .unwrap_or_else(PoisonError::into_inner)
             .insert(scope.clone());
     }
-    let _ = ask.reply.send(allow);
+    let outcome = if allow {
+        ApprovalOutcome::Allow
+    } else {
+        ApprovalOutcome::Deny(feedback)
+    };
+    let _ = ask.reply.send(outcome);
 }
 
 /// Puts the next waiting approval on screen, answering the ones an "always" already covers.
@@ -2042,12 +2545,12 @@ fn show_next(app: &mut App, asks: &mut VecDeque<Ask>, always: &Remembered) {
             break;
         }
         if let Some(ask) = asks.pop_front() {
-            let _ = ask.reply.send(true);
+            let _ = ask.reply.send(ApprovalOutcome::Allow);
         }
     }
-    app.pending = asks.front().map(|ask| app::Pending {
-        request: ask.request.clone(),
-    });
+    app.pending = asks
+        .front()
+        .map(|ask| app::Pending::new(ask.request.clone()));
 }
 
 #[cfg(test)]
@@ -2068,6 +2571,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn splits_editor_command_words() {
+        assert_eq!(split_command_words("code --wait"), ["code", "--wait"]);
+        assert_eq!(
+            split_command_words(r#""/Applications/My Editor" -w 'a b'"#),
+            ["/Applications/My Editor", "-w", "a b"]
+        );
+        assert!(split_command_words("   ").is_empty());
+    }
+
     #[tokio::test]
     async fn always_covers_the_scope_for_the_rest_of_the_session() {
         let (approver, mut inbox) = approvals();
@@ -2081,7 +2594,7 @@ mod tests {
         }
         show_next(&mut app, &mut asks, &inbox.always);
         assert!(app.pending.is_some());
-        answer(&mut asks, &inbox.always, true, true);
+        answer(&mut asks, &inbox.always, true, true, None);
         show_next(&mut app, &mut asks, &inbox.always);
         // The second ask had the same scope, so only the unscoped one is left on screen.
         assert_eq!(asks.len(), 1);
@@ -2091,7 +2604,7 @@ mod tests {
                 .is_some_and(|p| p.request.scope.is_none())
         );
         assert!(first.await && second.await);
-        answer(&mut asks, &inbox.always, false, false);
+        answer(&mut asks, &inbox.always, false, false, None);
         assert!(!other.await);
         // Remembered from now on, without asking.
         assert!(approver.approve(request(Some("cargo test"))).await);

@@ -3574,11 +3574,14 @@ dependencies = [
 name = "smith-tui"
 version = "0.9.5"
 dependencies = [
+ "base64 0.23.1",
  "crossterm",
  "futures-util",
+ "libc",
  "pulldown-cmark",
  "ratatui",
  "serde_json",
+ "similar",
  "smith-config",
  "smith-core",
  "smith-policy",

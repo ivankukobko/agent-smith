@@ -9,23 +9,28 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
 ratatui.workspace = true
 smith-config.workspace = true
 pulldown-cmark.workspace = true
 serde_json.workspace = true
+similar.workspace = true
 sysinfo.workspace = true
 smith-core.workspace = true
 smith-providers.workspace = true
 smith-tools.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
 tokio-util.workspace = true
 unicode-width.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 smith-policy.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

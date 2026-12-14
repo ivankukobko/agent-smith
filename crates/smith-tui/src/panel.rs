@@ -8,16 +8,21 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 use smith_core::SessionInfo;
 
 use crate::app::{App, Status};
+use crate::appearance::Palette;
 use crate::ui::{printable, short_count, truncate};
 
-/// Columns the panel takes.
+/// Default columns the side panel takes.
 pub const WIDTH: u16 = 34;
-/// The panel only shows in windows at least this wide.
+/// Minimum columns the side panel can be resized down to.
+pub const MIN_WIDTH: u16 = 24;
+/// Maximum columns the side panel can be resized up to.
+pub const MAX_WIDTH: u16 = 60;
+/// Windows narrower than this show the side panel as a slide-over drawer instead of docking it.
 pub const MIN_WINDOW: u16 = 100;
 /// Samples kept for the history graphs.
 const HISTORY: usize = 20;
@@ -65,9 +70,15 @@ pub struct Gpu {
 }
 
 /// What the panel shows, shared by all chats.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Panel {
     pub shown: bool,
+    /// Current docked/drawer width in columns (resizable by dragging its left border or `Alt+[` / `Alt+]`).
+    pub width: u16,
+    /// First visible row inside the panel when its contents exceed the window height.
+    pub scroll: usize,
+    /// Whether the user is currently dragging the panel's left border to resize it.
+    pub dragging: bool,
     pub machine: Option<Machine>,
     cpu: VecDeque<u32>,
     gpu: VecDeque<u32>,
@@ -79,6 +90,25 @@ pub struct Panel {
     pub recent_stale: bool,
     /// The saved conversations open in a chat (left out of `recent`).
     pub open: Vec<String>,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            shown: false,
+            width: WIDTH,
+            scroll: 0,
+            dragging: false,
+            machine: None,
+            cpu: VecDeque::new(),
+            gpu: VecDeque::new(),
+            server: None,
+            server_for: String::new(),
+            recent: Vec::new(),
+            recent_stale: false,
+            open: Vec::new(),
+        }
+    }
 }
 
 /// What a click on a panel line does.
@@ -114,6 +144,29 @@ impl Panel {
             push(&mut self.gpu, gpu.busy_percent.min(100));
         }
         self.machine = Some(machine);
+    }
+
+    /// Sets the panel's width, clamped to `[MIN_WIDTH, MAX_WIDTH]` and leaving room for the main chat.
+    pub fn set_width(&mut self, desired: u16, screen_width: u16) {
+        let max = MAX_WIDTH.min(screen_width.saturating_sub(40).max(MIN_WIDTH));
+        self.width = desired.clamp(MIN_WIDTH, max);
+    }
+
+    /// Widens (positive) or narrows (negative) the panel by `delta` columns.
+    pub fn nudge_width(&mut self, delta: i16, screen_width: u16) {
+        let next = i32::from(self.width) + i32::from(delta);
+        let desired = u16::try_from(next.clamp(0, i32::from(u16::MAX))).unwrap_or(MIN_WIDTH);
+        self.set_width(desired, screen_width);
+    }
+
+    /// Scrolls the panel up (positive) or down (negative) by `lines`.
+    pub fn scroll_lines(&mut self, lines: isize) {
+        let n = lines.unsigned_abs();
+        if lines > 0 {
+            self.scroll = self.scroll.saturating_sub(n);
+        } else {
+            self.scroll = self.scroll.saturating_add(n);
+        }
     }
 }
 
@@ -335,10 +388,10 @@ fn graph(values: &VecDeque<u32>) -> String {
         .collect()
 }
 
-fn level_style(percent: u64) -> Style {
+fn level_style(percent: u64, palette: Palette) -> Style {
     match percent {
-        85.. => Style::new().fg(Color::Red),
-        60.. => Style::new().fg(Color::Yellow),
+        85.. => Style::new().fg(palette.err),
+        60.. => Style::new().fg(palette.warn),
         _ => Style::new(),
     }
 }
@@ -360,15 +413,11 @@ pub fn lines(
     height: usize,
     now: u64,
 ) -> (Vec<Line<'static>>, Vec<Option<Target>>) {
+    let palette = Palette::from(app.appearance);
     let status: &Status = &app.status;
     let busy = app.busy;
-    let heading = |text: &str| {
-        Line::from(Span::styled(
-            text.to_owned(),
-            Style::new().fg(Color::Cyan).bold(),
-        ))
-    };
-    let dim = Style::new().fg(Color::DarkGray);
+    let heading = |text: &str| Line::from(Span::styled(text.to_owned(), palette.accent().bold()));
+    let dim = palette.dim();
     let row = |label: &str, value: String, style: Style| {
         Line::from(vec![
             Span::styled(format!("{label:<8}"), dim),
@@ -417,7 +466,7 @@ pub fn lines(
                 out.push(row(
                     "context",
                     format!("{} / {}  {percent}%", short_count(used), short_count(w)),
-                    level_style(percent),
+                    level_style(percent, palette),
                 ));
                 None
             }
@@ -436,7 +485,7 @@ pub fn lines(
                 short_count(set),
                 short_count(real)
             )),
-            Style::new().fg(Color::Yellow),
+            Style::new().fg(palette.warn),
         )));
     }
 
@@ -448,7 +497,7 @@ pub fn lines(
                 .split_once("://")
                 .map_or(server.url.as_str(), |(_, r)| r);
             out.push(Line::from(vec![
-                Span::styled(server.kind.clone(), Style::new().fg(Color::Cyan).bold()),
+                Span::styled(server.kind.clone(), palette.accent().bold()),
                 Span::styled(format!("  {}", fit(url)), dim),
             ]));
             if server.models.is_empty() {
@@ -498,7 +547,7 @@ pub fn lines(
             out.push(heading("Local server"));
             out.push(Line::from(Span::styled(
                 fit(e),
-                Style::new().fg(Color::Red),
+                Style::new().fg(palette.err),
             )));
         }
         _ => {}
@@ -512,14 +561,14 @@ pub fn lines(
             let cpu = m.cpu_percent.round().max(0.0) as u64;
             out.push(Line::from(vec![
                 Span::styled(format!("{:<8}", "CPU"), dim),
-                Span::styled(format!("{cpu:>3}%  "), level_style(cpu)),
-                Span::styled(graph(&panel.cpu), Style::new().fg(Color::Green)),
+                Span::styled(format!("{cpu:>3}%  "), level_style(cpu, palette)),
+                Span::styled(graph(&panel.cpu), Style::new().fg(palette.ok)),
             ]));
             if let Some(gpu) = &m.gpu {
                 let busy = u64::from(gpu.busy_percent);
                 out.push(Line::from(vec![
                     Span::styled(format!("{:<8}", "GPU"), dim),
-                    Span::styled(format!("{busy:>3}%  "), level_style(busy)),
+                    Span::styled(format!("{busy:>3}%  "), level_style(busy, palette)),
                     Span::styled(graph(&panel.gpu), Style::new().fg(Color::Magenta)),
                 ]));
             }
@@ -535,7 +584,7 @@ pub fn lines(
                         gib(m.memory_used),
                         gib(m.memory_total)
                     ),
-                    level_style(percent),
+                    level_style(percent, palette),
                 ));
             }
             if let Some(gpu) = &m.gpu
@@ -554,9 +603,9 @@ pub fn lines(
     // The to-do list first, when there is one: what the agent is doing. Then the chats, to switch to; saved
     // conversations fill what room is left.
     let mut top: Vec<(Line<'static>, Option<Target>)> =
-        goal_lines(app.goal.as_ref(), width, heading)
+        goal_lines(app.goal.as_ref(), width, palette, heading)
             .into_iter()
-            .chain(todo_lines(&app.todos, width, heading))
+            .chain(todo_lines(&app.todos, width, palette, heading))
             .map(|line| (line, None))
             .collect();
     top.push((heading("Chats"), None));
@@ -569,7 +618,7 @@ pub fn lines(
             ""
         };
         let style = if i == app.active_tab {
-            Style::new().fg(Color::Cyan).bold()
+            palette.accent().bold()
         } else {
             Style::new()
         };
@@ -624,6 +673,7 @@ pub fn lines(
 fn goal_lines(
     goal: Option<&crate::app::GoalView>,
     width: usize,
+    palette: Palette,
     heading: impl Fn(&str) -> Line<'static>,
 ) -> Vec<Line<'static>> {
     let Some(goal) = goal else {
@@ -643,11 +693,11 @@ fn goal_lines(
         }));
     }
     let style = match goal.state {
-        smith_core::GoalState::Met => Style::new().fg(Color::Green),
+        smith_core::GoalState::Met => Style::new().fg(palette.ok),
         smith_core::GoalState::Blocked { .. } | smith_core::GoalState::Stopped { .. } => {
-            Style::new().fg(Color::Yellow)
+            Style::new().fg(palette.warn)
         }
-        _ => Style::new().fg(Color::DarkGray),
+        _ => palette.dim(),
     };
     let state = if goal.active || !matches!(goal.state, smith_core::GoalState::NotYet { .. }) {
         crate::app::goal_state(&goal.state)
@@ -688,6 +738,7 @@ const TODO_ROWS: usize = 10;
 fn todo_lines(
     todos: &[smith_core::Todo],
     width: usize,
+    palette: Palette,
     heading: impl Fn(&str) -> Line<'static>,
 ) -> Vec<Line<'static>> {
     use smith_core::TodoStatus;
@@ -700,8 +751,8 @@ fn todo_lines(
     ))];
     let item = |t: &smith_core::Todo| {
         let (mark, style) = match t.status {
-            TodoStatus::Completed => ("✓ ", Style::new().fg(Color::DarkGray)),
-            TodoStatus::InProgress => ("▶ ", Style::new().fg(Color::Yellow).bold()),
+            TodoStatus::Completed => ("✓ ", palette.dim()),
+            TodoStatus::InProgress => ("▶ ", Style::new().fg(palette.warn).bold()),
             TodoStatus::Pending => ("○ ", Style::new()),
         };
         let text = truncate(&printable(&t.content), width.saturating_sub(2));
@@ -719,7 +770,7 @@ fn todo_lines(
     if leading_done > 0 {
         out.push(Line::from(Span::styled(
             format!("✓ {leading_done} done"),
-            Style::new().fg(Color::DarkGray),
+            palette.dim(),
         )));
     }
     let rest = &todos[leading_done..];
@@ -733,25 +784,41 @@ fn todo_lines(
     if shown < rest.len() {
         out.push(Line::from(Span::styled(
             format!("… {} more", rest.len() - shown),
-            Style::new().fg(Color::DarkGray),
+            palette.dim(),
         )));
     }
     out.push(Line::default());
     out
 }
 
-/// Where the panel's text goes in `area`: right of its rule, with a space.
-pub fn inner(area: Rect) -> Rect {
-    Rect {
-        x: area.x + 2,
-        width: area.width.saturating_sub(2),
-        ..area
+/// Where the panel's text goes in `area`: right of its rule when docked, or inside its box as a drawer.
+pub fn inner_for(area: Rect, drawer: bool) -> Rect {
+    if drawer {
+        Rect {
+            x: area.x + 2,
+            y: area.y + 1,
+            width: area.width.saturating_sub(3),
+            height: area.height.saturating_sub(2),
+        }
+    } else {
+        Rect {
+            x: area.x + 2,
+            width: area.width.saturating_sub(2),
+            ..area
+        }
     }
 }
 
 /// What a click at `column`, `row` does, when the panel is drawn in `area`.
-pub fn target_at(area: Rect, app: &App, panel: &Panel, column: u16, row: u16) -> Option<Target> {
-    let inner = inner(area);
+pub fn target_at(
+    area: Rect,
+    drawer: bool,
+    app: &App,
+    panel: &Panel,
+    column: u16,
+    row: u16,
+) -> Option<Target> {
+    let inner = inner_for(area, drawer);
     if column < inner.x
         || column >= inner.x + inner.width
         || row < inner.y
@@ -766,26 +833,51 @@ pub fn target_at(area: Rect, app: &App, panel: &Panel, column: u16, row: u16) ->
         usize::from(inner.height),
         smith_core::unix_now(),
     );
-    targets.get(usize::from(row - inner.y)).cloned().flatten()
+    let max_scroll = targets.len().saturating_sub(usize::from(inner.height));
+    let scroll = panel.scroll.min(max_scroll);
+    targets
+        .get(scroll + usize::from(row - inner.y))
+        .cloned()
+        .flatten()
 }
 
-/// Draws the panel in `area`, with a rule on its left.
-pub fn draw(frame: &mut Frame, area: Rect, app: &App, panel: &Panel) {
-    let block = Block::new()
-        .borders(Borders::LEFT)
-        .border_style(Style::new().fg(Color::DarkGray));
-    frame.render_widget(block, area);
-    let inner = inner(area);
+/// Draws the panel in `area`: with a resizable left rule when docked, or as a floating drawer on narrow windows.
+pub fn draw(frame: &mut Frame, area: Rect, app: &App, panel: &mut Panel, drawer: bool) {
+    let palette = Palette::from(app.appearance);
+    let inner = inner_for(area, drawer);
     let width = usize::from(inner.width).max(1);
-    let (lines, _) = lines(
-        app,
-        panel,
-        width,
-        usize::from(inner.height),
-        smith_core::unix_now(),
-    );
-    let lines: Vec<Line<'static>> = lines
+    let height = usize::from(inner.height);
+    let (all_lines, _) = lines(app, panel, width, height, smith_core::unix_now());
+    let max_scroll = all_lines.len().saturating_sub(height);
+    panel.scroll = panel.scroll.min(max_scroll);
+    let border_style = if panel.dragging || drawer {
+        palette.accent()
+    } else {
+        palette.dim()
+    };
+    if drawer {
+        frame.render_widget(Clear, area);
+        let hint = if max_scroll > 0 {
+            " wheel scroll · F2 / Esc closes "
+        } else {
+            " F2 / Esc closes "
+        };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" Panel ")
+            .title_bottom(Line::from(hint).style(palette.dim()))
+            .border_style(border_style);
+        frame.render_widget(block, area);
+    } else {
+        let block = Block::new()
+            .borders(Borders::LEFT)
+            .border_style(border_style);
+        frame.render_widget(block, area);
+    }
+    let visible: Vec<Line<'static>> = all_lines
         .into_iter()
+        .skip(panel.scroll)
+        .take(height)
         .map(|l| {
             // Lines are built to fit; cut any that don't rather than wrap them.
             if l.width() <= width {
@@ -796,7 +888,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, panel: &Panel) {
             }
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(visible), inner);
 }
 
 #[cfg(test)]

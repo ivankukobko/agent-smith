@@ -78,10 +78,15 @@ pub enum ToolError {
 
 pub type ToolResult = Result<String, ToolError>;
 
+/// Live output chunk sink for long-running tools (such as `shell`).
+pub type OutputSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 tokio::task_local! {
     /// The id of the tool call running in this task, set by the session around [`Tool::call`]. Lets a tool tie
     /// what it shows the user (an editor terminal) to the call.
     pub static CALL_ID: String;
+    /// Optional live output sink set by the session around [`Tool::call`].
+    pub static OUTPUT_SINK: OutputSink;
 }
 
 /// What a tool call does, for frontends (ACP maps it to its tool kinds). Finer-grained than the policy's

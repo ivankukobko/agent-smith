@@ -611,8 +611,19 @@ async fn run(
     // Kills the whole group if this future is dropped (session timeout, cancellation).
     let mut group = Group(child.id());
     let capture = Arc::new(Mutex::new(Capture::default()));
-    let mut stdout_reader = ReaderGuard(child.stdout.take().map(|s| reader(s, capture.clone())));
-    let mut stderr_reader = ReaderGuard(child.stderr.take().map(|s| reader(s, capture.clone())));
+    let live = crate::OUTPUT_SINK.try_with(Arc::clone).ok();
+    let mut stdout_reader = ReaderGuard(
+        child
+            .stdout
+            .take()
+            .map(|s| reader(s, capture.clone(), live.clone())),
+    );
+    let mut stderr_reader = ReaderGuard(
+        child
+            .stderr
+            .take()
+            .map(|s| reader(s, capture.clone(), live)),
+    );
 
     let status = tokio::time::timeout(timeout, child.wait()).await;
     // Background processes it started go too, so they can't outlive the call or hold the pipes open.
@@ -651,13 +662,19 @@ async fn run(
 fn reader(
     mut stream: impl AsyncRead + Unpin + Send + 'static,
     capture: Arc<Mutex<Capture>>,
+    live: Option<crate::OutputSink>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             match stream.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => lock(&capture).push(&buf[..n]),
+                Ok(n) => {
+                    lock(&capture).push(&buf[..n]);
+                    if let Some(sink) = &live {
+                        sink(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                }
             }
         }
     })

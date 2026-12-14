@@ -5,9 +5,12 @@ use smith_core::{AgentEvent, ApprovalRequest, Speed, StopReason, TurnReport};
 
 use smith_config::ApprovalMode;
 
+use crate::appearance::Appearance;
+use crate::clipboard;
 use crate::complete::{self, Completion};
 use crate::picker::{Choice, Picked, Picker};
-use crate::viewer::Viewer;
+use crate::toast::{self, Toast, ToastKind};
+use crate::viewer::{Viewer, ViewerAction};
 
 /// How the agent works: plan first (read-only, ends with a plan), or one of the approval modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +98,56 @@ pub enum PickerKind {
     CloseChat,
     /// Confirming the deletion of the saved conversation in `delete_target`.
     DeleteSession,
+    /// Reverse search through prompt history (`Ctrl+R`).
+    History,
+    /// Fuzzy command palette (`Ctrl+P`).
+    Palette,
+}
+
+/// An item in the `Ctrl+P` command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaletteAction {
+    Command(String),
+    FillCommand(String),
+    Mode(Mode),
+    ToggleReasoning,
+    SearchTranscript,
+    SearchHistory,
+    OpenEditor,
+    OpenLastTool,
+    TogglePanel,
+    NewChat,
+}
+
+/// Incremental search state over the transcript (`Ctrl+F`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscriptSearch {
+    /// Whether the search bar currently captures keystrokes.
+    pub active: bool,
+    /// Case-insensitive search query.
+    pub query: String,
+    /// Matching row indices in the rendered transcript.
+    pub match_rows: Vec<usize>,
+    /// Focused index into [`Self::match_rows`].
+    pub current: usize,
+    /// Pending scroll jump applied on the next draw.
+    pub(crate) jump: bool,
+}
+
+/// What a click on a transcript row activates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TranscriptTarget {
+    /// Open the tool call at this index in `App::entries`.
+    Tool(usize),
+    /// Expand or collapse the reasoning block at this index in `App::entries`.
+    Reasoning(usize),
+}
+
+/// How `/panel` or `Alt+[`/`Alt+]` changes the side panel's width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelResize {
+    Delta(i16),
+    Set(u16),
 }
 
 /// Lines of a tool's output shown under it.
@@ -137,10 +190,11 @@ pub enum Action {
     Quit,
     Undo,
     Clear,
-    /// The answer to the open approval: allow, and allow for the rest of the session.
+    /// The answer to the open approval: allow, allow for the rest of the session, and optional denial feedback.
     Answer {
         allow: bool,
         always: bool,
+        feedback: Option<String>,
     },
     /// Open the model picker.
     Models,
@@ -195,6 +249,15 @@ pub enum Action {
     CloseChat,
     /// Show or hide the side panel.
     TogglePanel,
+    /// Resize the side panel.
+    ResizePanel(PanelResize),
+    /// Copy `text` to the clipboard via OSC 52, showing `label` in a toast.
+    Copy {
+        text: String,
+        label: String,
+    },
+    /// Edit the current prompt in `$VISUAL` / `$EDITOR`.
+    OpenEditor,
 }
 
 /// What `/worktree` asks of the chat it's typed in.
@@ -212,6 +275,20 @@ pub enum WorktreeCommand {
 #[derive(Debug, Clone)]
 pub struct Pending {
     pub request: ApprovalRequest,
+    /// Whether `[f]` was pressed to type inline denial feedback.
+    pub feedback_open: bool,
+    /// Inline denial reason typed by the user.
+    pub feedback: String,
+}
+
+impl Pending {
+    pub fn new(request: ApprovalRequest) -> Self {
+        Self {
+            request,
+            feedback_open: false,
+            feedback: String::new(),
+        }
+    }
 }
 
 /// What the status line shows.
@@ -290,7 +367,28 @@ pub struct App {
     pub cursor: usize,
     /// A prompt is running.
     pub busy: bool,
+    /// When the current prompt, shell command, compaction or reload started, for the spinner and timer.
+    pub busy_since: Option<std::time::Instant>,
     pub status: Status,
+    /// Ephemeral UI feedback floating over the transcript.
+    pub toasts: std::collections::VecDeque<Toast>,
+    /// Terminal color capabilities (`NO_COLOR`, light vs. dark background).
+    pub appearance: Appearance,
+    /// Whether thinking/reasoning blocks are expanded by default (`Ctrl+T` toggles).
+    pub show_reasoning: bool,
+    /// Per-entry reasoning expand/collapse overrides toggled by clicking a block.
+    reasoning_overrides: std::collections::HashSet<usize>,
+    /// Last drawn transcript area and clickable targets per visible row.
+    pub(crate) transcript_area: ratatui::layout::Rect,
+    pub(crate) row_targets: Vec<Option<TranscriptTarget>>,
+    /// Cached rendered lines per transcript entry, keyed by entry hash and width.
+    pub(crate) render_cache: crate::ui::RenderCache,
+    /// Full prompt texts behind the open `Ctrl+R` history picker.
+    history_choices: Vec<String>,
+    /// Actions behind the open `Ctrl+P` command palette.
+    palette_actions: Vec<PaletteAction>,
+    /// Incremental search bar over the transcript (`Ctrl+F`).
+    pub search: TranscriptSearch,
     pub pending: Option<Pending>,
     /// The model picker, when open.
     pub picker: Option<Picker>,
@@ -309,6 +407,10 @@ pub struct App {
     pub todos: Vec<smith_core::Todo>,
     /// Tells you when prompts finish or approvals wait (the app sets it; tests leave it unset).
     pub notifier: Option<crate::notify::Notifier>,
+    /// Copies text to the terminal clipboard via OSC 52 (the app sets it; tests can inject a mock).
+    pub clipboard: Option<crate::clipboard::Clipboard>,
+    /// File storing persistent prompt history (JSONL, mode 0600 on Unix); `None` keeps history in memory only.
+    pub history_path: Option<std::path::PathBuf>,
     /// Custom slash commands (from `.agent-smith/commands` and the user's), as last read.
     pub custom: Vec<smith_core::CustomCommand>,
     /// The problems last reported about custom command files, so each shows once.
@@ -347,16 +449,18 @@ pub const HELP: &str = "\
 
 | Key | What it does |
 |---|---|
-| Enter | send (while a prompt runs, queues the next one) |
-| Alt+Enter | add a line |
+| Enter / Alt+Enter | send (queues while busy) / add a line |
 | Shift+Tab | switch mode: ask → auto-edit → auto → plan |
-| Up / Down | recall earlier prompts |
+| Up/Down, Ctrl+R, Ctrl+G | multiline cursor or history, search history, open `$EDITOR` |
+| Ctrl+←/→, Alt+B/F, Ctrl+W, Ctrl+U/K | word jump/delete, kill to line start/end (`Ctrl+A`/`E` line ends) |
 | PageUp / PageDown, Shift+↑/↓, wheel | scroll (select text with Option- or Shift-drag) |
-| Ctrl+O | open the latest tool call in full |
-| F2 or `/panel` | show or hide the side panel |
+| Ctrl+P / Ctrl+F | command palette / search transcript |
+| Ctrl+O / click tool | open tool call (`/` search, `s` split diff, `c` copy) |
+| Ctrl+T / click thinking | expand or collapse thinking blocks |
+| Alt+↑ / Alt+X | edit or drop queued prompts while one runs |
+| F2 or `/panel` | toggle side panel (`Alt+[`/`]` or drag border to resize) |
+| Ctrl+N, Alt+1…9, Alt+←/→ | open or switch chats (or click a tab) |
 | Ctrl+C | cancel a prompt; when idle, clear the input, then quit |
-| Ctrl+N | open another chat on this workspace |
-| Alt+1…9, Alt+←/→, or a click on a tab | switch chats |
 
 # Typing
 
@@ -372,6 +476,7 @@ pub const HELP: &str = "\
 | `/model [provider/name]` | pick a model, or switch to one by name |
 | `/effort` | set how hard the model thinks |
 | `/diff` | show the workspace's changes |
+| `/copy [code\\|all]` | copy the last reply, last code block, or whole chat to clipboard |
 | `/undo` | revert the files changed by the last prompt |
 | `/rewind` | go back to before an earlier prompt |
 | `/goal <goal> [--until \"<command>\"]` | keep working until the goal is met |
@@ -381,6 +486,7 @@ pub const HELP: &str = "\
 | `/resume` | pick up a saved conversation |
 | `/worktree new [name]` | open a chat in its own git worktree |
 | `/chat` | list the chats; `/chat close` closes one |
+| `/panel [width]` | show, hide, or resize the side panel |
 | `/help` | this page |
 | `/quit` | quit |
 ";
@@ -397,7 +503,10 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
-        let overlay = self.viewer.is_some() || self.pending.is_some() || self.picker.is_some();
+        let overlay = self.viewer.is_some()
+            || self.pending.is_some()
+            || self.picker.is_some()
+            || self.search.active;
         if !overlay && let Some(done) = self.complete_key(key) {
             return done;
         }
@@ -544,7 +653,13 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('n') if ctrl => return Action::NewChat(None),
+            KeyCode::Char('n')
+                if ctrl
+                    && !self.search.active
+                    && !self.picker.as_ref().is_some_and(|p| p.filtering) =>
+            {
+                return Action::NewChat(None);
+            }
             KeyCode::Char(c @ '1'..='9') if alt => {
                 return Action::SelectChat(c as usize - '1' as usize);
             }
@@ -553,23 +668,61 @@ impl App {
             _ => {}
         }
         if let Some(viewer) = &mut self.viewer {
-            if !viewer.handle_key(key) {
-                self.viewer = None;
+            match viewer.handle_key(key) {
+                ViewerAction::Stay => {}
+                ViewerAction::Close => self.viewer = None,
+                ViewerAction::Copy => {
+                    let text = viewer.plain_text();
+                    let lines = text.lines().count();
+                    let unit = if lines == 1 { "line" } else { "lines" };
+                    let label = format!("copied to clipboard ({lines} {unit})");
+                    return Action::Copy { text, label };
+                }
             }
             return Action::None;
         }
-        if let Some(pending) = &self.pending {
+        if let Some(pending) = &mut self.pending {
+            if pending.feedback_open {
+                match key.code {
+                    KeyCode::Esc => {
+                        pending.feedback_open = false;
+                        pending.feedback.clear();
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        pending.feedback_open = false;
+                        pending.feedback.clear();
+                    }
+                    KeyCode::Enter => {
+                        let text = pending.feedback.trim().to_owned();
+                        let fb = (!text.is_empty()).then_some(text);
+                        return self.answer(false, false, fb);
+                    }
+                    KeyCode::Char('u') if ctrl => pending.feedback.clear(),
+                    KeyCode::Backspace => {
+                        pending.feedback.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                        pending.feedback.push(c);
+                    }
+                    _ => {}
+                }
+                return Action::None;
+            }
             if key.code == KeyCode::Char('v')
                 && let Some(diff) = &pending.request.preview
             {
                 self.viewer = Some(Viewer::new(pending.request.title.clone()).diff(diff));
                 return Action::None;
             }
+            if key.code == KeyCode::Char('f') && !ctrl && !alt {
+                pending.feedback_open = true;
+                return Action::None;
+            }
             return match key.code {
-                KeyCode::Char('y') | KeyCode::Enter => self.answer(true, false),
-                KeyCode::Char('a') if self.always_offered() => self.answer(true, true),
-                KeyCode::Char('n') | KeyCode::Esc => self.answer(false, false),
-                KeyCode::Char('c') if ctrl => self.answer(false, false),
+                KeyCode::Char('y') | KeyCode::Enter => self.answer(true, false, None),
+                KeyCode::Char('a') if self.always_offered() => self.answer(true, true, None),
+                KeyCode::Char('n') | KeyCode::Esc => self.answer(false, false, None),
+                KeyCode::Char('c') if ctrl => self.answer(false, false, None),
                 _ => Action::None,
             };
         }
@@ -656,9 +809,56 @@ impl App {
                                 self.start_prompt(PLAN_GO.to_owned()),
                             )
                         }
+                        PickerKind::History => {
+                            if let Some(prompt) = self.history_choices.get(index).cloned() {
+                                self.history_pos = None;
+                                self.set_input(prompt);
+                            }
+                            Action::None
+                        }
+                        PickerKind::Palette => {
+                            let Some(item) = self.palette_actions.get(index).cloned() else {
+                                return Action::None;
+                            };
+                            self.run_palette_action(item)
+                        }
                     }
                 }
             };
+        }
+        if self.search.active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search = TranscriptSearch::default();
+                }
+                KeyCode::Char('c') if ctrl => {
+                    self.search = TranscriptSearch::default();
+                }
+                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    self.step_search(false);
+                }
+                KeyCode::Enter | KeyCode::Down => self.step_search(true),
+                KeyCode::Char('n') if ctrl => self.step_search(true),
+                KeyCode::Up => self.step_search(false),
+                KeyCode::Char('p') if ctrl => self.step_search(false),
+                KeyCode::Char('u') if ctrl => {
+                    self.search.query.clear();
+                    self.search.match_rows.clear();
+                    self.search.current = 0;
+                }
+                KeyCode::Backspace => {
+                    self.search.query.pop();
+                    self.search.current = 0;
+                    self.search.jump = !self.search.query.is_empty();
+                }
+                KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                    self.search.query.push(c);
+                    self.search.current = 0;
+                    self.search.jump = true;
+                }
+                _ => {}
+            }
+            return Action::None;
         }
         match key.code {
             KeyCode::Char('c') if ctrl => {
@@ -675,6 +875,8 @@ impl App {
             KeyCode::Char('d') if ctrl && self.input.is_empty() && !self.busy => Action::Quit,
             KeyCode::BackTab => self.change_mode(self.status.mode.next()),
             KeyCode::F(2) => Action::TogglePanel,
+            KeyCode::Char('[') if alt => Action::ResizePanel(PanelResize::Delta(-4)),
+            KeyCode::Char(']') if alt => Action::ResizePanel(PanelResize::Delta(4)),
             KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.scroll_lines(1);
                 Action::None
@@ -687,16 +889,85 @@ impl App {
                 self.open_last_tool();
                 Action::None
             }
+            KeyCode::Char('p') if ctrl => {
+                self.open_palette();
+                Action::None
+            }
+            KeyCode::Char('f') if ctrl => {
+                self.search.active = true;
+                self.search.jump = !self.search.query.is_empty();
+                Action::None
+            }
+            KeyCode::Char('t') if ctrl => {
+                self.toggle_all_reasoning();
+                Action::None
+            }
+            KeyCode::Char('r') if ctrl => {
+                self.open_history_search();
+                Action::None
+            }
+            KeyCode::Char('g') if ctrl => Action::OpenEditor,
+            KeyCode::Up if alt && !self.queued.is_empty() => {
+                self.unqueue();
+                Action::None
+            }
+            KeyCode::Char('x') if alt && !self.queued.is_empty() => {
+                self.queued.pop_back();
+                self.toast(ToastKind::Info, "dropped queued prompt");
+                Action::None
+            }
             KeyCode::Char('u') if ctrl => {
-                self.set_input(String::new());
+                self.kill_to_line_start();
+                Action::None
+            }
+            KeyCode::Char('k') if ctrl => {
+                self.kill_to_line_end();
+                Action::None
+            }
+            KeyCode::Char('w') if ctrl => {
+                self.delete_word_back();
+                Action::None
+            }
+            KeyCode::Backspace if alt => {
+                self.delete_word_back();
+                Action::None
+            }
+            KeyCode::Char('d') if alt => {
+                self.delete_word_forward();
+                Action::None
+            }
+            KeyCode::Delete if ctrl => {
+                self.delete_word_forward();
+                Action::None
+            }
+            KeyCode::Char('b') if alt => {
+                self.cursor = self.prev_word_start();
+                self.history_pos = None;
+                Action::None
+            }
+            KeyCode::Char('f') if alt => {
+                self.cursor = self.next_word_end();
+                self.history_pos = None;
+                Action::None
+            }
+            KeyCode::Left if ctrl => {
+                self.cursor = self.prev_word_start();
+                self.history_pos = None;
+                Action::None
+            }
+            KeyCode::Right if ctrl => {
+                self.cursor = self.next_word_end();
+                self.history_pos = None;
                 Action::None
             }
             KeyCode::Char('a') if ctrl => {
-                self.cursor = 0;
+                self.cursor = self.line_start(self.cursor);
+                self.history_pos = None;
                 Action::None
             }
             KeyCode::Char('e') if ctrl => {
-                self.cursor = self.input.chars().count();
+                self.cursor = self.line_end(self.cursor);
+                self.history_pos = None;
                 Action::None
             }
             KeyCode::Enter
@@ -725,26 +996,34 @@ impl App {
             }
             KeyCode::Left => {
                 self.cursor = self.cursor.saturating_sub(1);
+                self.history_pos = None;
                 Action::None
             }
             KeyCode::Right => {
                 self.cursor = (self.cursor + 1).min(self.input.chars().count());
+                self.history_pos = None;
                 Action::None
             }
             KeyCode::Home => {
-                self.cursor = 0;
+                self.cursor = self.line_start(self.cursor);
+                self.history_pos = None;
                 Action::None
             }
             KeyCode::End => {
-                self.cursor = self.input.chars().count();
+                self.cursor = self.line_end(self.cursor);
+                self.history_pos = None;
                 Action::None
             }
-            KeyCode::Up if self.history_pos.is_some() || !self.input.contains('\n') => {
-                self.recall(true);
+            KeyCode::Up => {
+                if self.history_pos.is_some() || !self.move_vertical(true) {
+                    self.recall(true);
+                }
                 Action::None
             }
-            KeyCode::Down if self.history_pos.is_some() || !self.input.contains('\n') => {
-                self.recall(false);
+            KeyCode::Down => {
+                if self.history_pos.is_some() || !self.move_vertical(false) {
+                    self.recall(false);
+                }
                 Action::None
             }
             KeyCode::PageUp => {
@@ -759,6 +1038,89 @@ impl App {
         }
     }
 
+    pub fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+        if busy {
+            self.busy_since.get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.busy_since = None;
+        }
+    }
+
+    pub fn toast(&mut self, kind: ToastKind, message: impl Into<String>) {
+        toast::push(
+            &mut self.toasts,
+            kind,
+            message.into(),
+            std::time::Instant::now(),
+        );
+    }
+
+    pub fn prune_toasts(&mut self, now: std::time::Instant) {
+        toast::prune(&mut self.toasts, now);
+    }
+
+    pub fn dismiss_toast(&mut self, message: &str) {
+        self.toasts.retain(|t| t.message != message);
+    }
+
+    pub fn next_toast_expiry(&self) -> Option<std::time::Instant> {
+        self.toasts.iter().map(|t| t.expires_at).min()
+    }
+
+    /// Loads persisted prompt history (oldest first), preserving any entries already recorded in this session.
+    pub fn load_history(&mut self, mut entries: Vec<String>) {
+        entries.append(&mut self.history);
+        self.history = entries;
+    }
+
+    /// Whether the reasoning entry at `entry_index` is currently expanded.
+    pub fn is_reasoning_expanded(&self, entry_index: usize) -> bool {
+        self.show_reasoning ^ self.reasoning_overrides.contains(&entry_index)
+    }
+
+    /// Toggles expansion of a single reasoning entry (from clicking it in the transcript).
+    pub fn toggle_reasoning(&mut self, entry_index: usize) {
+        if !self.reasoning_overrides.insert(entry_index) {
+            self.reasoning_overrides.remove(&entry_index);
+        }
+    }
+
+    /// Toggles all thinking/reasoning blocks globally (`Ctrl+T`).
+    pub fn toggle_all_reasoning(&mut self) {
+        self.show_reasoning = !self.show_reasoning;
+        self.reasoning_overrides.clear();
+        let note = if self.show_reasoning {
+            "showing thinking"
+        } else {
+            "hiding thinking"
+        };
+        self.toast(ToastKind::Info, note);
+    }
+
+    /// Handles a left-click in the transcript: opens a clicked tool call or toggles a clicked reasoning block.
+    pub fn click_transcript(&mut self, column: u16, row: u16) -> bool {
+        let a = self.transcript_area;
+        if column < a.x || column >= a.right() || row < a.y || row >= a.bottom() {
+            return false;
+        }
+        let idx = usize::from(row - a.y);
+        match self.row_targets.get(idx).copied().flatten() {
+            Some(TranscriptTarget::Tool(entry_idx)) => self.open_tool(entry_idx),
+            Some(TranscriptTarget::Reasoning(entry_idx)) => {
+                self.toggle_reasoning(entry_idx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Resets per-entry UI state when the transcript entries are cleared or replaced.
+    pub(crate) fn reset_transcript_state(&mut self) {
+        self.reasoning_overrides.clear();
+        self.render_cache.clear();
+    }
+
     /// Scrolls up (positive) or down by `lines`: the viewer when it's open, the picker's selection when that is,
     /// else the transcript.
     pub fn scroll_lines(&mut self, lines: isize) {
@@ -771,12 +1133,7 @@ impl App {
                 viewer.scroll.saturating_add(n)
             };
         } else if let Some(picker) = &mut self.picker {
-            let last = picker.choices.len().saturating_sub(1);
-            picker.selected = if up {
-                picker.selected.saturating_sub(1)
-            } else {
-                (picker.selected + 1).min(last)
-            };
+            picker.move_selection(up);
         } else if up {
             self.scroll = self.scroll.saturating_add(n);
         } else {
@@ -790,19 +1147,237 @@ impl App {
             .is_some_and(|p| p.request.scope.is_some())
     }
 
-    fn answer(&mut self, allow: bool, always: bool) -> Action {
+    fn answer(&mut self, allow: bool, always: bool, feedback: Option<String>) -> Action {
         if let Some(p) = self.pending.take() {
-            let how = match (allow, always) {
-                (true, true) => format!(
+            let how = match (allow, always, &feedback) {
+                (true, true, _) => format!(
                     "allowed for this session: {}",
                     p.request.scope.as_deref().unwrap_or(&p.request.title)
                 ),
-                (true, false) => format!("allowed: {}", p.request.title),
-                (false, _) => format!("denied: {}", p.request.title),
+                (true, false, _) => format!("allowed: {}", p.request.title),
+                (false, _, Some(fb)) => format!("denied: {} ({fb})", p.request.title),
+                (false, _, None) => format!("denied: {}", p.request.title),
             };
             self.entries.push(Entry::Notice(how));
         }
-        Action::Answer { allow, always }
+        Action::Answer {
+            allow,
+            always,
+            feedback,
+        }
+    }
+
+    fn step_search(&mut self, forward: bool) {
+        let len = self.search.match_rows.len();
+        if len == 0 {
+            return;
+        }
+        self.search.current = if forward {
+            (self.search.current + 1) % len
+        } else {
+            (self.search.current + len - 1) % len
+        };
+        self.search.jump = true;
+    }
+
+    /// Opens the fuzzy command palette (`Ctrl+P`) in immediate filter mode.
+    fn open_palette(&mut self) {
+        let mut items: Vec<(Choice, PaletteAction)> = vec![
+            (
+                Choice::new("Switch model", "/model · pick another model"),
+                PaletteAction::Command("/model".into()),
+            ),
+            (
+                Choice::new("Mode: plan", "read-only; proposes a numbered plan"),
+                PaletteAction::Mode(Mode::Plan),
+            ),
+            (
+                Choice::new("Mode: ask", "asks before each edit and command"),
+                PaletteAction::Mode(Mode::Approval(ApprovalMode::Ask)),
+            ),
+            (
+                Choice::new(
+                    "Mode: auto-edit",
+                    "edits without asking; asks before commands",
+                ),
+                PaletteAction::Mode(Mode::Approval(ApprovalMode::AutoEdit)),
+            ),
+            (
+                Choice::new(
+                    "Mode: auto",
+                    "edits and runs sandboxed commands without asking",
+                ),
+                PaletteAction::Mode(Mode::Approval(ApprovalMode::Auto)),
+            ),
+            (
+                Choice::new("Mode: read-only", "only reads workspace files"),
+                PaletteAction::Mode(Mode::Approval(ApprovalMode::ReadOnly)),
+            ),
+            (
+                Choice::new(
+                    "Set effort (thinking)",
+                    "/effort · off / low / medium / high",
+                ),
+                PaletteAction::Command("/effort".into()),
+            ),
+            (
+                Choice::new("Show workspace diff", "/diff · git diff against HEAD"),
+                PaletteAction::Command("/diff".into()),
+            ),
+            (
+                Choice::new("Copy last reply", "/copy · copy latest assistant answer"),
+                PaletteAction::Command("/copy".into()),
+            ),
+            (
+                Choice::new(
+                    "Copy last code block",
+                    "/copy code · copy latest fenced block",
+                ),
+                PaletteAction::Command("/copy code".into()),
+            ),
+            (
+                Choice::new("Copy whole conversation", "/copy all · copy transcript"),
+                PaletteAction::Command("/copy all".into()),
+            ),
+            (
+                Choice::new(
+                    "Toggle thinking blocks",
+                    "Ctrl+T · expand or collapse reasoning",
+                ),
+                PaletteAction::ToggleReasoning,
+            ),
+            (
+                Choice::new("Search transcript", "Ctrl+F · find text in this chat"),
+                PaletteAction::SearchTranscript,
+            ),
+            (
+                Choice::new(
+                    "Search prompt history",
+                    "Ctrl+R · fuzzy-search earlier prompts",
+                ),
+                PaletteAction::SearchHistory,
+            ),
+            (
+                Choice::new(
+                    "Edit prompt in external editor",
+                    "Ctrl+G · $VISUAL / $EDITOR",
+                ),
+                PaletteAction::OpenEditor,
+            ),
+            (
+                Choice::new(
+                    "Open latest tool call",
+                    "Ctrl+O · view diff and full output",
+                ),
+                PaletteAction::OpenLastTool,
+            ),
+            (
+                Choice::new("Toggle side panel", "F2 · show or hide side panel"),
+                PaletteAction::TogglePanel,
+            ),
+            (
+                Choice::new("Undo last prompt's file changes", "/undo"),
+                PaletteAction::Command("/undo".into()),
+            ),
+            (
+                Choice::new("Rewind conversation or files", "/rewind"),
+                PaletteAction::Command("/rewind".into()),
+            ),
+            (
+                Choice::new(
+                    "Compact conversation",
+                    "/compact · summarize to free context",
+                ),
+                PaletteAction::Command("/compact".into()),
+            ),
+            (
+                Choice::new("Resume saved conversation", "/resume"),
+                PaletteAction::Command("/resume".into()),
+            ),
+            (
+                Choice::new(
+                    "New conversation",
+                    "/new · clear transcript and start fresh",
+                ),
+                PaletteAction::Command("/new".into()),
+            ),
+            (
+                Choice::new("New chat tab", "Ctrl+N · another chat on this workspace"),
+                PaletteAction::NewChat,
+            ),
+            (
+                Choice::new("New git worktree chat", "/worktree new · isolated checkout"),
+                PaletteAction::Command("/worktree new".into()),
+            ),
+            (
+                Choice::new("Close active chat tab", "/chat close"),
+                PaletteAction::Command("/chat close".into()),
+            ),
+            (
+                Choice::new("Help & keybindings", "/help"),
+                PaletteAction::Command("/help".into()),
+            ),
+            (
+                Choice::new("Quit smith", "/quit"),
+                PaletteAction::Command("/quit".into()),
+            ),
+        ];
+        for custom in &self.custom {
+            let action = if custom.argument_hint.is_some() {
+                PaletteAction::FillCommand(format!("/{} ", custom.name))
+            } else {
+                PaletteAction::Command(format!("/{}", custom.name))
+            };
+            items.push((
+                Choice::new(format!("/{}", custom.name), custom_detail(custom)),
+                action,
+            ));
+        }
+        let (choices, actions): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        self.palette_actions = actions;
+        let mut picker = Picker::new(
+            "Command palette",
+            "Type to filter commands, modes and actions; Enter runs the selected one.",
+            choices,
+        )
+        .with_filter();
+        picker.filtering = true;
+        self.picker = Some(picker);
+        self.picker_kind = PickerKind::Palette;
+    }
+
+    fn run_palette_action(&mut self, action: PaletteAction) -> Action {
+        match action {
+            PaletteAction::Command(cmd) => {
+                self.set_input(cmd);
+                self.submit()
+            }
+            PaletteAction::FillCommand(prefix) => {
+                self.set_input(prefix);
+                Action::None
+            }
+            PaletteAction::Mode(mode) => self.change_mode(mode),
+            PaletteAction::ToggleReasoning => {
+                self.toggle_all_reasoning();
+                Action::None
+            }
+            PaletteAction::SearchTranscript => {
+                self.search.active = true;
+                self.search.jump = !self.search.query.is_empty();
+                Action::None
+            }
+            PaletteAction::SearchHistory => {
+                self.open_history_search();
+                Action::None
+            }
+            PaletteAction::OpenEditor => Action::OpenEditor,
+            PaletteAction::OpenLastTool => {
+                self.open_last_tool();
+                Action::None
+            }
+            PaletteAction::TogglePanel => Action::TogglePanel,
+            PaletteAction::NewChat => Action::NewChat(None),
+        }
     }
 
     fn submit(&mut self) -> Action {
@@ -816,15 +1391,16 @@ impl App {
                 return Action::None;
             }
             if self.busy {
-                self.entries.push(Entry::Notice(
-                    "wait for the prompt to finish to run a command, or press Ctrl+C".into(),
-                ));
+                self.toast(
+                    ToastKind::Warn,
+                    "wait for the prompt to finish to run a command, or press Ctrl+C",
+                );
                 return Action::None;
             }
             self.history.push(text.clone());
             self.history_pos = None;
             self.set_input(String::new());
-            self.busy = true;
+            self.set_busy(true);
             self.scroll = 0;
             return Action::Shell(command);
         }
@@ -855,9 +1431,10 @@ impl App {
                 "model" | "undo" | "clear" | "new" | "resume" | "rewind" | "effort"
                     if self.busy =>
                 {
-                    self.entries.push(Entry::Notice(
-                        "wait for the prompt to finish, or press Ctrl+C".into(),
-                    ));
+                    self.toast(
+                        ToastKind::Warn,
+                        "wait for the prompt to finish, or press Ctrl+C",
+                    );
                     Action::None
                 }
                 "mode" if arg.is_empty() => {
@@ -888,7 +1465,8 @@ impl App {
                     }
                 },
                 "diff" => Action::Diff,
-                "panel" => Action::TogglePanel,
+                "copy" => self.copy_command(arg),
+                "panel" => self.panel_command(arg),
                 "chat" => self.chat_command(arg),
                 "worktree" => self.worktree_command(arg),
                 "model" if arg.is_empty() => Action::Models,
@@ -899,42 +1477,46 @@ impl App {
                 "undo" => Action::Undo,
                 "clear" | "new" => {
                     self.entries.clear();
+                    self.reset_transcript_state();
                     self.status.context = None;
                     Action::Clear
                 }
                 "rewind" => Action::RewindPoints,
                 "goal" => return self.goal_command(arg, text.clone()),
                 "compact" if self.busy => {
-                    self.entries.push(Entry::Notice(
-                        "wait for the prompt to finish, or press Esc".into(),
-                    ));
+                    self.toast(
+                        ToastKind::Warn,
+                        "wait for the prompt to finish, or press Esc",
+                    );
                     Action::None
                 }
                 "compact" => {
-                    self.busy = true;
+                    self.set_busy(true);
                     self.scroll = 0;
-                    self.entries.push(Entry::Notice(
-                        "summarizing the conversation… (Esc cancels)".into(),
-                    ));
+                    self.toast(
+                        ToastKind::Info,
+                        "summarizing the conversation… (Esc cancels)",
+                    );
                     Action::Compact(arg.to_owned())
                 }
                 "reload" if self.busy => {
-                    self.entries.push(Entry::Notice(
-                        "wait for the prompt to finish: reloading the model would cut it off"
-                            .into(),
-                    ));
+                    self.toast(
+                        ToastKind::Warn,
+                        "wait for the prompt to finish: reloading the model would cut it off",
+                    );
                     Action::None
                 }
                 "reload" => match context_tokens(arg) {
                     Ok(tokens) => {
-                        self.busy = true;
-                        self.entries.push(Entry::Notice(
-                            "reloading the model… (this can take a minute; Esc cancels)".into(),
-                        ));
+                        self.set_busy(true);
+                        self.toast(
+                            ToastKind::Info,
+                            "reloading the model… (this can take a minute; Esc cancels)",
+                        );
                         Action::Reload(tokens)
                     }
                     Err(e) => {
-                        self.entries.push(Entry::Notice(e));
+                        self.toast(ToastKind::Warn, e);
                         Action::None
                     }
                 },
@@ -974,10 +1556,13 @@ impl App {
         self.history_pos = None;
         self.set_input(String::new());
         if self.busy {
-            self.entries.push(Entry::Notice(format!(
-                "queued, runs after this prompt: {}",
-                text.lines().next().unwrap_or_default()
-            )));
+            self.toast(
+                ToastKind::Info,
+                format!(
+                    "queued, runs after this prompt: {}",
+                    text.lines().next().unwrap_or_default()
+                ),
+            );
             self.queued.push_back(text);
             return Action::None;
         }
@@ -1019,16 +1604,17 @@ impl App {
     /// Shows `text` as the user's prompt and marks the app busy; returns it, to send.
     fn start_prompt(&mut self, text: String) -> String {
         self.entries.push(Entry::User(text.clone()));
-        self.busy = true;
+        self.set_busy(true);
         self.scroll = 0;
         text
     }
 
     fn change_mode(&mut self, mode: Mode) -> Action {
         if self.busy {
-            self.entries.push(Entry::Notice(
-                "the mode can change when this prompt finishes (or press Ctrl+C)".into(),
-            ));
+            self.toast(
+                ToastKind::Warn,
+                "the mode can change when this prompt finishes (or press Ctrl+C)",
+            );
             return Action::None;
         }
         // Shown at once, so a quick second Shift+Tab moves on from here.
@@ -1036,23 +1622,17 @@ impl App {
         Action::SetMode(mode, previous)
     }
 
-    /// Opens the latest tool call in the viewer: what it changed and its whole output.
-    fn open_last_tool(&mut self) {
-        let last = self.entries.iter().rev().find_map(|e| match e {
-            Entry::Tool {
-                title,
-                diff,
-                output,
-                state,
-                ..
-            } => Some((title, diff, output, state)),
-            _ => None,
-        });
-        let Some((title, diff, output, state)) = last else {
-            self.entries.push(Entry::Notice(
-                "no tool calls yet; Ctrl+O shows the latest one".into(),
-            ));
-            return;
+    /// Opens the tool call at `entry_index` in the viewer: what it changed and its whole output.
+    pub fn open_tool(&mut self, entry_index: usize) -> bool {
+        let Some(Entry::Tool {
+            title,
+            diff,
+            output,
+            state,
+            ..
+        }) = self.entries.get(entry_index)
+        else {
+            return false;
         };
         let mut viewer = Viewer::new(title.clone());
         if !diff.is_empty() {
@@ -1065,6 +1645,160 @@ impl App {
         });
         viewer = viewer.text(output);
         self.viewer = Some(viewer);
+        true
+    }
+
+    /// Opens the latest tool call in the viewer: what it changed and its whole output.
+    fn open_last_tool(&mut self) {
+        let last = self
+            .entries
+            .iter()
+            .rposition(|e| matches!(e, Entry::Tool { .. }));
+        let Some(idx) = last else {
+            self.toast(
+                ToastKind::Info,
+                "no tool calls yet; Ctrl+O shows the latest one",
+            );
+            return;
+        };
+        self.open_tool(idx);
+    }
+
+    /// Opens reverse search over prompt history (`Ctrl+R`), starting in immediate filter mode.
+    fn open_history_search(&mut self) {
+        let mut unique: Vec<String> = Vec::new();
+        for item in self.history.iter().rev() {
+            if !item.trim().is_empty() && !unique.contains(item) {
+                unique.push(item.clone());
+            }
+        }
+        if unique.is_empty() {
+            self.toast(ToastKind::Info, "no prompt history yet");
+            return;
+        }
+        let choices = unique
+            .iter()
+            .map(|prompt| {
+                let mut lines = prompt.lines();
+                let first = lines.next().unwrap_or_default();
+                let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+                let extra = prompt.lines().count().saturating_sub(1);
+                let detail = match extra {
+                    0 => String::new(),
+                    1 => format!("(+1 line) {}", rest.join(" ")),
+                    n => format!("(+{n} lines) {}", rest.join(" ")),
+                };
+                Choice::new(first, detail)
+            })
+            .collect();
+        self.history_choices = unique;
+        let mut picker = Picker::new(
+            "Prompt history",
+            "Type to filter earlier prompts; Enter puts the chosen one in the input.",
+            choices,
+        )
+        .with_filter();
+        picker.filtering = true;
+        self.picker = Some(picker);
+        self.picker_kind = PickerKind::History;
+    }
+
+    /// `/copy`: copies the last reply, last fenced code block (`code`), or whole transcript (`all`).
+    fn copy_command(&mut self, arg: &str) -> Action {
+        match arg {
+            "" => {
+                let Some(text) = self.entries.iter().rev().find_map(|e| match e {
+                    Entry::Assistant(t) if !t.trim().is_empty() => Some(t.clone()),
+                    _ => None,
+                }) else {
+                    self.toast(ToastKind::Info, "no assistant reply to copy yet");
+                    return Action::None;
+                };
+                let chars = text.chars().count();
+                Action::Copy {
+                    text,
+                    label: format!("copied last reply ({chars} chars)"),
+                }
+            }
+            "code" => {
+                let found = self.entries.iter().rev().find_map(|e| match e {
+                    Entry::Assistant(t) => clipboard::last_code_block(t),
+                    _ => None,
+                });
+                let Some((lang, code)) = found else {
+                    self.toast(ToastKind::Info, "no code block to copy");
+                    return Action::None;
+                };
+                let lines = code.lines().count();
+                let unit = if lines == 1 { "line" } else { "lines" };
+                let label = if lang.is_empty() {
+                    format!("copied last code block ({lines} {unit})")
+                } else {
+                    format!("copied last {lang} code block ({lines} {unit})")
+                };
+                Action::Copy { text: code, label }
+            }
+            "all" => {
+                let mut parts = Vec::new();
+                for entry in &self.entries {
+                    match entry {
+                        Entry::User(t) => parts.push(format!("User:\n{t}")),
+                        Entry::Assistant(t) => parts.push(format!("Assistant:\n{t}")),
+                        Entry::Tool { title, output, .. } => {
+                            if output.is_empty() {
+                                parts.push(format!("Tool: {title}"));
+                            } else {
+                                parts.push(format!("Tool: {title}\n{output}"));
+                            }
+                        }
+                        Entry::Error(t) => parts.push(format!("Error: {t}")),
+                        Entry::Reasoning(_) | Entry::Notice(_) => {}
+                    }
+                }
+                if parts.is_empty() {
+                    self.toast(ToastKind::Info, "nothing in the conversation to copy yet");
+                    return Action::None;
+                }
+                let text = parts.join("\n\n");
+                let lines = text.lines().count();
+                Action::Copy {
+                    text,
+                    label: format!("copied conversation ({lines} lines)"),
+                }
+            }
+            other => {
+                self.toast(
+                    ToastKind::Warn,
+                    format!("unknown /copy target {other:?}: use /copy, /copy code, or /copy all"),
+                );
+                Action::None
+            }
+        }
+    }
+
+    /// `/panel`: toggles the panel, or resizes it (`/panel <width>`, `/panel wider`, `/panel narrower`).
+    fn panel_command(&mut self, arg: &str) -> Action {
+        match arg {
+            "" => Action::TogglePanel,
+            "wider" | "+" => Action::ResizePanel(PanelResize::Delta(6)),
+            "narrower" | "-" => Action::ResizePanel(PanelResize::Delta(-6)),
+            n => match n.parse::<u16>() {
+                Ok(width) if width >= crate::panel::MIN_WIDTH => {
+                    Action::ResizePanel(PanelResize::Set(width))
+                }
+                _ => {
+                    self.toast(
+                        ToastKind::Warn,
+                        format!(
+                            "/panel takes a width ({}–{}), wider, or narrower",
+                            crate::panel::MIN_WIDTH,
+                            crate::panel::MAX_WIDTH
+                        ),
+                    );
+                    Action::None
+                }
+            },
+        }
     }
 
     /// Shows `text` in the viewer, or a notice when there's nothing to show.
@@ -1129,7 +1863,7 @@ impl App {
         self.set_input(self.history[pos].clone());
     }
 
-    fn set_input(&mut self, text: String) {
+    pub fn set_input(&mut self, text: String) {
         self.cursor = text.chars().count();
         self.input = text;
     }
@@ -1145,6 +1879,7 @@ impl App {
         if c.is_control() && c != '\n' && c != '\t' {
             return;
         }
+        self.history_pos = None;
         let at = self.byte_index(self.cursor);
         self.input.insert(at, c);
         self.cursor += 1;
@@ -1152,8 +1887,130 @@ impl App {
 
     fn remove_at(&mut self, chars: usize) {
         if chars < self.input.chars().count() {
+            self.history_pos = None;
             let at = self.byte_index(chars);
             self.input.remove(at);
+        }
+    }
+
+    fn delete_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        self.history_pos = None;
+        let from = self.byte_index(start);
+        let to = self.byte_index(end);
+        self.input.replace_range(from..to, "");
+        self.cursor = start;
+    }
+
+    /// Char index of the start of the logical line containing `at`.
+    fn line_start(&self, at: usize) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = at.min(chars.len());
+        while i > 0 && chars[i - 1] != '\n' {
+            i -= 1;
+        }
+        i
+    }
+
+    /// Char index of the end of the logical line containing `at` (before its `\n`, or end of input).
+    fn line_end(&self, at: usize) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = at.min(chars.len());
+        while i < chars.len() && chars[i] != '\n' {
+            i += 1;
+        }
+        i
+    }
+
+    /// Moves the cursor up or down one logical line, keeping the column where the target line is long enough.
+    /// Returns `false` when already on the first (for `up`) or last (for `!up`) line.
+    fn move_vertical(&mut self, up: bool) -> bool {
+        let chars: Vec<char> = self.input.chars().collect();
+        let cur = self.cursor.min(chars.len());
+        let start = self.line_start(cur);
+        let col = cur - start;
+        if up {
+            if start == 0 {
+                return false;
+            }
+            let prev_end = start - 1;
+            let prev_start = self.line_start(prev_end);
+            self.cursor = prev_start + col.min(prev_end - prev_start);
+            true
+        } else {
+            let end = self.line_end(cur);
+            if end >= chars.len() {
+                return false;
+            }
+            let next_start = end + 1;
+            let next_end = self.line_end(next_start);
+            self.cursor = next_start + col.min(next_end - next_start);
+            true
+        }
+    }
+
+    fn prev_word_start(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            return 0;
+        }
+        let word = is_word_char(chars[i - 1]);
+        while i > 0 && !chars[i - 1].is_whitespace() && is_word_char(chars[i - 1]) == word {
+            i -= 1;
+        }
+        i
+    }
+
+    fn next_word_end(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return chars.len();
+        }
+        let word = is_word_char(chars[i]);
+        while i < chars.len() && !chars[i].is_whitespace() && is_word_char(chars[i]) == word {
+            i += 1;
+        }
+        i
+    }
+
+    fn delete_word_back(&mut self) {
+        let start = self.prev_word_start();
+        let end = self.cursor;
+        self.delete_range(start, end);
+    }
+
+    fn delete_word_forward(&mut self) {
+        let start = self.cursor;
+        let end = self.next_word_end();
+        self.delete_range(start, end);
+    }
+
+    fn kill_to_line_start(&mut self) {
+        let start = self.line_start(self.cursor);
+        if start == self.cursor && self.cursor > 0 {
+            self.delete_range(self.cursor - 1, self.cursor);
+        } else {
+            self.delete_range(start, self.cursor);
+        }
+    }
+
+    fn kill_to_line_end(&mut self) {
+        let end = self.line_end(self.cursor);
+        let len = self.input.chars().count();
+        if end == self.cursor && self.cursor < len {
+            self.delete_range(self.cursor, self.cursor + 1);
+        } else {
+            self.delete_range(self.cursor, end);
         }
     }
 
@@ -1250,21 +2107,21 @@ impl App {
             }
             "stop" if running => Action::Cancel,
             "stop" => {
-                self.entries
-                    .push(Entry::Notice("no goal is running".into()));
+                self.toast(ToastKind::Info, "no goal is running");
                 Action::None
             }
             _ if self.busy => {
-                self.entries.push(Entry::Notice(
-                    "a prompt is running: start the goal when it ends (or press Esc)".into(),
-                ));
+                self.toast(
+                    ToastKind::Warn,
+                    "a prompt is running: start the goal when it ends (or press Esc)",
+                );
                 Action::None
             }
             _ if self.status.mode == Mode::Plan => {
-                self.entries.push(Entry::Notice(
-                    "plan mode only reads and plans; Shift+Tab to another mode to work on a goal"
-                        .into(),
-                ));
+                self.toast(
+                    ToastKind::Warn,
+                    "plan mode only reads and plans; Shift+Tab to another mode to work on a goal",
+                );
                 Action::None
             }
             _ => match smith_core::Goal::parse(arg) {
@@ -1328,8 +2185,7 @@ impl App {
     /// Offers `points` (newest first) to rewind to.
     pub fn open_rewind(&mut self, points: Vec<smith_core::RewindPoint>) {
         if points.is_empty() {
-            self.entries
-                .push(Entry::Notice("no earlier prompts to go back to".into()));
+            self.toast(ToastKind::Info, "no earlier prompts to go back to");
             return;
         }
         let choices = points
@@ -1349,12 +2205,15 @@ impl App {
             })
             .collect();
         self.rewind_points = points;
-        self.picker = Some(Picker::new(
-            "Rewind to before a prompt",
-            "The conversation goes back to before the prompt you pick, and it comes back to the input to edit. \
-             Next you choose whether the files the agent changed since go back too.",
-            choices,
-        ));
+        self.picker = Some(
+            Picker::new(
+                "Rewind to before a prompt",
+                "The conversation goes back to before the prompt you pick, and it comes back to the input to edit. \
+                 Next you choose whether the files the agent changed since go back too.",
+                choices,
+            )
+            .with_filter(),
+        );
         self.picker_kind = PickerKind::RewindTo;
     }
 
@@ -1386,6 +2245,7 @@ impl App {
     ) {
         let mut note = if let Some(entries) = entries {
             self.entries = entries;
+            self.reset_transcript_state();
             self.scroll = 0;
             self.status.context = None;
             self.set_input(rewound.prompt.clone());
@@ -1409,9 +2269,7 @@ impl App {
 
     pub fn open_sessions(&mut self, sessions: Vec<smith_core::SessionInfo>, now: u64) {
         if sessions.is_empty() {
-            self.entries.push(Entry::Notice(
-                "no saved conversations in this workspace".into(),
-            ));
+            self.toast(ToastKind::Info, "no saved conversations in this workspace");
             return;
         }
         let choices = sessions
@@ -1436,7 +2294,8 @@ impl App {
                 "Its messages replace the current ones; the files stay as they are now.",
                 choices,
             )
-            .with_delete_key(),
+            .with_delete_key()
+            .with_filter(),
         );
         self.picker_kind = PickerKind::Session;
     }
@@ -1464,6 +2323,7 @@ impl App {
                 models,
             )
             .with_save_key()
+            .with_filter()
             .selecting(current),
         );
     }
@@ -1486,6 +2346,7 @@ impl App {
         }
         let at = self.byte_index(self.cursor);
         let added = clean.chars().count();
+        self.history_pos = None;
         self.input.insert_str(at, &clean);
         self.cursor += added;
         self.update_completion();
@@ -1512,6 +2373,34 @@ impl App {
                 diff: preview.unwrap_or_default(),
                 output: String::new(),
             }),
+            AgentEvent::ToolOutputDelta { id, text } => {
+                const MAX_LIVE_OUTPUT: usize = 256 * 1024;
+                let found = self.entries.iter_mut().rev().find_map(|e| match e {
+                    Entry::Tool {
+                        id: tool_id,
+                        state: ToolState::Running,
+                        preview,
+                        output,
+                        ..
+                    } if *tool_id == id => Some((preview, output)),
+                    _ => None,
+                });
+                if let Some((preview, output)) = found {
+                    if output.len() < MAX_LIVE_OUTPUT {
+                        let room = MAX_LIVE_OUTPUT - output.len();
+                        if text.len() <= room {
+                            output.push_str(&text);
+                        } else {
+                            let mut cut = room;
+                            while !text.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            output.push_str(&text[..cut]);
+                        }
+                    }
+                    *preview = tail_preview_of(output);
+                }
+            }
             AgentEvent::ToolResult {
                 id,
                 is_error,
@@ -1619,9 +2508,7 @@ impl App {
             texts.push(std::mem::take(&mut self.input));
         }
         self.set_input(texts.join("\n"));
-        self.entries.push(Entry::Notice(
-            "the queued prompts are back in the input".into(),
-        ));
+        self.toast(ToastKind::Info, "the queued prompts are back in the input");
     }
 
     /// `/reload` is done: the model is loaded with a `tokens` context, or it failed.
@@ -1641,7 +2528,7 @@ impl App {
     }
 
     pub fn reloaded(&mut self, result: Result<(u64, String), String>) {
-        self.busy = false;
+        self.set_busy(false);
         match result {
             Ok((tokens, message)) => {
                 if let Some((_, window)) = &mut self.status.context {
@@ -1657,7 +2544,7 @@ impl App {
 
     /// `/compact` is done: the model now sees only the summary.
     pub fn compacted(&mut self, result: Result<smith_core::Compacted, String>) {
-        self.busy = false;
+        self.set_busy(false);
         match result {
             Ok(done) => self.entries.push(Entry::Notice(format!(
                 "compacted the conversation (~{} → ~{} tokens); earlier prompts can't be rewound to. What the model \
@@ -1669,7 +2556,7 @@ impl App {
     }
 
     pub fn finished(&mut self, result: Result<TurnReport, String>) {
-        self.busy = false;
+        self.set_busy(false);
         if let Some(goal) = &mut self.goal {
             goal.active = false;
         }
@@ -1709,6 +2596,11 @@ impl App {
             self.unqueue();
         }
     }
+}
+
+/// Word characters for Readline-style word jumps and deletions (identifiers stay together, path separators split).
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// How long before `now` the unix time `then` was, roughly.
@@ -1791,6 +2683,22 @@ pub(crate) fn preview_of(output: &str) -> String {
             lines.len() - OUTPUT_PREVIEW_LINES
         ));
     }
+    preview.join("\n")
+}
+
+/// Last lines of live output while a tool is still running, so progress scrolls into view in real time.
+fn tail_preview_of(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
+    let skip = lines.len().saturating_sub(OUTPUT_PREVIEW_LINES);
+    let mut preview: Vec<String> = Vec::new();
+    if skip > 0 {
+        preview.push(format!("… ({skip} earlier lines)"));
+    }
+    preview.extend(
+        lines[skip..]
+            .iter()
+            .map(|l| l.chars().take(300).collect::<String>()),
+    );
     preview.join("\n")
 }
 
@@ -1950,6 +2858,201 @@ mod tests {
     }
 
     #[test]
+    fn command_palette_search_queued_bar_and_deny_with_feedback() {
+        let mut app = App::default();
+        // Ctrl+P opens command palette in immediate filter mode; typing "mode: plan" switches mode.
+        assert_eq!(app.handle_key(ctrl('p')), Action::None);
+        assert!(app.picker.as_ref().is_some_and(|p| p.filtering));
+        typed(&mut app, "mode: plan");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::SetMode(Mode::Plan, Mode::Approval(ApprovalMode::Ask))
+        );
+        assert_eq!(app.status.mode, Mode::Plan);
+
+        // Ctrl+F activates transcript search; typing updates query; Esc clears.
+        app.handle_key(ctrl('f'));
+        assert!(app.search.active);
+        typed(&mut app, "needle");
+        assert_eq!(app.search.query, "needle");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.search.active && app.search.query.is_empty());
+
+        // Queued prompts can be dropped with Alt+X or pulled back into input with Alt+Up.
+        app.busy = true;
+        typed(&mut app, "first queued");
+        app.handle_key(key(KeyCode::Enter));
+        typed(&mut app, "second queued");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.queued.len(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert_eq!(app.queued, ["first queued"]);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert!(app.queued.is_empty());
+        assert_eq!(app.input, "first queued");
+        app.set_input(String::new());
+        app.busy = false;
+
+        // Live streaming tool output updates preview while running.
+        app.on_event(AgentEvent::ToolCall {
+            id: "s1".into(),
+            name: "shell".into(),
+            input: json!({}),
+            title: "Run cargo test".into(),
+            activity: smith_core::Activity::Execute,
+            locations: vec![],
+            preview: None,
+            change: None,
+        });
+        app.on_event(AgentEvent::ToolOutputDelta {
+            id: "s1".into(),
+            text: "line 1\nline 2\nline 3\nline 4\nline 5\n".into(),
+        });
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry::Tool { state: ToolState::Running, preview, output, .. })
+            if preview.contains("line 5") && output.contains("line 1")
+        ));
+
+        // Approval popup `[f]` collects inline feedback and attaches it to denial.
+        app.pending = Some(Pending::new(ApprovalRequest {
+            id: "a1".into(),
+            tool: "shell".into(),
+            title: "Run rm -rf".into(),
+            input: json!({}),
+            reason: "commands ask".into(),
+            scope: None,
+            preview: None,
+            unsandboxed: false,
+        }));
+        assert_eq!(app.handle_key(key(KeyCode::Char('f'))), Action::None);
+        assert!(app.pending.as_ref().is_some_and(|p| p.feedback_open));
+        typed(&mut app, "use cargo clean");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Answer {
+                allow: false,
+                always: false,
+                feedback: Some("use cargo clean".into()),
+            }
+        );
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry::Notice(n)) if n.contains("denied: Run rm -rf (use cargo clean)")
+        ));
+    }
+
+    #[test]
+    fn copy_history_search_panel_resize_and_editor_actions() {
+        let mut app = App::default();
+        app.load_history(vec![
+            "fix parser bug".into(),
+            "add unit tests\nfor auth".into(),
+        ]);
+        // Ctrl+R opens history search in immediate filter mode; typing filters and Enter loads it.
+        assert_eq!(app.handle_key(ctrl('r')), Action::None);
+        assert!(app.picker.as_ref().is_some_and(|p| p.filtering));
+        typed(&mut app, "auth");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input, "add unit tests\nfor auth");
+
+        // Ctrl+G asks to open $EDITOR.
+        assert_eq!(app.handle_key(ctrl('g')), Action::OpenEditor);
+
+        // Alt+[ / Alt+] and `/panel 44` resize the panel.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT)),
+            Action::ResizePanel(PanelResize::Delta(4))
+        );
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::ALT)),
+            Action::ResizePanel(PanelResize::Delta(-4))
+        );
+        app.set_input("/panel 44".into());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::ResizePanel(PanelResize::Set(44))
+        );
+
+        // `/copy` copies last reply, `/copy code` copies last fenced block, Viewer `c` copies viewer text.
+        app.entries.push(Entry::Assistant(
+            "Here:\n```rust\nlet x = 1;\n```\nDone.".into(),
+        ));
+        app.set_input("/copy".into());
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Copy { text, .. } if text.contains("let x = 1;")
+        ));
+        app.set_input("/copy code".into());
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Copy { text, label } if text == "let x = 1;" && label.contains("rust")
+        ));
+
+        app.show("Diff", true, "+hello\n-world");
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('c'))),
+            Action::Copy { text, .. } if text == "+hello\n-world"
+        ));
+
+        // Ctrl+T toggles reasoning globally.
+        assert!(!app.show_reasoning);
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(ctrl('t'));
+        assert!(app.show_reasoning);
+    }
+
+    #[test]
+    fn multiline_navigation_and_readline_editing() {
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        let mut app = App::default();
+        typed(&mut app, "first line");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        typed(&mut app, "second");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        typed(&mut app, "third line here");
+
+        // Up moves from line 2 (col 15) to line 1 (clamped to col 6), then to line 0 (col 6).
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.cursor, "first line\nsecond".chars().count());
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.cursor, 6);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.cursor, "first line\nsecond".chars().count());
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.cursor, "first line\nsecond\nthird ".chars().count());
+
+        // Ctrl+A / Ctrl+E stay on the current logical line.
+        app.handle_key(ctrl('a'));
+        assert_eq!(app.cursor, "first line\nsecond\n".chars().count());
+        app.handle_key(ctrl('e'));
+        assert_eq!(app.cursor, app.input.chars().count());
+
+        // Ctrl+W deletes a word backward; Alt+B jumps backward; Ctrl+K kills to end of line.
+        app.handle_key(ctrl('w'));
+        assert_eq!(app.input, "first line\nsecond\nthird line ");
+        app.handle_key(alt(KeyCode::Char('b')));
+        app.handle_key(ctrl('k'));
+        assert_eq!(app.input, "first line\nsecond\nthird ");
+
+        // Ctrl+U kills only to the start of the current line, leaving earlier lines intact.
+        app.handle_key(ctrl('u'));
+        assert_eq!(app.input, "first line\nsecond\n");
+
+        // Word-jump and delete-forward on path separators.
+        app.set_input("src/app.rs test".into());
+        app.cursor = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(app.cursor, 3, "stops after `src`");
+        app.handle_key(alt(KeyCode::Char('d')));
+        assert_eq!(app.input, "srcapp.rs test", "deletes `/` separator");
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        assert_eq!(app.input, "src.rs test", "deletes `app`");
+        app.handle_key(alt(KeyCode::Backspace));
+        assert_eq!(app.input, ".rs test", "deletes `src` backward");
+    }
+
+    #[test]
     fn editing_and_history() {
         let mut app = App::default();
         typed(&mut app, "héllo");
@@ -1997,7 +3100,7 @@ mod tests {
         typed(&mut app, "second");
         app.handle_key(key(KeyCode::Enter));
         assert!(
-            matches!(app.entries.last(), Some(Entry::Notice(n)) if n.contains("queued") && n.contains("second"))
+            matches!(app.toasts.back(), Some(t) if t.message.contains("queued") && t.message.contains("second"))
         );
         assert_eq!(app.next_queued(), None, "busy");
         app.finished(Ok(TurnReport {
@@ -2122,7 +3225,7 @@ mod tests {
         }));
         assert!(!app.goal.as_ref().expect("goal").active);
         assert_eq!(run(&mut app, "/goal stop"), Action::None);
-        assert!(matches!(app.entries.last(), Some(Entry::Notice(n)) if n == "no goal is running"));
+        assert!(matches!(app.toasts.back(), Some(t) if t.message == "no goal is running"));
         assert_eq!(run(&mut app, "/goal x --until"), Action::None);
         assert!(matches!(app.entries.last(), Some(Entry::Error(_))));
         app.status.mode = Mode::Plan;
@@ -2329,18 +3432,16 @@ mod tests {
     #[test]
     fn diffs_open_in_the_viewer() {
         let mut app = App {
-            pending: Some(Pending {
-                request: ApprovalRequest {
-                    id: "1".into(),
-                    tool: "edit_file".into(),
-                    title: "Edit a.rs".into(),
-                    input: json!({}),
-                    reason: "edits ask".into(),
-                    scope: None,
-                    preview: Some("--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n".into()),
-                    unsandboxed: false,
-                },
-            }),
+            pending: Some(Pending::new(ApprovalRequest {
+                id: "1".into(),
+                tool: "edit_file".into(),
+                title: "Edit a.rs".into(),
+                input: json!({}),
+                reason: "edits ask".into(),
+                scope: None,
+                preview: Some("--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n".into()),
+                unsandboxed: false,
+            })),
             ..App::default()
         };
         assert_eq!(app.handle_key(key(KeyCode::Char('v'))), Action::None);
@@ -2357,7 +3458,8 @@ mod tests {
             app.handle_key(key(KeyCode::Char('y'))),
             Action::Answer {
                 allow: true,
-                always: false
+                always: false,
+                feedback: None,
             }
         );
 
@@ -2404,18 +3506,16 @@ mod tests {
     #[test]
     fn approvals_take_the_keys() {
         let mut app = App {
-            pending: Some(Pending {
-                request: ApprovalRequest {
-                    id: "1".into(),
-                    tool: "exec".into(),
-                    title: "Run cargo test".into(),
-                    input: json!({}),
-                    reason: "commands ask".into(),
-                    scope: None,
-                    preview: None,
-                    unsandboxed: false,
-                },
-            }),
+            pending: Some(Pending::new(ApprovalRequest {
+                id: "1".into(),
+                tool: "exec".into(),
+                title: "Run cargo test".into(),
+                input: json!({}),
+                reason: "commands ask".into(),
+                scope: None,
+                preview: None,
+                unsandboxed: false,
+            })),
             ..App::default()
         };
         // No scope: "always" isn't offered, so `a` does nothing.
@@ -2425,7 +3525,8 @@ mod tests {
             app.handle_key(key(KeyCode::Char('n'))),
             Action::Answer {
                 allow: false,
-                always: false
+                always: false,
+                feedback: None,
             }
         );
         assert!(app.pending.is_none());

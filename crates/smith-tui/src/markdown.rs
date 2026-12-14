@@ -3,29 +3,23 @@
 //! constructs (an open code fence) simply render as far as they go.
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::appearance::Palette;
+use crate::highlight::{Highlighter, Lang};
 use crate::ui::{printable, truncate};
 
-/// `text` rendered as Markdown into lines at most `width` columns wide.
-pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
-    let mut r = Renderer::new(width.max(8));
+/// `text` rendered as Markdown into lines at most `width` columns wide, styled with `palette`.
+pub(crate) fn render_with(text: &str, width: usize, palette: Palette) -> Vec<Line<'static>> {
+    let mut r = Renderer::new(width.max(8), palette);
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     for event in Parser::new_ext(text, options) {
         r.event(event);
     }
     r.finish()
-}
-
-fn code_style() -> Style {
-    Style::new().fg(Color::Yellow)
-}
-
-fn dim() -> Style {
-    Style::new().fg(Color::DarkGray)
 }
 
 /// A block that prefixes each of its lines.
@@ -46,6 +40,7 @@ struct Table {
 
 struct Renderer {
     width: usize,
+    palette: Palette,
     out: Vec<Line<'static>>,
     styles: Vec<Style>,
     /// The paragraph (or item text, heading, …) being collected.
@@ -63,9 +58,10 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new(width: usize) -> Self {
+    fn new(width: usize, palette: Palette) -> Self {
         Self {
             width,
+            palette,
             out: Vec::new(),
             styles: Vec::new(),
             runs: Vec::new(),
@@ -76,6 +72,14 @@ impl Renderer {
             link: None,
             blank: false,
         }
+    }
+
+    fn code_style(&self) -> Style {
+        Style::new().fg(self.palette.code)
+    }
+
+    fn dim(&self) -> Style {
+        self.palette.dim()
     }
 
     fn style(&self) -> Style {
@@ -113,29 +117,29 @@ impl Renderer {
                 self.text(&text, style);
             }
             Event::Code(text) => {
-                let style = self.style().patch(code_style());
+                let style = self.style().patch(self.code_style());
                 self.text(&text, style);
             }
             Event::InlineMath(text) | Event::DisplayMath(text) => {
-                let style = self.style().patch(code_style());
+                let style = self.style().patch(self.code_style());
                 self.text(&text, style);
             }
-            Event::Html(text) | Event::InlineHtml(text) => self.text(&text, dim()),
+            Event::Html(text) | Event::InlineHtml(text) => self.text(&text, self.dim()),
             Event::SoftBreak => self.text(" ", Style::new()),
             Event::HardBreak => self.text("\n", Style::new()),
             Event::Rule => {
                 self.start_block();
                 let rule = "─".repeat(self.width.saturating_sub(self.prefix_width()));
                 let mut spans = self.prefix(false);
-                spans.push(Span::styled(rule, dim()));
+                spans.push(Span::styled(rule, self.dim()));
                 self.out.push(Line::from(spans));
                 self.blank = true;
             }
             Event::TaskListMarker(done) => {
                 let mark = if done { "[x] " } else { "[ ] " };
-                self.text(mark, Style::new().fg(Color::Cyan));
+                self.text(mark, self.palette.accent());
             }
-            Event::FootnoteReference(name) => self.text(&format!("[^{name}]"), dim()),
+            Event::FootnoteReference(name) => self.text(&format!("[^{name}]"), self.dim()),
         }
     }
 
@@ -145,7 +149,7 @@ impl Renderer {
             Tag::Heading { level, .. } => {
                 self.start_block();
                 self.push_style(match level {
-                    HeadingLevel::H1 | HeadingLevel::H2 => Style::new().fg(Color::Cyan).bold(),
+                    HeadingLevel::H1 | HeadingLevel::H2 => self.palette.accent().bold(),
                     _ => Style::new().bold(),
                 });
             }
@@ -221,11 +225,11 @@ impl Renderer {
                 self.link = Some((self.runs.len(), dest_url.to_string()));
                 self.push_style(
                     Style::new()
-                        .fg(Color::Blue)
+                        .fg(self.palette.info)
                         .add_modifier(Modifier::UNDERLINED),
                 );
             }
-            Tag::Image { .. } => self.text("[image: ", dim()),
+            Tag::Image { .. } => self.text("[image: ", self.dim()),
             _ => {}
         }
     }
@@ -283,11 +287,11 @@ impl Renderer {
                         .map(|(t, _)| t.as_str())
                         .collect();
                     if !dest.is_empty() && !dest.starts_with('#') && label.trim() != dest {
-                        self.text(&format!(" ({dest})"), dim());
+                        self.text(&format!(" ({dest})"), self.dim());
                     }
                 }
             }
-            TagEnd::Image => self.text("]", dim()),
+            TagEnd::Image => self.text("]", self.dim()),
             _ => {}
         }
     }
@@ -304,15 +308,17 @@ impl Renderer {
 
     /// The containers' prefix for the next line. On a blank line bullets aren't used up.
     fn prefix(&mut self, blank: bool) -> Vec<Span<'static>> {
+        let dim = self.dim();
+        let accent = self.palette.accent();
         let mut spans = Vec::new();
         for container in &mut self.containers {
             match container {
-                Container::Quote => spans.push(Span::styled("│ ", dim())),
+                Container::Quote => spans.push(Span::styled("│ ", dim)),
                 Container::Item { bullet, used } => {
                     if *used || blank {
                         spans.push(Span::raw(" ".repeat(bullet.width())));
                     } else {
-                        spans.push(Span::styled(bullet.clone(), Style::new().fg(Color::Cyan)));
+                        spans.push(Span::styled(bullet.clone(), accent));
                         *used = true;
                     }
                 }
@@ -347,23 +353,37 @@ impl Renderer {
 
     fn code_block(&mut self, lang: &str, code: &str) {
         let room = self.width.saturating_sub(self.prefix_width() + 2).max(4);
-        let gutter = || Span::styled("▎ ", dim());
+        let dim = self.dim();
+        let code_style = self.code_style();
+        let gutter = || Span::styled("▎ ", dim);
         let safe_lang = printable(lang);
         if !safe_lang.is_empty() {
             let mut spans = self.prefix(false);
             spans.push(gutter());
             spans.push(Span::styled(
-                safe_lang,
-                dim().add_modifier(Modifier::ITALIC),
+                safe_lang.clone(),
+                dim.add_modifier(Modifier::ITALIC),
             ));
             self.out.push(Line::from(spans));
         }
+        let mut highlighter = Lang::parse(&safe_lang).map(Highlighter::new);
         for line in code.strip_suffix('\n').unwrap_or(code).split('\n') {
-            for row in hard_rows(&printable(line), room) {
-                let mut spans = self.prefix(false);
-                spans.push(gutter());
-                spans.push(Span::styled(row, code_style()));
-                self.out.push(Line::from(spans));
+            let clean = printable(line);
+            if let Some(hl) = &mut highlighter {
+                let highlighted = hl.highlight_line(&clean, self.palette);
+                for row in wrap_code_spans(highlighted, room) {
+                    let mut spans = self.prefix(false);
+                    spans.push(gutter());
+                    spans.extend(row);
+                    self.out.push(Line::from(spans));
+                }
+            } else {
+                for row in hard_rows(&clean, room) {
+                    let mut spans = self.prefix(false);
+                    spans.push(gutter());
+                    spans.push(Span::styled(row, code_style));
+                    self.out.push(Line::from(spans));
+                }
             }
         }
     }
@@ -398,11 +418,12 @@ impl Renderer {
             }
             widths[widest] -= 1;
         }
+        let dim = self.dim();
         for (r, row) in table.rows.iter().enumerate() {
             let mut spans = self.prefix(false);
             for (i, &w) in widths.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span::styled(" │ ", dim()));
+                    spans.push(Span::styled(" │ ", dim));
                 }
                 let text = truncate(&cell(row, i), w);
                 let pad = w.saturating_sub(text.width());
@@ -422,7 +443,7 @@ impl Renderer {
             if r + 1 == table.header {
                 let mut spans = self.prefix(false);
                 let rule: Vec<String> = widths.iter().map(|&w| "─".repeat(w)).collect();
-                spans.push(Span::styled(rule.join("─┼─"), dim()));
+                spans.push(Span::styled(rule.join("─┼─"), dim));
                 self.out.push(Line::from(spans));
             }
         }
@@ -534,9 +555,42 @@ fn hard_rows(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// Hard-wraps syntax-highlighted spans into rows of at most `width` display columns, preserving styles.
+fn wrap_code_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
+    let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    let mut used = 0usize;
+    for span in spans {
+        let style = span.style;
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width && used > 0 {
+                rows.push(Vec::new());
+                used = 0;
+            }
+            if let Some(row) = rows.last_mut() {
+                if let Some(last) = row.last_mut()
+                    && last.style == style
+                {
+                    last.content.to_mut().push(c);
+                } else {
+                    row.push(Span::styled(c.to_string(), style));
+                }
+            }
+            used += w;
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::appearance::Appearance;
+    use ratatui::style::Color;
+
+    fn render(text: &str, width: usize) -> Vec<Line<'static>> {
+        render_with(text, width, Palette::from(Appearance::default()))
+    }
 
     fn plain(lines: &[Line<'_>]) -> Vec<String> {
         lines

@@ -55,6 +55,7 @@ impl Capture {
 fn spawn_reader(
     mut stream: impl AsyncRead + Unpin + Send + 'static,
     capture: Arc<Mutex<Capture>>,
+    live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
@@ -66,6 +67,9 @@ fn spawn_reader(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(&buf[..n]);
+                    if let Some(tx) = &live {
+                        let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    }
                 }
             }
         }
@@ -103,7 +107,12 @@ impl Ran {
 }
 
 /// Runs `command` with the platform shell in `root`, with the user's environment and no input.
-pub(crate) async fn run(command: &str, root: &Path, cancel: &CancellationToken) -> Ran {
+pub(crate) async fn run(
+    command: &str,
+    root: &Path,
+    cancel: &CancellationToken,
+    live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Ran {
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(command);
@@ -135,11 +144,11 @@ pub(crate) async fn run(command: &str, root: &Path, cancel: &CancellationToken) 
     let mut stdout_task = child
         .stdout
         .take()
-        .map(|s| spawn_reader(s, capture.clone()));
+        .map(|s| spawn_reader(s, capture.clone(), live.clone()));
     let mut stderr_task = child
         .stderr
         .take()
-        .map(|s| spawn_reader(s, capture.clone()));
+        .map(|s| spawn_reader(s, capture.clone(), live));
     let (status, stopped) = tokio::select! {
         res = child.wait() => match res {
             Ok(status) => (Some(status), None),
@@ -205,12 +214,12 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::write(tmp.path().join("here.txt"), "x").expect("write");
         let listing = if cfg!(windows) { "dir /b" } else { "ls" };
-        let ran = run(listing, tmp.path(), &CancellationToken::new()).await;
+        let ran = run(listing, tmp.path(), &CancellationToken::new(), None).await;
         assert_eq!(ran.code, Some(0), "{ran:?}");
         assert!(ran.output.contains("here.txt"));
         assert!(ran.note_for_model(listing).contains("(exit code 0)"));
 
-        let ran = run("exit 3", tmp.path(), &CancellationToken::new()).await;
+        let ran = run("exit 3", tmp.path(), &CancellationToken::new(), None).await;
         assert_eq!(ran.code, Some(3));
         assert!(ran.failed());
     }
@@ -225,7 +234,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             stopper.cancel();
         });
-        let ran = run("sleep 30", tmp.path(), &cancel).await;
+        let ran = run("sleep 30", tmp.path(), &cancel, None).await;
         assert_eq!(ran.stopped, Some("stopped with Ctrl+C"));
     }
 

@@ -94,6 +94,11 @@ pub enum AgentEvent {
         #[serde(skip)]
         change: Option<FileChange>,
     },
+    /// Live redacted output chunk streamed while a tool (such as `shell`) is running.
+    ToolOutputDelta {
+        id: String,
+        text: String,
+    },
     ToolResult {
         id: String,
         name: String,
@@ -223,9 +228,30 @@ pub trait ContextProbe: Send + Sync + std::fmt::Debug {
     fn loaded_context(&self) -> BoxFuture<'static, Option<LoadedContext>>;
 }
 
+/// Outcome of an approval prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    Allow,
+    /// Denied, with an optional message from the user explaining why or what to do instead.
+    Deny(Option<String>),
+}
+
 /// Decides "ask" verdicts. ACP clients and the TUI will prompt the user; `smith exec` refuses.
 pub trait Approver: Send + Sync + std::fmt::Debug {
     fn approve(&self, request: ApprovalRequest) -> BoxFuture<'static, bool>;
+
+    /// Decides an "ask" verdict, optionally returning user feedback when denied. Defaults to delegating to
+    /// [`Self::approve`], so existing approvers need no changes.
+    fn decide(&self, request: ApprovalRequest) -> BoxFuture<'static, ApprovalOutcome> {
+        let fut = self.approve(request);
+        Box::pin(async move {
+            if fut.await {
+                ApprovalOutcome::Allow
+            } else {
+                ApprovalOutcome::Deny(None)
+            }
+        })
+    }
 }
 
 /// Refuses everything that needs approval (non-interactive mode).

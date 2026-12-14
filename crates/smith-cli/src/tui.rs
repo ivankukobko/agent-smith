@@ -51,6 +51,15 @@ pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
     }
 
     tui.set_notifications(loaded.config.notifications);
+    tui.set_history_path(
+        loaded
+            .config
+            .sessions
+            .save
+            .then(crate::setup::state_dir)
+            .flatten()
+            .map(|dir| dir.join("history.jsonl")),
+    );
     tui.message("Starting…")?;
     let (approver, approvals) = smith_tui::approvals();
     let Built {
@@ -250,7 +259,9 @@ fn choose_model(
             )
         };
         let choices = lines.iter().map(|(_, c)| c.clone()).collect();
-        let Some((index, _)) = tui.pick(Picker::new("Choose a model", body, choices))? else {
+        let Some((index, _)) =
+            tui.pick(Picker::new("Choose a model", body, choices).with_filter())?
+        else {
             return Ok(false);
         };
         let (chosen, key) = match lines[index].0 {
@@ -297,7 +308,8 @@ fn ask_key(tui: &mut Tui, hosted: Hosted) -> Result<Option<(Found, String)>> {
                     format!("Choose a {label} model"),
                     "The key works. Pick a model; /model switches later.",
                     choices,
-                );
+                )
+                .with_filter();
                 let Some((index, _)) = tui.pick(picker)? else {
                     return Ok(None);
                 };

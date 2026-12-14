@@ -64,7 +64,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "worktree",
         "a chat in its own git worktree · /worktree new [name] · /worktree commit [message] · /worktree remove",
     ),
-    ("panel", "show or hide the side panel (F2)"),
+    (
+        "copy",
+        "copy to clipboard · /copy [code|all] (default: last reply)",
+    ),
+    (
+        "panel",
+        "show, hide or resize the side panel (F2 · /panel <width>)",
+    ),
     ("help", "keys and commands"),
     ("quit", "leave smith"),
 ];

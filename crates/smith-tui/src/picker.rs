@@ -2,6 +2,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::complete;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub label: String,
@@ -29,6 +31,12 @@ pub struct Picker {
     pub save_key: bool,
     /// Whether `d` deletes the chosen row (the resume picker).
     pub delete_key: bool,
+    /// Offer `/` to fuzzy-filter the choices.
+    pub filterable: bool,
+    /// Whether `/` filter input is currently active.
+    pub filtering: bool,
+    /// The current filter query when [`Self::filtering`] is true.
+    pub filter: String,
 }
 
 /// What a key did to a picker.
@@ -56,7 +64,51 @@ impl Picker {
             selected: 0,
             save_key: false,
             delete_key: false,
+            filterable: false,
+            filtering: false,
+            filter: String::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_filter(mut self) -> Self {
+        self.filterable = true;
+        self
+    }
+
+    /// Indices into [`Self::choices`] matching the current filter, in display order.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        if self.filter.is_empty() {
+            return (0..self.choices.len()).collect();
+        }
+        let mut scored: Vec<(i64, usize)> = self
+            .choices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, choice)| {
+                let label = complete::score(&self.filter, &choice.label).map(|s| s + 10_000);
+                let detail = complete::score(&self.filter, &choice.detail);
+                let best = match (label, detail) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                best.map(|s| (s, i))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// Moves the selection up or down by one row within the visible choices.
+    pub fn move_selection(&mut self, up: bool) {
+        let last = self.visible_indices().len().saturating_sub(1);
+        self.selected = if up {
+            self.selected.saturating_sub(1)
+        } else {
+            (self.selected + 1).min(last)
+        };
     }
 
     #[must_use]
@@ -81,41 +133,89 @@ impl Picker {
         if key.kind == KeyEventKind::Release {
             return Picked::Open;
         }
-        let last = self.choices.len().saturating_sub(1);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let visible = self.visible_indices();
+        let last = visible.len().saturating_sub(1);
+        self.selected = self.selected.min(last);
+
+        if self.filtering {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filtering = false;
+                    self.filter.clear();
+                    self.selected = 0;
+                }
+                KeyCode::Char('c') if ctrl => return Picked::Cancelled,
+                KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+                KeyCode::Down => self.selected = (self.selected + 1).min(last),
+                KeyCode::Char('p') if ctrl => self.selected = self.selected.saturating_sub(1),
+                KeyCode::Char('n') if ctrl => self.selected = (self.selected + 1).min(last),
+                KeyCode::Home => self.selected = 0,
+                KeyCode::End => self.selected = last,
+                KeyCode::PageUp => self.selected = self.selected.saturating_sub(10),
+                KeyCode::PageDown => self.selected = (self.selected + 10).min(last),
+                KeyCode::Enter => {
+                    if let Some(&index) = visible.get(self.selected) {
+                        return Picked::Chosen { index, save: false };
+                    }
+                }
+                KeyCode::Char('s') if ctrl && self.save_key => {
+                    if let Some(&index) = visible.get(self.selected) {
+                        return Picked::Chosen { index, save: true };
+                    }
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.filter.clear();
+                    self.selected = 0;
+                }
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                    self.selected = 0;
+                }
+                KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                    self.filter.push(c);
+                    self.selected = 0;
+                }
+                _ => {}
+            }
+            return Picked::Open;
+        }
+
         match key.code {
+            KeyCode::Char('/') if self.filterable && !ctrl && !alt => {
+                self.filtering = true;
+                self.selected = 0;
+            }
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(last),
             KeyCode::Home => self.selected = 0,
             KeyCode::End => self.selected = last,
             KeyCode::PageUp => self.selected = self.selected.saturating_sub(10),
             KeyCode::PageDown => self.selected = (self.selected + 10).min(last),
-            KeyCode::Enter if !self.choices.is_empty() => {
-                return Picked::Chosen {
-                    index: self.selected,
-                    save: false,
-                };
+            KeyCode::Enter => {
+                if let Some(&index) = visible.get(self.selected) {
+                    return Picked::Chosen { index, save: false };
+                }
             }
-            KeyCode::Char('d') if self.delete_key && !self.choices.is_empty() => {
-                return Picked::Delete {
-                    index: self.selected,
-                };
+            KeyCode::Char('d') if self.delete_key => {
+                if let Some(&index) = visible.get(self.selected) {
+                    return Picked::Delete { index };
+                }
             }
-            KeyCode::Char('s') if self.save_key && !self.choices.is_empty() => {
-                return Picked::Chosen {
-                    index: self.selected,
-                    save: true,
-                };
+            KeyCode::Char('s') if self.save_key => {
+                if let Some(&index) = visible.get(self.selected) {
+                    return Picked::Chosen { index, save: true };
+                }
             }
             KeyCode::Char(c @ '1'..='9') => {
-                let index = usize::from(c as u8 - b'1');
-                if index < self.choices.len() {
+                let pos = usize::from(c as u8 - b'1');
+                if let Some(&index) = visible.get(pos) {
                     return Picked::Chosen { index, save: false };
                 }
             }
             KeyCode::Esc | KeyCode::Char('q') => return Picked::Cancelled,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Picked::Cancelled;
-            }
+            KeyCode::Char('c') if ctrl => return Picked::Cancelled,
             _ => {}
         }
         Picked::Open
@@ -255,6 +355,54 @@ mod tests {
             p.handle_key(key(KeyCode::Char('d'))),
             Picked::Delete { index: 0 }
         );
+    }
+
+    #[test]
+    fn filtering_narrows_choices_and_returns_original_index() {
+        let mut p = Picker::new(
+            "Model",
+            "",
+            vec![
+                Choice::new("anthropic/claude-sonnet", "remote"),
+                Choice::new("ollama/qwen3-coder", "local loaded"),
+                Choice::new("openai/gpt-5", "remote"),
+            ],
+        )
+        .with_save_key()
+        .with_filter();
+
+        // `/` enters filter mode; typing filters by label or detail.
+        assert_eq!(p.handle_key(key(KeyCode::Char('/'))), Picked::Open);
+        assert!(p.filtering);
+        for c in "qwen".chars() {
+            assert_eq!(p.handle_key(key(KeyCode::Char(c))), Picked::Open);
+        }
+        assert_eq!(p.visible_indices(), [1]);
+        // Enter chooses the original index (1), not 0.
+        assert_eq!(
+            p.handle_key(key(KeyCode::Enter)),
+            Picked::Chosen {
+                index: 1,
+                save: false
+            }
+        );
+        // Ctrl+S saves as default directly from filter mode.
+        assert_eq!(
+            p.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            Picked::Chosen {
+                index: 1,
+                save: true
+            }
+        );
+        // First Esc clears the filter and exits filter mode; second Esc cancels the picker.
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), Picked::Open);
+        assert!(!p.filtering && p.filter.is_empty());
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), Picked::Cancelled);
+
+        // A non-filterable picker ignores `/`.
+        let mut plain = Picker::new("Confirm", "", vec![Choice::new("Yes", "")]);
+        assert_eq!(plain.handle_key(key(KeyCode::Char('/'))), Picked::Open);
+        assert!(!plain.filtering);
     }
 
     #[test]

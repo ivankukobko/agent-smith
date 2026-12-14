@@ -1299,7 +1299,9 @@ impl<'a> Updates<'a> {
                 acp::UsageUpdate::new(context_tokens, window)
                     .cost(cost_usd.map(|usd| acp::Cost::new(usd, "USD"))),
             ),
-            AgentEvent::TurnStarted { .. } | AgentEvent::Usage { .. } => return,
+            AgentEvent::TurnStarted { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::ToolOutputDelta { .. } => return,
         };
         self.send(update);
     }
