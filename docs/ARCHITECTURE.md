@@ -288,7 +288,8 @@ Rules that hold the shape together:
   the CLI implements with the TUI's switcher) and effort, plus session modes for older clients.
   *(done)* `smith eval`: tasks in `evals/` (`task.toml` + `files/`), each run in a fresh temporary git
   repository and judged by a check command run in the sandbox.
-  *(done)* `smith update`: the release for this platform from GitHub's API, checked against its minisign-signed
+  *(done)* `smith update`: the release for this platform from github.com (the tag `releases/latest` redirects
+  to, not GitHub's rate-limited API), checked against its minisign-signed
   `sha256.sum` (key compiled in, `minisign-verify`) and, when `gh` is ready, its build attestation, unpacked in-process (`tar` + `lzma-rs`; Windows' `tar.exe` for zip),
   version-checked, and renamed over the binary the installer's receipt names.
   Open: a native Windows sandbox (AppContainer) or a WSL backend; a VS Code extension of its own; signing and

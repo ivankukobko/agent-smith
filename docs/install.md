@@ -82,6 +82,9 @@ installs one with the attestation checked by `gh` instead, and refuses if `gh` c
 `--skip-attestation` too installs with only the checksum checked, which shows nothing about who made the
 release.
 
+`smith update` talks to github.com the way the installer does, not to GitHub's API, so the API's limit of 60
+requests an hour (shared by everyone on the same network address) doesn't stop it.
+
 A `smith` you built or installed some other way is left alone. Running sessions and editors keep the old version
 until they start `smith` again.
 
