@@ -451,10 +451,9 @@ fn unpack(archive: &[u8], dir: &Path) -> Result<PathBuf> {
 
 /// Asks the new binary its version: it must run here and be the one expected.
 fn check_version(binary: &Path, version: &Version) -> Result<()> {
-    let out = Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
+    let mut command = Command::new(binary);
+    command.arg("--version").stdin(Stdio::null());
+    let out = retry_while_busy(|| command.output(), Duration::from_millis(10))
         .context("the new smith doesn't run here")?;
     let said = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() || said.trim() != format!("smith {version}") {
@@ -464,6 +463,28 @@ fn check_version(binary: &Path, version: &Version) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Runs `run` again while it fails with "Text file busy", for up to about half a second (with `pause` of 10 ms).
+///
+/// Linux refuses to run a program while any process has it open for writing. Just after smith writes the new
+/// binary, a process that another thread starts at that moment can still hold a copy of the file it wrote,
+/// until that process runs its own program. That lasts milliseconds, so waiting is enough.
+fn retry_while_busy<T>(
+    mut run: impl FnMut() -> std::io::Result<T>,
+    pause: Duration,
+) -> std::io::Result<T> {
+    const ATTEMPTS: u32 = 10;
+    let mut attempt = 1;
+    loop {
+        match run() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < ATTEMPTS => {
+                std::thread::sleep(pause * attempt);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Puts `new` where `exe` is. On Unix a rename replaces it (running copies keep the old file); Windows can't
@@ -967,7 +988,7 @@ mod tests {
             |_| Ok(()),
         )
         .expect_err("wrong version");
-        assert!(err.to_string().contains("smith 1.0.0"), "{err}");
+        assert!(err.to_string().contains("smith 1.0.0"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&exe).expect("read"), "old");
 
         // Nor does an archive that doesn't match its line in sha256.sum.
@@ -982,7 +1003,7 @@ mod tests {
             |_| Ok(()),
         )
         .expect_err("checksum");
-        assert!(err.to_string().contains("doesn't match"), "{err}");
+        assert!(err.to_string().contains("doesn't match"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&exe).expect("read"), "old");
 
         let work = tempfile::tempdir_in(dir.path()).expect("work");
@@ -1004,6 +1025,87 @@ mod tests {
         assert!(attested);
         let out = Command::new(&exe).arg("--version").output().expect("run");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "smith 9.9.9");
+    }
+
+    /// A process started by another thread can keep the new binary open for writing for a moment, which makes
+    /// Linux refuse to run it ("Text file busy"). That made the test above fail now and then in CI.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_binary_still_open_for_writing_is_run_once_it_is_closed() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = dir.path().join("smith.new");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&binary)
+            .expect("create");
+        file.write_all(b"#!/bin/sh\necho 'smith 9.9.9'\n")
+            .expect("write");
+        file.sync_all().expect("sync");
+        let busy = Command::new(&binary)
+            .output()
+            .expect_err("Linux refuses to run a file open for writing");
+        assert_eq!(busy.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(file);
+        });
+        let version = Version::parse("9.9.9").expect("version");
+        let checked = check_version(&binary, &version);
+        closer.join().expect("join");
+        checked.expect("runs once the file is closed");
+    }
+
+    #[test]
+    fn a_busy_program_is_retried_and_other_errors_are_not() {
+        use std::io::{Error, ErrorKind};
+        let pause = Duration::from_millis(1);
+
+        let mut calls = 0;
+        let ran = retry_while_busy(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(Error::from(ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok("ran")
+                }
+            },
+            pause,
+        );
+        assert_eq!(ran.expect("third try"), "ran");
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let busy = retry_while_busy(
+            || -> std::io::Result<()> {
+                calls += 1;
+                Err(Error::from(ErrorKind::ExecutableFileBusy))
+            },
+            pause,
+        );
+        assert_eq!(
+            busy.expect_err("gives up").kind(),
+            ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(calls, 10);
+
+        let mut calls = 0;
+        let missing = retry_while_busy(
+            || -> std::io::Result<()> {
+                calls += 1;
+                Err(Error::from(ErrorKind::NotFound))
+            },
+            pause,
+        );
+        assert_eq!(
+            missing.expect_err("not retried").kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(calls, 1);
     }
 
     #[tokio::test]
