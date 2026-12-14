@@ -1,0 +1,98 @@
+# What the agent can do
+
+[← README](../README.md)
+
+The agent's built-in tools, and the rules each one follows. Whether a call runs, asks or is refused is decided
+by the policy and the approval mode: see [safety](safety.md).
+
+| Tool | Does |
+|---|---|
+| `read_file`, `glob`, `grep` | read and search the workspace |
+| `edit_file`, `write_file` | replace exact text in a file; create or replace a file |
+| `shell` | run a command |
+| `git_init` | create a git repository |
+| `web_fetch` | read a web page |
+| `subagent` | hand a task to a helper with a fresh context |
+| `todo_write` | keep a to-do list for multi-step work |
+
+MCP servers add more: see [MCP servers](mcp.md).
+
+- [The workspace](#the-workspace)
+- [Changing files](#changing-files)
+- [Running commands](#running-commands)
+- [Web pages](#web-pages)
+- [Subagents](#subagents)
+
+## The workspace
+
+The agent works in one folder, the *workspace*, and can't reach outside it. It is found from where you start
+`smith` (or `-C <dir>`), as the first of:
+
+1. the nearest folder above with `.agent-smith/`;
+2. the nearest with `.git`;
+3. the current directory.
+
+Started outside any project, that can be your whole home directory: `smith` warns when the workspace is your
+home directory, a folder above it, or a filesystem root.
+
+## Changing files
+
+The agent changes files with `edit_file` (replace exact text) and `write_file` (create or replace a file).
+
+- **Read before write.** A file must have been read by the agent before it can be changed, and a change is
+  refused if the file changed on disk since, so it never overwrites work it hasn't seen.
+- **Protected paths.** `.git`, `.agent-smith` and every `read_deny` path are protected, including through
+  symlinks.
+- **Undo.** Every change can be undone: see [checkpoints](safety.md#checkpoints-and-undo).
+
+## Running commands
+
+The agent runs commands with `shell` (bash, or `sh`; `cmd` on Windows). Commands get:
+
+- a minimal environment: `PATH`, `HOME`, locale and toolchain variables, never API keys;
+- no stdin, and `CI=1`, `PAGER=cat` and `GIT_EDITOR=true`;
+- a timeout (120 s by default);
+- when they finish, time out or are cancelled, everything they started is stopped.
+
+Which commands run, and inside what, is in [safety](safety.md#commands-and-the-policy).
+
+New repositories don't need a command: the `git_init` tool creates one itself (no hooks, no template), approved
+like an edit.
+
+## Web pages
+
+`web_fetch` reads a web page (docs, an issue, an API reference). HTML comes back as Markdown, without scripts,
+navigation and footers, with the page title on top; long pages come in parts.
+
+Each fetch asks first, in every mode (not at all in `read-only`), unless you allow the domain:
+
+```toml
+[policy.web]
+allow = ["docs.rs", "rust-lang.org"]   # fetch without asking; subdomains included
+deny = ["pastebin.com"]               # never; "*" turns web_fetch off
+```
+
+- A project can add `deny` entries, but its `allow` entries are ignored.
+- Host names that point to private or local addresses aren't reached (`localhost` and an IP address written in
+  the URL are, after you approve them).
+- A redirect to another host, another port or from https to http isn't followed: the agent gets the new URL and
+  fetches it as a new call.
+
+**Behind a proxy** (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`), pages are fetched through it. Host
+names are still resolved and checked here first (one with any private address is refused), but one that only
+the proxy can resolve is left to it. `localhost` isn't fetched through a proxy on another machine, where it
+would mean that machine. `web_fetch` uses only these variables, not the proxy in the macOS or Windows system
+settings.
+
+## Subagents
+
+The agent can hand a self-contained task ("find where X is handled", a well-defined change) to a helper with a
+fresh context, through its `subagent` tool. Only the helper's final report comes back, so the main
+conversation stays small.
+
+- The helper has the same tools, rules and approvals, but can't start helpers itself.
+- Its tool calls show in the conversation under the task's name.
+- Its edits count as the prompt's, so `/undo` and `/rewind` cover them.
+- Its tokens and calls count towards the session's limits.
+
+Turn it off with `subagents = false`.

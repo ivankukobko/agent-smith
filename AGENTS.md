@@ -55,8 +55,9 @@ things are the way they are.
    `docker compose --profile dev run --rm -e SMITH_REQUIRE_SANDBOX=1 dev sh -c 'cargo clippy --workspace --all-targets && cargo test --workspace'`
 5. A config change: regenerate the schema with `cargo run -q -p smith-cli -- config schema > config.schema.json`
    (CI checks it), and update `config.example.toml`.
-6. A change in behaviour: update [README.md](README.md), and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) when it
-   changes what is protected or a known risk.
+6. A change in behaviour: update the user docs in [docs/](docs/) (the README lists which page covers what; keep
+   the README itself to the intro, install, basic usage and that list), and
+   [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) when it changes what is protected or a known risk.
 
 Every fix gets a regression test, and the test must fail without the fix: check that it does. Sandbox escapes
 go in `crates/smith-cli/tests/sandbox.rs` (the real `smith sandbox run` against a fake home with secrets);

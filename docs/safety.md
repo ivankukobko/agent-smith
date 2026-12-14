@@ -1,0 +1,198 @@
+# Safety: approvals, policy and sandbox
+
+[← README](../README.md)
+
+Every tool call goes through one choke point: the **policy** decides allow, ask or deny, and anything that runs
+does so in an OS **sandbox**. This page is how to use that. For what is and isn't guaranteed, read the
+[threat model](THREAT_MODEL.md).
+
+- [Approval modes](#approval-modes)
+- [Commands and the policy](#commands-and-the-policy)
+- [Your own rules](#your-own-rules)
+- [The sandbox](#the-sandbox)
+- [Localhost](#localhost)
+- [Running a command outside the sandbox](#running-a-command-outside-the-sandbox)
+- [When smith itself runs in a container](#when-smith-itself-runs-in-a-container)
+- [Secrets in tool output](#secrets-in-tool-output)
+- [Checkpoints and undo](#checkpoints-and-undo)
+- [The audit log](#the-audit-log)
+
+## Approval modes
+
+| Mode | File changes | Commands |
+|---|---|---|
+| `ask` (default) | asks for each | asks for each |
+| `auto-edit` | allowed | asks |
+| `auto` | allowed | run without asking, but only where a sandbox is active |
+| `plan` | none: the agent reads, then proposes a plan | none |
+| `read-only` | never | never |
+
+Set it with `--approval`, `AGENT_SMITH_APPROVAL`, the config, or Shift+Tab in the terminal UI. `smith exec`
+can't ask anyone, so in `ask` mode it refuses changes.
+
+```bash
+smith --approval auto-edit exec "rename parse_args to parse_cli_args"
+```
+
+## Commands and the policy
+
+For each `shell` call the policy decides:
+
+1. **The line is split into its commands.** `cargo test 2>&1 | tail && git status` is `cargo test`, `tail`,
+   `git status`. Each is checked against your `[policy.commands]` rules, and the strictest answer wins.
+2. **Lines it can't see through always ask, even in `auto` mode:**
+   - `$(…)`, subshells, here-documents, `sh -c`, `xargs`, `env`, `find -exec`, `git -c`;
+   - inline code: `python -c`, `node -e`, `perl -ne`, an `awk` program that calls `system()`, pipes or prints
+     to a file;
+   - setting a variable that changes what runs: `export PATH=…`, `LD_PRELOAD`, `GIT_*`, `NODE_OPTIONS`;
+   - a program that runs the command somewhere the sandbox doesn't reach: `docker`, `ssh`, `osascript`.
+
+   Scripts run like any other program: `python3 -m pytest` and `node build.js` are decided like `npm test`.
+3. **Files are checked.** Files named in redirects or as arguments are checked against `read_deny` and
+   `write_deny`, so `cat .env` or `echo x > .git/hooks/pre-commit` are refused outright.
+4. **Otherwise the approval mode decides.**
+
+Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
+
+## Your own rules
+
+```toml
+[policy.commands]
+allow = [["cargo", "test"], ["cargo", "check"], ["git", "status"], ["git", "diff"]]
+deny = [["git", "push"], ["rm", "-rf"]]
+```
+
+- **Allow rules** match only their exact prefix: `git -C ../other status` asks.
+- **Deny and ask rules** match however the command is spelled: `git -C . push`, `git --no-pager push` and
+  `rm -r -f`, `rm -fr` or `rm -R --force` are all caught by the rules above.
+
+**"Always allow"** in an editor covers the program and its subcommand for the session (`cargo test`, not all of
+`cargo`). It is not offered for lines that:
+
+- can't be checked, or matched an `ask` rule;
+- write a file through a redirect;
+- run `rm`, `mv`, `cp`, `ln`, `chmod`, `tee` and the like;
+- start with options instead of a subcommand (`git --no-pager log`; simple read-only tools such as `ls -la`
+  excepted).
+
+For web pages it covers the one host.
+
+## The sandbox
+
+On **Linux** (Landlock + seccomp; kernel 5.13+, also inside Docker) and **macOS** (Seatbelt), every command
+runs in a sandbox. A command:
+
+- can write only in the workspace, temp directories and build caches;
+- can't read `~/.ssh`, `~/.aws` and the other `read_deny` paths;
+- has no network;
+- can't see the agent's environment;
+- can't write to your terminal (`/dev/tty`);
+- runs under resource limits (`[sandbox.limits]`: process count, file size, and optionally memory and CPU time),
+  so a fork bomb or a runaway write stops there.
+
+**macOS** also keeps it out of `.env` files and `.git/hooks` inside the workspace, and out of other programs'
+services (the keychain, the pasteboard, opening apps, the preferences daemon, so `defaults write` changes
+nothing). With `network = true` it may ask the system whether a server's certificate is trusted.
+
+**Linux** can't deny those (Landlock can only grant access), so there smith puts `.git/hooks`, `.git/config` and
+`.agent-smith` back after each command that changed them, and tells the model. `.env` stays readable (see the
+[threat model](THREAT_MODEL.md)).
+
+**Docker Desktop.** Landlock can't see into a project on Docker Desktop's file sharing: smith then warns and
+asks. Use [container mode](#when-smith-itself-runs-in-a-container) there.
+
+```bash
+smith sandbox                                   # what commands may do here
+smith sandbox run -- cat ~/.ssh/id_ed25519      # try something in it: Operation not permitted
+```
+
+```toml
+[sandbox]
+network = true                     # let commands use the network (package installs, git fetch)
+writable_roots = ["~/go/pkg/mod"]  # more writable directories
+```
+
+## Localhost
+
+Without the network, localhost depends on the system:
+
+- **Linux:** each command gets a private localhost of its own where unprivileged user namespaces are allowed, so
+  tests can start a server and reach it, while servers on your machine's localhost stay out of reach. Docker's
+  default profile and Ubuntu's AppArmor restriction don't allow them; commands there get no localhost at all.
+- **macOS:** there is a single localhost for everything, so it is closed unless you set
+  `sandbox.allow_localhost = true`. That lets commands reach every service listening on localhost too (local
+  model servers, databases, other agents' servers), so turn it on only if you need it. A project can't turn it
+  on.
+
+`smith sandbox` and `smith doctor` say which you have.
+
+## Running a command outside the sandbox
+
+When the sandbox is in the way of something you need (`git init`, a tool that must reach the network), the
+model can ask to run that one command outside it, saying why.
+
+- **That always asks you**, in every approval mode, `auto` included. The prompt says "outside the sandbox" and
+  shows the model's reason.
+- "Always" covers only the same program and subcommand outside the sandbox, for the session.
+- Deny rules and `read_deny` / `write_deny` still apply, and read-only mode refuses.
+- Approved, the command runs with your full permissions (no file or network limits, no resource limits), still
+  with the reduced environment, the timeout and the audit log.
+
+`sandbox.allow_unsandboxed = false` turns this off; a project can only turn it off.
+
+## When smith itself runs in a container
+
+With `sandbox.mode = "container"` (as the [Docker wrapper](install.md#run-in-docker) sets on macOS), the
+container is the sandbox. smith adds no file rules, so commands can use whatever is mounted into it. They still
+get no network, a scrubbed environment, and no way to read smith's process (where the API keys are) or signal
+it. Use it on Docker Desktop, where the OS sandbox can't work with the project's files.
+
+What is mounted is what's at stake. In the wrapper that is the project, the checkpoint and session directory,
+and (in the interactive UI and `smith trust`) the config directory, so a command could change your config or
+trusted projects for later runs.
+
+smith refuses this mode outside a container.
+
+## Secrets in tool output
+
+Tool output is checked for secrets before the model sees it. These become `[redacted: …]`, also in the audit
+log:
+
+- API keys and tokens in known formats (GitHub, OpenAI, Anthropic, AWS, Slack, Stripe, …);
+- private keys;
+- the values of smith's own secret environment variables.
+
+It is best effort; `policy.redact_secrets = false` turns it off. How keys are stored is in
+[configuration](configuration.md#secrets).
+
+## Checkpoints and undo
+
+```bash
+smith undo --list   # checkpoints, newest first: one per prompt that changed files
+smith undo          # put back the files the latest one changed (run again to go further back)
+```
+
+Before the first change in each prompt, the original of every file it touches is saved to a checkpoint in
+`~/.local/state/agent-smith/checkpoints/` (`$XDG_STATE_HOME` or `$AGENT_SMITH_STATE_DIR` if set). Undo restores
+those originals and deletes files the agent created. Edits you made to those files afterwards are overwritten.
+
+**Commands are covered too.** Before each one smith notes the state of the workspace's files and keeps a private
+copy of their contents, and afterwards checkpoints every file the command changed, removed or created. Left
+out:
+
+- `.gitignore`d files (build output);
+- `.git`;
+- `read_deny` paths such as `.env`;
+- the content of files over 8 MiB (the command's output says when one can't be restored).
+
+## The audit log
+
+```bash
+smith audit         # every tool call agents made here: what was decided, how it ended
+smith audit --json  # the raw lines
+```
+
+The log (`~/.local/state/agent-smith/audit/<workspace>.jsonl`, private to you) records each tool call's input,
+the policy's decision and reason, whether you approved it, and how it ended. File contents, the text of edits,
+long strings and values under secret-looking keys (`password`, `token`, `api_key`, `authorization`, `cookie`,
+…) are recorded as their length and hash.
