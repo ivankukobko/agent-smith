@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use app::{App, Entry, Mode, Status, ToolState, WorktreeCommand};
 pub use panel::{LoadedModel, Server};
-pub use picker::{Choice, Picked, Picker};
+pub use picker::{Choice, Picked, Picker, SecretInput, Typed};
 pub use viewer::{LineKind, Viewer};
 
 /// What the TUI asks of the program hosting it, which knows the config: models to offer, and rebuilding the
@@ -996,6 +996,17 @@ impl Tui {
         runtime.block_on(pick_on(terminal, events, picker))
     }
 
+    /// A full-screen input for a secret, such as an API key. `None`: the user went back.
+    pub fn ask_secret(&mut self, input: SecretInput) -> io::Result<Option<String>> {
+        let Self {
+            runtime,
+            terminal,
+            events,
+            ..
+        } = self;
+        runtime.block_on(ask_secret_on(terminal, events, input))
+    }
+
     /// The chat, until the user quits.
     pub fn run(
         mut self,
@@ -1058,6 +1069,34 @@ where
                 Picked::Chosen { index, save } => return Ok(Some((index, save))),
                 Picked::Cancelled => return Ok(None),
             },
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e),
+            None => return Ok(None),
+        }
+    }
+}
+
+/// [`Tui::ask_secret`] on any backend and input stream.
+pub async fn ask_secret_on<B>(
+    terminal: &mut Terminal<B>,
+    mut input: impl Stream<Item = io::Result<Event>> + Unpin,
+    mut secret: SecretInput,
+) -> io::Result<Option<String>>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    loop {
+        terminal
+            .draw(|frame| ui::draw_secret(frame, frame.area(), &secret))
+            .map_err(io::Error::other)?;
+        match input.next().await {
+            Some(Ok(Event::Key(key))) => match secret.handle_key(key) {
+                Typed::Open => {}
+                Typed::Done(value) => return Ok(Some(value)),
+                Typed::Cancelled => return Ok(None),
+            },
+            Some(Ok(Event::Paste(text))) => secret.paste(&text),
             Some(Ok(_)) => {}
             Some(Err(e)) => return Err(e),
             None => return Ok(None),

@@ -1,8 +1,9 @@
 //! Which models smith can offer (`/model`, first-run setup), and saving a choice in the user config.
 //!
 //! Offered: the models in the config; what local OpenAI-compatible servers (Ollama, LM Studio) report; LM Studio
-//! on its default port even when it isn't configured; and Anthropic's models when `ANTHROPIC_API_KEY` is set.
-//! Local servers are asked only on loopback addresses, with short timeouts.
+//! on its default port even when it isn't configured; and the models of hosted providers (Anthropic, OpenAI,
+//! Gemini) that have a key, in the config or in their usual environment variable (`ANTHROPIC_API_KEY`, …).
+//! Local servers are asked only on loopback addresses, with short timeouts; hosted ones only at their own API.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,8 @@ use smith_config::{Config, ProviderConfig, ProviderKind, SecretRef};
 use smith_core::{Session, SessionConfig};
 use smith_core::{SessionInfo, SessionStore};
 use smith_tui::{Choice, LoadedModel, Mode, Server};
+
+use crate::hosted::{self, Hosted};
 
 const LMSTUDIO_URL: &str = "http://localhost:1234/v1";
 const ANTHROPIC_MODELS: [(&str, &str); 3] = [
@@ -34,19 +37,30 @@ pub(crate) struct Found {
     pub context_window: Option<u64>,
     /// The provider to add to the config when it isn't there yet.
     pub new_provider: Option<NewProvider>,
+    /// A local server has it loaded, so it answers without a wait.
+    pub loaded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NewProvider {
     LmStudio,
-    Anthropic,
+    Hosted(Hosted, KeyFrom),
+}
+
+/// Where a hosted provider's key is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyFrom {
+    /// This environment variable.
+    Env(&'static str),
+    /// The OS keyring, under the provider's name.
+    Keyring,
 }
 
 impl NewProvider {
     pub(crate) fn name(self) -> &'static str {
         match self {
             NewProvider::LmStudio => "lmstudio",
-            NewProvider::Anthropic => "anthropic",
+            NewProvider::Hosted(hosted, _) => hosted.name(),
         }
     }
 
@@ -59,27 +73,77 @@ impl NewProvider {
                 api: None,
                 models: BTreeMap::new(),
             },
-            NewProvider::Anthropic => ProviderConfig {
-                kind: ProviderKind::Anthropic,
+            NewProvider::Hosted(hosted, key) => ProviderConfig {
+                kind: hosted.kind(),
                 base_url: None,
-                api_key: Some(SecretRef::Env("ANTHROPIC_API_KEY".to_owned())),
+                api_key: Some(match key {
+                    KeyFrom::Env(var) => SecretRef::Env(var.to_owned()),
+                    KeyFrom::Keyring => SecretRef::Keyring(hosted.name().to_owned()),
+                }),
                 api: None,
                 models: BTreeMap::new(),
             },
         }
     }
+
+    /// The `api_key` to write in the config.
+    fn api_key(self) -> Option<String> {
+        match self {
+            NewProvider::LmStudio => None,
+            NewProvider::Hosted(_, KeyFrom::Env(var)) => Some(format!("${{env:{var}}}")),
+            NewProvider::Hosted(hosted, KeyFrom::Keyring) => {
+                Some(format!("keyring:{}", hosted.name()))
+            }
+        }
+    }
+}
+
+/// The model to start with when none is set and nobody can be asked (an editor): one a local server has loaded,
+/// else the first one found on this machine, else the first one found.
+pub(crate) fn first_choice<'a>(config: &Config, found: &'a [Found]) -> Option<&'a Found> {
+    let local = |f: &Found| match f.new_provider {
+        Some(NewProvider::LmStudio) => true,
+        Some(NewProvider::Hosted(..)) => false,
+        None => {
+            f.id.split_once('/')
+                .and_then(|(p, _)| config.providers.get(p))
+                .is_some_and(|p| {
+                    p.kind == ProviderKind::OpenaiCompatible
+                        && p.base_url.as_deref().is_some_and(is_loopback)
+                })
+        }
+    };
+    found
+        .iter()
+        .find(|f| f.loaded)
+        .or_else(|| found.iter().find(|f| local(f)))
+        .or_else(|| found.first())
+}
+
+/// The keys of hosted providers in this process's environment, by variable name.
+fn hosted_keys_from_env() -> BTreeMap<String, String> {
+    Hosted::ALL
+        .iter()
+        .flat_map(|h| h.env_vars())
+        .filter_map(|&var| {
+            let value = std::env::var(var).ok().filter(|v| !v.trim().is_empty())?;
+            Some((var.to_owned(), value))
+        })
+        .collect()
 }
 
 /// Everything smith could use now, configured models first.
-pub(crate) async fn find(config: &Config, env: &BTreeMap<String, String>) -> Vec<Found> {
-    find_at(config, env, Some(LMSTUDIO_URL)).await
+pub(crate) async fn find(config: &Config) -> Vec<Found> {
+    find_at(config, &hosted_keys_from_env(), Some(LMSTUDIO_URL), None).await
 }
 
-/// [`find`], looking for an unconfigured LM Studio at `lmstudio` (tests pass `None`).
+/// [`find`] with the hosted providers' keys `keys` (by environment variable), looking for an unconfigured LM
+/// Studio at `lmstudio`, and for hosted providers' models at `hosted_origin` instead of their own APIs (tests).
 async fn find_at(
     config: &Config,
-    env: &BTreeMap<String, String>,
+    keys: &BTreeMap<String, String>,
     lmstudio: Option<&str>,
+    hosted_origin: Option<&str>,
 ) -> Vec<Found> {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
@@ -102,6 +166,8 @@ async fn find_at(
         None => found.push(f),
     };
     let mut lmstudio_configured = false;
+    // Hosted providers to ask for their models: (provider name, which, key, provider to add).
+    let mut hosted_asks: Vec<(String, Hosted, String, Option<NewProvider>)> = Vec::new();
     for (name, provider) in &config.providers {
         for (model, info) in &provider.models {
             add(Found {
@@ -109,6 +175,7 @@ async fn find_at(
                 detail: "configured".into(),
                 context_window: info.context_window,
                 new_provider: None,
+                loaded: false,
             });
         }
         match provider.kind {
@@ -117,12 +184,13 @@ async fn find_at(
                     continue;
                 };
                 lmstudio_configured |= is_lmstudio_port(base);
-                for (model, detail, context_window) in probe(&client, base).await {
+                for (model, detail, context_window, loaded) in probe(&client, base).await {
                     add(Found {
                         id: format!("{name}/{model}"),
                         detail,
                         context_window,
                         new_provider: None,
+                        loaded,
                     });
                 }
             }
@@ -133,38 +201,93 @@ async fn find_at(
                         detail: detail.into(),
                         context_window: None,
                         new_provider: None,
+                        loaded: false,
                     });
+                }
+            }
+            // Asked below, all at once. Only at the provider's own API: the key isn't sent to a `base_url`.
+            ProviderKind::Openai | ProviderKind::Gemini if provider.base_url.is_none() => {
+                if let (Some(hosted), Some(key)) =
+                    (Hosted::from_kind(provider.kind), provider.api_key.clone())
+                {
+                    let key = tokio::task::spawn_blocking(move || key.resolve())
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    if let Some(key) = key {
+                        hosted_asks.push((name.clone(), hosted, key.expose().to_owned(), None));
+                    }
                 }
             }
             ProviderKind::Openai | ProviderKind::Gemini => {}
         }
     }
-    let unused = |p: NewProvider| !config.providers.contains_key(p.name());
-    if let Some(url) = lmstudio.filter(|_| !lmstudio_configured && unused(NewProvider::LmStudio)) {
-        for (model, detail, context_window) in probe(&client, url).await {
+    let unused = |name: &str| !config.providers.contains_key(name);
+    if let Some(url) = lmstudio.filter(|_| !lmstudio_configured && unused("lmstudio")) {
+        for (model, detail, context_window, loaded) in probe(&client, url).await {
             add(Found {
                 id: format!("lmstudio/{model}"),
                 detail: format!("LM Studio · {detail}"),
                 context_window,
                 new_provider: Some(NewProvider::LmStudio),
+                loaded,
             });
         }
     }
-    if env.contains_key("ANTHROPIC_API_KEY") && unused(NewProvider::Anthropic) {
-        for (model, detail) in ANTHROPIC_MODELS {
+    for hosted in Hosted::ALL.into_iter().filter(|h| unused(h.name())) {
+        let Some((var, key)) = hosted
+            .env_vars()
+            .iter()
+            .find_map(|&var| keys.get(var).map(|key| (var, key)))
+        else {
+            continue;
+        };
+        let new = Some(NewProvider::Hosted(hosted, KeyFrom::Env(var)));
+        if hosted == Hosted::Anthropic {
+            for (model, detail) in ANTHROPIC_MODELS {
+                add(Found {
+                    id: format!("anthropic/{model}"),
+                    detail: format!("Anthropic · {detail}"),
+                    context_window: None,
+                    new_provider: new,
+                    loaded: false,
+                });
+            }
+        } else {
+            hosted_asks.push((hosted.name().to_owned(), hosted, key.clone(), new));
+        }
+    }
+    let lists = futures_util::future::join_all(hosted_asks.into_iter().map(
+        |(name, hosted, key, new)| async move {
+            let listed = match hosted_origin {
+                Some(origin) => hosted::list_at(hosted, origin, &key).await,
+                None => hosted::list(hosted, &key).await,
+            };
+            (name, hosted, new, listed.unwrap_or_default())
+        },
+    ))
+    .await;
+    for (name, hosted, new, models) in lists {
+        for (model, detail) in models {
+            let detail = match (new, detail.is_empty()) {
+                (None, _) => detail,
+                (Some(_), true) => hosted.label().to_owned(),
+                (Some(_), false) => format!("{} · {detail}", hosted.label()),
+            };
             add(Found {
-                id: format!("anthropic/{model}"),
-                detail: format!("Anthropic · {detail}"),
+                id: format!("{name}/{model}"),
+                detail,
                 context_window: None,
-                new_provider: Some(NewProvider::Anthropic),
+                new_provider: new,
+                loaded: false,
             });
         }
     }
     found
 }
 
-/// The chat models a local OpenAI-compatible server has: (name, detail, loaded context window).
-async fn probe(client: &reqwest::Client, base: &str) -> Vec<(String, String, Option<u64>)> {
+/// The chat models a local OpenAI-compatible server has: (name, detail, loaded context window, loaded).
+async fn probe(client: &reqwest::Client, base: &str) -> Vec<(String, String, Option<u64>, bool)> {
     let base = base.trim_end_matches('/');
     let origin = base.strip_suffix("/v1").unwrap_or(base);
     // LM Studio says what is loaded, and with how much context.
@@ -183,7 +306,7 @@ async fn probe(client: &reqwest::Client, base: &str) -> Vec<(String, String, Opt
                     None if loaded => "loaded".to_owned(),
                     None => "not loaded".to_owned(),
                 };
-                Some((id, detail, context))
+                Some((id, detail, context, loaded))
             })
             .collect();
         if !models.is_empty() {
@@ -218,9 +341,10 @@ async fn probe(client: &reqwest::Client, base: &str) -> Vec<(String, String, Opt
                 id.to_owned(),
                 format!("loaded · {} context", short(*n)),
                 Some(*n),
+                true,
             ),
-            Some(None) => (id.to_owned(), "loaded".to_owned(), None),
-            None => (id.to_owned(), String::new(), None),
+            Some(None) => (id.to_owned(), "loaded".to_owned(), None, true),
+            None => (id.to_owned(), String::new(), None, false),
         })
         .collect()
 }
@@ -530,7 +654,10 @@ async fn query_server(client: &reqwest::Client, base: &str) -> Result<Server, St
 /// Maximum response body read from a local model server API (4 MiB).
 const MAX_LOCAL_API_BYTES: usize = 4 * 1024 * 1024;
 
-async fn read_bounded_text(mut response: reqwest::Response, max_bytes: usize) -> Option<String> {
+pub(crate) async fn read_bounded_text(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Option<String> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
@@ -622,10 +749,12 @@ pub(crate) fn with_default_model(existing: &str, found: &Found) -> Result<String
                 t["kind"] = value("openai-compatible");
                 t["base_url"] = value(LMSTUDIO_URL);
             }
-            NewProvider::Anthropic => {
-                t["kind"] = value("anthropic");
-                t["api_key"] = value("${env:ANTHROPIC_API_KEY}");
+            NewProvider::Hosted(hosted, _) => {
+                t["kind"] = value(hosted.kind_str());
             }
+        }
+        if let Some(key) = new.api_key() {
+            t["api_key"] = value(key);
         }
         providers.insert(provider, Item::Table(t));
     }
@@ -698,7 +827,6 @@ pub(crate) fn write_config(path: &Path, text: &str) -> Result<()> {
 pub(crate) struct Switcher {
     /// The loaded config; providers found on the way (LM Studio, Anthropic) are added here for the session.
     pub config: Mutex<Config>,
-    pub env: BTreeMap<String, String>,
     pub user_file: Option<PathBuf>,
     /// The mode and model the session is in, for its system prompt.
     pub mode: Mutex<Mode>,
@@ -739,7 +867,6 @@ impl Switcher {
     fn copy(&self) -> Self {
         Self {
             config: Mutex::new(lock(&self.config).clone()),
-            env: self.env.clone(),
             user_file: self.user_file.clone(),
             mode: Mutex::new(*lock(&self.mode)),
             model: Mutex::new(lock(&self.model).clone()),
@@ -778,10 +905,9 @@ impl Switcher {
 impl smith_tui::Host for Switcher {
     fn models(&self) -> BoxFuture<'static, Vec<Choice>> {
         let config = lock(&self.config).clone();
-        let env = self.env.clone();
         let found = self.found.clone();
         Box::pin(async move {
-            let list = find(&config, &env).await;
+            let list = find(&config).await;
             let choices = list.iter().map(|f| Choice::new(&f.id, &f.detail)).collect();
             *lock(&found) = list;
             choices
@@ -837,6 +963,7 @@ impl smith_tui::Host for Switcher {
             detail: String::new(),
             context_window: None,
             new_provider: None,
+            loaded: false,
         });
         save_default(path, &found).map_err(|e| format!("{e:#}"))?;
         Ok(format!("saved as default_model in {}", path.display()))
@@ -1084,6 +1211,7 @@ mod tests {
             detail: String::new(),
             context_window: context,
             new_provider: new,
+            loaded: false,
         }
     }
 
@@ -1150,7 +1278,10 @@ mod tests {
             &found(
                 "anthropic/claude-opus-5-5",
                 None,
-                Some(NewProvider::Anthropic),
+                Some(NewProvider::Hosted(
+                    Hosted::Anthropic,
+                    KeyFrom::Env("ANTHROPIC_API_KEY"),
+                )),
             ),
         )
         .expect("toml");
@@ -1189,7 +1320,7 @@ mod tests {
             },
         );
         let env = BTreeMap::from([("ANTHROPIC_API_KEY".to_owned(), "x".to_owned())]);
-        let found = find_at(&config, &env, None).await;
+        let found = find_at(&config, &env, None, None).await;
         let ids: Vec<&str> = found.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids[..2], ["lm/gemma", "lm/qwen"], "{found:#?}");
         assert_eq!(found[0].detail, "loaded · 16K context");
@@ -1197,6 +1328,94 @@ mod tests {
         assert_eq!(found[1].detail, "not loaded");
         assert!(ids.contains(&"anthropic/claude-opus-5-5"));
         assert!(!ids.iter().any(|id| id.contains("embed")));
+    }
+
+    #[test]
+    fn a_key_from_the_keyring_is_named_not_written() {
+        let text = with_default_model(
+            "",
+            &found(
+                "openai/gpt-9",
+                None,
+                Some(NewProvider::Hosted(Hosted::Openai, KeyFrom::Keyring)),
+            ),
+        )
+        .expect("toml");
+        assert!(text.contains("api_key = \"keyring:openai\""), "{text}");
+        let config = smith_config::validate_user_layer(&text).expect("valid config");
+        assert_eq!(config.providers["openai"].kind, ProviderKind::Openai);
+        assert_eq!(
+            config.providers["openai"].api_key,
+            Some(SecretRef::Keyring("openai".into()))
+        );
+        assert_eq!(config.providers["openai"].base_url, None, "its own API");
+    }
+
+    #[tokio::test]
+    async fn hosted_keys_in_the_environment_bring_their_models() {
+        use smith_testkit::{FakeServer, Reply};
+        let api = FakeServer::start(vec![Reply::status(
+            200,
+            r#"{"data": [{"id": "gpt-9", "created": 2}, {"id": "text-embedding-9", "created": 3}]}"#,
+        )])
+        .await
+        .expect("server");
+        let mut config = Config::default();
+        config.providers.clear();
+        let keys = BTreeMap::from([
+            ("OPENAI_API_KEY".to_owned(), "sk-o".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "sk-a".to_owned()),
+        ]);
+        let found = find_at(&config, &keys, None, Some(&api.url)).await;
+        let openai = found
+            .iter()
+            .find(|f| f.id == "openai/gpt-9")
+            .expect("listed");
+        assert_eq!(openai.detail, "OpenAI");
+        assert_eq!(
+            openai.new_provider,
+            Some(NewProvider::Hosted(
+                Hosted::Openai,
+                KeyFrom::Env("OPENAI_API_KEY")
+            ))
+        );
+        assert!(found.iter().any(|f| f.id == "anthropic/claude-opus-5-5"));
+        assert!(!found.iter().any(|f| f.id.contains("embedding")));
+        assert_eq!(
+            api.requests()[0].header("authorization"),
+            Some("Bearer sk-o")
+        );
+    }
+
+    #[test]
+    fn an_editor_starts_on_a_loaded_then_a_local_model() {
+        let config = Config::default();
+        let hosted = Found {
+            new_provider: Some(NewProvider::Hosted(
+                Hosted::Anthropic,
+                KeyFrom::Env("ANTHROPIC_API_KEY"),
+            )),
+            ..found("anthropic/claude-opus-5-5", None, None)
+        };
+        let idle = found("ollama/qwen3", None, None);
+        let loaded = Found {
+            loaded: true,
+            ..found("lmstudio/gemma", None, Some(NewProvider::LmStudio))
+        };
+        let pick = |list: &[Found]| first_choice(&config, list).map(|f| f.id.clone());
+        assert_eq!(
+            pick(&[hosted.clone(), idle.clone(), loaded]).as_deref(),
+            Some("lmstudio/gemma")
+        );
+        assert_eq!(
+            pick(&[hosted.clone(), idle]).as_deref(),
+            Some("ollama/qwen3")
+        );
+        assert_eq!(
+            pick(&[hosted]).as_deref(),
+            Some("anthropic/claude-opus-5-5")
+        );
+        assert_eq!(pick(&[]), None);
     }
 
     fn local(url: &str) -> Config {

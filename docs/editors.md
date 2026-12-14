@@ -85,4 +85,10 @@ the sandbox and with the same clean environment (smith starts them as `env -i â€
 while a prompt runs takes effect when it ends. After a model switch the editor's context meter shows the new
 model's window.
 
+**No model set up yet.** An editor can't show smith's first-run list, so a new chat starts on a model smith
+finds: one a local server has loaded, else another on this machine (Ollama, LM Studio), else a hosted one whose
+key is in the environment. The chat says which. The first model you pick in the editor's model menu is saved
+as `default_model`. If nothing is found, the error says what to set up; running `smith` once in a terminal
+lets you [pick a model or paste an API key](terminal-ui.md#first-run).
+
 **MCP servers from the editor** are started too: see [MCP](mcp.md#servers-from-your-editor).

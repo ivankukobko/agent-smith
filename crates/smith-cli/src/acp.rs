@@ -13,7 +13,8 @@ use smith_config::LoadOptions;
 use smith_core::Session;
 use smith_tui::Host;
 
-use crate::setup::build_session;
+use crate::models::{self, Found};
+use crate::setup::build_session_with;
 
 pub(crate) fn run(opts: &LoadOptions) -> Result<ExitCode> {
     let factory = Arc::new(CliFactory { base: opts.clone() });
@@ -43,7 +44,28 @@ impl SessionFactory for CliFactory {
             ..self.base.clone()
         };
         let servers = client.mcp_servers.into_iter().map(editor_server).collect();
-        let built = build_session(&opts, client.approver, client.editor, servers)?;
+        // An editor can't show smith's first-run picker: with no model set up, start on one that is there, and
+        // save what the user picks in the editor's model menu.
+        let unset = first_run_model(&opts)?;
+        let mut built = build_session_with(
+            &opts,
+            client.approver,
+            client.editor,
+            servers,
+            unset.as_ref(),
+        )?;
+        if let Some(found) = &unset {
+            let detail = if found.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", found.detail)
+            };
+            built.notices.push(format!(
+                "No model is set up yet, so this chat uses {}{detail}. Pick another in the model menu: the \
+                 first one you pick is saved as the default.",
+                found.id
+            ));
+        }
         eprintln!(
             "smith acp: new session · {} · {} · {}",
             built.model,
@@ -58,7 +80,10 @@ impl SessionFactory for CliFactory {
             notices: built.notices,
             store: built.models.sessions.clone(),
             model: built.model,
-            controls: Some(Arc::new(Controls(built.models))),
+            controls: Some(Arc::new(Controls {
+                host: built.models,
+                save_choice: std::sync::atomic::AtomicBool::new(unset.is_some()),
+            })),
         })
     }
 
@@ -72,8 +97,31 @@ impl SessionFactory for CliFactory {
     }
 }
 
+/// When the config sets no model: the one to start with, found on this machine or through an API key in the
+/// environment. An error says what to set up when there is none.
+fn first_run_model(opts: &LoadOptions) -> Result<Option<Found>> {
+    let config = smith_config::load(opts)?.config;
+    if config.default_model.is_some() {
+        return Ok(None);
+    }
+    // `create` runs on a blocking thread of the server's runtime.
+    let found = tokio::runtime::Handle::current().block_on(models::find(&config));
+    match models::first_choice(&config, &found) {
+        Some(found) => Ok(Some(found.clone())),
+        None => Err(anyhow!(
+            "No model is set up yet, and none was found. Start Ollama or LM Studio, or set ANTHROPIC_API_KEY, \
+             OPENAI_API_KEY or GEMINI_API_KEY, then open a new chat. Or run `smith` in a terminal once to pick a \
+             model or enter an API key."
+        )),
+    }
+}
+
 /// Model and mode switching for an editor: what `/model` and `/mode` do in the terminal UI.
-struct Controls(Arc<crate::models::Switcher>);
+struct Controls {
+    host: Arc<crate::models::Switcher>,
+    /// No model was set up: the first one the user picks becomes the default.
+    save_choice: std::sync::atomic::AtomicBool,
+}
 
 impl std::fmt::Debug for Controls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,7 +131,7 @@ impl std::fmt::Debug for Controls {
 
 impl SessionControls for Controls {
     fn models(&self) -> BoxFuture<'static, Vec<(String, String)>> {
-        let list = self.0.models();
+        let list = self.host.models();
         Box::pin(async move {
             list.await
                 .into_iter()
@@ -93,12 +141,23 @@ impl SessionControls for Controls {
     }
 
     fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String> {
-        Host::switch_model(&*self.0, id, session)
+        Host::switch_model(&*self.host, id, session)?;
+        if self
+            .save_choice
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            // The switch worked either way; saving is a convenience, so a failure is only logged.
+            match Host::save_default_model(&*self.host, id) {
+                Ok(saved) => eprintln!("smith acp: {id} {saved}"),
+                Err(e) => eprintln!("smith acp: couldn't save {id} as the default model: {e}"),
+            }
+        }
+        Ok(())
     }
 
     fn set_mode(&self, mode: &str, session: &mut Session) -> Result<(), String> {
         let mode = smith_tui::Mode::parse(mode).ok_or_else(|| format!("unknown mode {mode:?}"))?;
-        Host::set_mode(&*self.0, mode, session)
+        Host::set_mode(&*self.host, mode, session)
     }
 }
 

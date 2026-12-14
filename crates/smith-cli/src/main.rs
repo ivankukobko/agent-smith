@@ -15,6 +15,7 @@ mod exec;
 mod git_init;
 mod gitdiff;
 mod hardgit;
+mod hosted;
 mod models;
 mod setup;
 mod tui;

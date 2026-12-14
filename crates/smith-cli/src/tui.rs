@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use smith_config::{Config, LoadOptions, LoadedConfig, TrustStore};
-use smith_tui::{Choice, Picker, Tui};
+use smith_tui::{Choice, Picker, SecretInput, Tui};
 
-use crate::models::{self, Found};
+use crate::hosted::{self, Hosted};
+use crate::models::{self, Found, KeyFrom, NewProvider};
 use crate::setup::{Built, build_session};
 
 /// The most of a project config shown for review.
@@ -171,7 +172,52 @@ fn model_problem(config: &Config) -> Option<String> {
     })
 }
 
-/// Lets the user pick a model and saves it in the user config. `false`: they cancelled.
+/// A line of the first-run picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupPick {
+    /// The model found at this index.
+    Model(usize),
+    /// Paste an API key for a hosted provider.
+    Key(Hosted),
+    /// Look for local models again, after starting a server.
+    LookAgain,
+}
+
+/// The first-run picker's lines: the models found, then a hosted provider for each one the config hasn't got,
+/// then looking again.
+fn setup_choices(config: &Config, found: &[Found]) -> Vec<(SetupPick, Choice)> {
+    let mut lines: Vec<(SetupPick, Choice)> = found
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (SetupPick::Model(i), Choice::new(&f.id, &f.detail)))
+        .collect();
+    for hosted in Hosted::ALL {
+        if !config.providers.contains_key(hosted.name()) {
+            lines.push((
+                SetupPick::Key(hosted),
+                Choice::new(
+                    format!("{} API key…", hosted.label()),
+                    "paste a key to use its models",
+                ),
+            ));
+        }
+    }
+    lines.push((
+        SetupPick::LookAgain,
+        Choice::new("Look again", "after starting Ollama or LM Studio"),
+    ));
+    lines
+}
+
+/// What came of saving a choice.
+enum Saved {
+    Yes,
+    /// The user went back to the list.
+    Back,
+}
+
+/// Lets the user pick a model, found on this machine or through an API key they paste, and saves it in the user
+/// config. `false`: they quit.
 fn choose_model(
     tui: &mut Tui,
     opts: &LoadOptions,
@@ -184,29 +230,110 @@ fn choose_model(
         );
     };
     let path = user_dir.join(smith_config::CONFIG_FILE);
-    tui.message("Looking for models: Ollama, LM Studio, API keys…")?;
-    let found: Vec<Found> = tui.block_on(models::find(&loaded.config, &opts.env));
-    if found.is_empty() {
-        bail!(
-            "{problem}, and no models were found: start Ollama or LM Studio, set ANTHROPIC_API_KEY, or set \
-             default_model in {}",
-            path.display()
-        );
+    loop {
+        tui.message("Looking for models: Ollama, LM Studio, API keys…")?;
+        let found: Vec<Found> = tui.block_on(models::find(&loaded.config));
+        let lines = setup_choices(&loaded.config, &found);
+        let body = if found.is_empty() {
+            format!(
+                "Smith can't start: {problem}, and it found no models on this machine.\n\nUse a hosted model with \
+                 an API key, or start Ollama or LM Studio with a model downloaded and look again. The choice is \
+                 saved in {}; /model switches later.",
+                path.display()
+            )
+        } else {
+            format!(
+                "Smith can't start: {problem}.\n\nPick a model, or use a hosted one with an API key. It is saved as \
+                 default_model in {}; /model switches later. Local models need their server running (Ollama, LM \
+                 Studio).",
+                path.display()
+            )
+        };
+        let choices = lines.iter().map(|(_, c)| c.clone()).collect();
+        let Some((index, _)) = tui.pick(Picker::new("Choose a model", body, choices))? else {
+            return Ok(false);
+        };
+        let (chosen, key) = match lines[index].0 {
+            SetupPick::Model(i) => (found[i].clone(), None),
+            SetupPick::LookAgain => continue,
+            SetupPick::Key(hosted) => match ask_key(tui, hosted)? {
+                Some((chosen, key)) => (chosen, Some((hosted, key))),
+                None => continue,
+            },
+        };
+        match save_choice(tui, opts, &path, &chosen, key)? {
+            Saved::Yes => return Ok(true),
+            Saved::Back => {}
+        }
     }
-    let body = format!(
-        "Smith can't start: {problem}.\n\nPick a model. It is saved as default_model in {}; /model switches \
-         later. Local models need their server running (Ollama, LM Studio).",
-        path.display()
-    );
-    let choices = found
-        .iter()
-        .map(|f| Choice::new(&f.id, &f.detail))
-        .collect();
-    let Some((index, _)) = tui.pick(Picker::new("Choose a model", body, choices))? else {
-        return Ok(false);
-    };
-    let chosen = &found[index];
-    let (existing, existed) = match std::fs::read_to_string(&path) {
+}
+
+/// Asks for an API key for `hosted`, checks it by listing the provider's models, and lets the user pick one.
+/// `None`: they went back.
+fn ask_key(tui: &mut Tui, hosted: Hosted) -> Result<Option<(Found, String)>> {
+    let label = hosted.label();
+    loop {
+        let input = SecretInput::new(
+            format!("{label} API key"),
+            format!(
+                "Paste an API key for {label}. You can make one at {}.\n\nSmith checks it with {label}, then keeps \
+                 it in the OS keyring (as keyring:{}); the config file only names it. Use of hosted models is \
+                 billed to the key's account.",
+                hosted.keys_page(),
+                hosted.name()
+            ),
+        );
+        let Some(key) = tui.ask_secret(input)? else {
+            return Ok(None);
+        };
+        tui.message(&format!("Checking the key with {label}…"))?;
+        match tui.block_on(hosted::list(hosted, &key)) {
+            Ok(listed) => {
+                let choices = listed
+                    .iter()
+                    .map(|(model, detail)| Choice::new(model, detail))
+                    .collect();
+                let picker = Picker::new(
+                    format!("Choose a {label} model"),
+                    "The key works. Pick a model; /model switches later.",
+                    choices,
+                );
+                let Some((index, _)) = tui.pick(picker)? else {
+                    return Ok(None);
+                };
+                let (model, detail) = &listed[index];
+                let chosen = Found {
+                    id: format!("{}/{model}", hosted.name()),
+                    detail: detail.clone(),
+                    context_window: None,
+                    new_provider: Some(NewProvider::Hosted(hosted, KeyFrom::Keyring)),
+                    loaded: false,
+                };
+                return Ok(Some((chosen, key)));
+            }
+            Err(e) => {
+                let picker = Picker::new(
+                    "The key didn't work",
+                    e,
+                    vec![Choice::new("Try again", ""), Choice::new("Back", "")],
+                );
+                if tui.pick(picker)? != Some((0, false)) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// Shows the config that `chosen` makes and, if the user agrees, stores `key` in the keyring and saves it.
+fn save_choice(
+    tui: &mut Tui,
+    opts: &LoadOptions,
+    path: &std::path::Path,
+    chosen: &Found,
+    key: Option<(Hosted, String)>,
+) -> Result<Saved> {
+    let (existing, existed) = match std::fs::read_to_string(path) {
         Ok(text) => (text, true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), false),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
@@ -219,25 +346,47 @@ fn choose_model(
              lms load <model> --context-length 16384\nand set context_window to match.",
         );
     }
+    if let Some((hosted, _)) = &key {
+        body.push_str(&format!(
+            "\nThe key goes in the OS keyring as keyring:{}.",
+            hosted.name()
+        ));
+    }
     let confirm = Picker::new(
         "Save this config?",
         body,
-        vec![Choice::new("Save and start", ""), Choice::new("Cancel", "")],
+        vec![Choice::new("Save and start", ""), Choice::new("Back", "")],
     );
     if tui.pick(confirm)? != Some((0, false)) {
-        return Ok(false);
+        return Ok(Saved::Back);
     }
-    models::save_default(&path, chosen)?;
+    if let Some((hosted, key)) = &key
+        && let Err(e) = smith_config::keyring::set(hosted.name(), key)
+    {
+        let vars = hosted.env_vars().join(" or ");
+        let picker = Picker::new(
+            "Couldn't store the key",
+            format!(
+                "The OS keyring didn't take the key: {e}.\n\nNothing was saved. Instead, set {vars} in your shell \
+                 and start smith again: it then offers {}'s models.",
+                hosted.label()
+            ),
+            vec![Choice::new("Back", "")],
+        );
+        tui.pick(picker)?;
+        return Ok(Saved::Back);
+    }
+    models::save_default(path, chosen)?;
     // A config that doesn't load is put back the way it was.
     if let Err(e) = smith_config::load(opts) {
         if !existed {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
         } else {
-            models::write_config(&path, &existing)?;
+            models::write_config(path, &existing)?;
         }
         return Err(e).context("the saved config didn't load, so it was put back");
     }
-    Ok(true)
+    Ok(Saved::Yes)
 }
 
 /// `/Users/me/src/app` → `~/src/app`.
@@ -268,5 +417,45 @@ mod tests {
         assert!(model_problem(&config).is_some_and(|p| p.contains("isn't configured")));
         config.default_model = Some("gemma".into());
         assert!(model_problem(&config).is_some_and(|p| p.contains("<provider>/<model>")));
+    }
+
+    #[test]
+    fn with_nothing_found_the_picker_still_offers_api_keys() {
+        let config = Config::default();
+        let picks: Vec<SetupPick> = setup_choices(&config, &[])
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            picks,
+            [
+                SetupPick::Key(Hosted::Anthropic),
+                SetupPick::Key(Hosted::Openai),
+                SetupPick::Key(Hosted::Gemini),
+                SetupPick::LookAgain
+            ]
+        );
+
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai".into(),
+            NewProvider::Hosted(Hosted::Openai, KeyFrom::Keyring).config(),
+        );
+        let found = [Found {
+            id: "ollama/qwen3".into(),
+            detail: "loaded".into(),
+            context_window: None,
+            new_provider: None,
+            loaded: true,
+        }];
+        let lines = setup_choices(&config, &found);
+        assert_eq!(lines[0].0, SetupPick::Model(0));
+        assert_eq!(lines[0].1.label, "ollama/qwen3");
+        assert!(
+            !lines
+                .iter()
+                .any(|(p, _)| *p == SetupPick::Key(Hosted::Openai)),
+            "OpenAI is already set up"
+        );
     }
 }

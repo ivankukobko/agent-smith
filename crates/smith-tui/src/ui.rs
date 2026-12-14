@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{App, Entry, Tab, ToolState};
 use crate::complete::Completion;
 use crate::panel::Panel;
-use crate::picker::Picker;
+use crate::picker::{Picker, SecretInput};
 use crate::viewer::{LineKind, Viewer, diff_kind};
 
 /// Most rows the prompt box grows to, borders included.
@@ -658,6 +658,40 @@ pub(crate) fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker) {
         lines.push(Line::from(spans));
     }
     lines.push(Line::from(keys));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A [`SecretInput`]: its body, a dot per character typed, and the keys.
+pub(crate) fn draw_secret(frame: &mut Frame, area: Rect, input: &SecretInput) {
+    let block = Block::bordered()
+        .title(format!(" {} ", printable(&input.title)))
+        .border_style(Style::new().fg(Color::Cyan));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let width = inner.width.max(1) as usize;
+    let mut lines: Vec<Line<'static>> = wrap_words(&printable(&input.body), width)
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    lines.push(Line::default());
+    let typed = input.chars();
+    let field = if typed == 0 {
+        "paste it here (it isn't shown)".dark_gray()
+    } else {
+        let dots = "•".repeat(typed.min(width.saturating_sub(20).max(1)));
+        Span::raw(format!("{dots} ({typed} characters)"))
+    };
+    lines.push(Line::from(vec!["› ".cyan().bold(), field]));
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        "Enter ".cyan().bold(),
+        Span::raw("continue  "),
+        "Ctrl+U ".cyan().bold(),
+        Span::raw("clear  "),
+        "Esc ".cyan().bold(),
+        Span::raw("back"),
+    ]));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

@@ -182,8 +182,11 @@ Rules that hold the shape together:
      the trust prompt (shows the project file; trusting pins the hash of the bytes shown); first-run setup when
      `default_model` is missing or names an unknown provider (the CLI's `models::find` lists configured models,
      loopback OpenAI-compatible servers' models via LM Studio's `/api/v0/models` or `/v1/models` + Ollama's
-     `/api/ps`, an unconfigured LM Studio on :1234, and Anthropic's models with `ANTHROPIC_API_KEY`; the choice
-     is written with `toml_edit`, validated, and put back if it doesn't load); and `/model`, through a `Models`
+     `/api/ps`, an unconfigured LM Studio on :1234, and hosted providers with a key in the config or the
+     environment, asked at their own API only; the list also takes an API key through a hidden `SecretInput`,
+     checked by listing the provider's models and stored in the OS keyring; the choice is written with
+     `toml_edit`, validated, and put back if it doesn't load; `smith acp` starts on `models::first_choice` instead,
+     since an editor can't show the picker); and `/model`, through a `Models`
      trait the CLI implements: `Session::switch_model` swaps provider and settings and keeps the conversation.
   3. *(done)* Modes. Shift+Tab and `/mode` switch between ask, auto-edit, auto and plan (read-only via
      `/mode`): `Host::set_mode` rebuilds the policy (`Policy::with_approval`) and the system prompt

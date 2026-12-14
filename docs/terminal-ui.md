@@ -226,10 +226,19 @@ Settings, under `[notifications]`: `when` (`unfocused`, `always`, `never`) and `
 
 ## First run
 
-With no model set up, `smith` finds what you have (the same list as `/model`) and asks which to use. It shows the
-user config it would write (`default_model`, the provider if new, and the context window a local server reports)
-and saves it only when you confirm; your comments in an existing file are kept. API keys are written as
-`${env:…}` references, never as values.
+With no model set up, `smith` finds what you have (the same list as `/model`) and asks which to use. The list
+also offers an API key for each hosted provider not yet in your config (Anthropic, OpenAI, Google Gemini), and
+**Look again** for after you start Ollama or LM Studio, so nothing has to be edited by hand.
+
+For an API key, paste it into the hidden input. smith checks it by asking the provider for the models it can use
+(at the provider's own API) and lets you pick one; the key is stored in the OS keyring under the provider's name
+(`keyring:openai`), and the config only names it. If the keyring isn't available (Linux without a Secret
+Service), smith says so: set the provider's environment variable (`OPENAI_API_KEY`…) instead and start again.
+
+Either way smith shows the user config it would write (`default_model`, the provider if new, and the context
+window a local server reports) and saves it only when you confirm; your comments in an existing file are kept.
+API keys are written as `${env:…}` or `keyring:…` references, never as values. In an editor, see
+[Editors](editors.md) ("No model set up yet").
 
 ## Untrusted projects
 

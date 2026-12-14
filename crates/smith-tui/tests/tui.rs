@@ -1304,3 +1304,34 @@ async fn mentioned_images_are_attached() {
         app.entries
     );
 }
+
+#[tokio::test]
+async fn a_pasted_key_is_shown_as_dots_and_returned() {
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).expect("terminal");
+    let input = smith_tui::SecretInput::new("OpenAI API key", "Paste an API key for OpenAI.");
+    let events = vec![
+        Ok(Event::Paste("sk-secret-123\n".into())),
+        Ok(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ))),
+    ];
+    let key = smith_tui::ask_secret_on(&mut terminal, stream::iter(events), input)
+        .await
+        .expect("ran");
+    assert_eq!(key.as_deref(), Some("sk-secret-123"));
+    let shown = screen(&terminal);
+    assert!(shown.contains("OpenAI API key"), "{shown}");
+    assert!(shown.contains("••••••••••••• (13 characters)"), "{shown}");
+    assert!(!shown.contains("secret"), "the key isn't shown: {shown}");
+
+    let input = smith_tui::SecretInput::new("k", "");
+    let esc = vec![Ok(Event::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )))];
+    let back = smith_tui::ask_secret_on(&mut terminal, stream::iter(esc), input)
+        .await
+        .expect("ran");
+    assert_eq!(back, None);
+}

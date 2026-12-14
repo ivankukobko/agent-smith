@@ -28,6 +28,10 @@ pub(crate) struct Built {
     pub models: Arc<crate::models::Switcher>,
 }
 
+/// What to say when there is no model to start with.
+pub(crate) const NO_MODEL: &str = "no model is set up yet: run `smith` in a terminal to pick one (a local model, or \
+     a hosted one with an API key), or pass --model <provider>/<model>";
+
 /// Loads config for `opts.cwd` and builds a session in its workspace root.
 pub(crate) fn build_session(
     opts: &LoadOptions,
@@ -35,15 +39,38 @@ pub(crate) fn build_session(
     editor: Option<Arc<dyn smith_tools::Editor>>,
     editor_servers: Vec<smith_mcp::ServerConfig>,
 ) -> Result<Built> {
+    build_session_with(opts, approver, editor, editor_servers, None)
+}
+
+/// [`build_session`]; when the config sets no model, `unset` is used for this session (and its provider added,
+/// if the config hasn't got it). Nothing is written to the config.
+pub(crate) fn build_session_with(
+    opts: &LoadOptions,
+    approver: Arc<dyn Approver>,
+    editor: Option<Arc<dyn smith_tools::Editor>>,
+    editor_servers: Vec<smith_mcp::ServerConfig>,
+    unset: Option<&crate::models::Found>,
+) -> Result<Built> {
     let loaded = smith_config::load(opts)?;
     let mut notices: Vec<String> = ignored_notice(&loaded).into_iter().collect();
-    let config = loaded.config;
+    let mut config = loaded.config;
 
-    let model_ref = config.default_model.clone().ok_or_else(|| {
-        anyhow!(
-            "no model selected: set default_model in config.toml or pass --model <provider>/<model>"
-        )
-    })?;
+    let mut discovered_context = None;
+    if config.default_model.is_none()
+        && let Some(found) = unset
+    {
+        if let Some(new) = found.new_provider
+            && !config.providers.contains_key(new.name())
+        {
+            config.providers.insert(new.name().to_owned(), new.config());
+        }
+        config.default_model = Some(found.id.clone());
+        discovered_context = found.context_window;
+    }
+    let model_ref = config
+        .default_model
+        .clone()
+        .ok_or_else(|| anyhow!("{NO_MODEL}"))?;
     let ModelSetup {
         provider,
         model,
@@ -53,7 +80,7 @@ pub(crate) fn build_session(
         price,
         effort,
         auto_compact_at,
-    } = model_setup(&config, &model_ref, None)?;
+    } = model_setup(&config, &model_ref, discovered_context)?;
     let context_probe = crate::models::context_probe(&config, &model_ref, configured_context);
 
     let root = smith_core::find_workspace_root(&opts.cwd);
@@ -112,7 +139,6 @@ pub(crate) fn build_session(
     system_prompt.extend(sandbox_note.clone());
     let models = Arc::new(crate::models::Switcher {
         config: std::sync::Mutex::new(config.clone()),
-        env: opts.env.clone(),
         user_file: opts
             .user_dir
             .as_ref()

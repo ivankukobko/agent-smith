@@ -626,3 +626,160 @@ async fn a_model_switch_brings_the_new_window_and_price() {
         .expect("timed out")
         .expect("test thread");
 }
+
+/// `smith acp` with this user config, its environment cleared of API keys but for `keys`.
+fn spawn_acp(tmp: &std::path::Path, user: &std::path::Path, keys: &[(&str, &str)]) -> Agent {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_smith"));
+    command
+        .arg("acp")
+        .current_dir(tmp)
+        .env("AGENT_SMITH_CONFIG_DIR", user)
+        .env("AGENT_SMITH_STATE_DIR", user.join("state"))
+        .env_remove("AGENT_SMITH_MODEL")
+        .env_remove("AGENT_SMITH_APPROVAL");
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ] {
+        command.env_remove(key);
+    }
+    command.envs(keys.iter().copied());
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn smith acp");
+    Agent {
+        stdin: child.stdin.take().expect("stdin"),
+        stdout: BufReader::new(child.stdout.take().expect("stdout")),
+        child,
+        frames: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_model_set_an_editor_starts_on_one_found_and_saves_the_pick() {
+    let server = FakeServer::start_model_api(vec![Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    // No default_model. A provider named lmstudio keeps smith from asking LM Studio on this machine, and Ollama
+    // points nowhere: the models found are only these two.
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "[providers.ollama]\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+             [providers.lmstudio]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\n\
+             [providers.lmstudio.models.big]\n[providers.lmstudio.models.small]\n",
+            server.url
+        ),
+    )
+    .expect("write");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
+
+    let run = tokio::task::spawn_blocking(move || {
+        let mut agent = spawn_acp(tmp.path(), &user, &[]);
+        agent.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+        agent.response(1);
+        agent.send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": work, "mcpServers": []}}));
+        let session = agent.response(2);
+        let id = session["result"]["sessionId"].clone();
+        assert!(id.is_string(), "the session starts: {session}");
+        assert_eq!(
+            session["result"]["configOptions"][1]["currentValue"], "lmstudio/big",
+            "{session}"
+        );
+        agent.send(
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": id, "prompt": [{"type": "text", "text": "hi"}]}}),
+        );
+        let done = agent.response(3);
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        let told = agent.frames.iter().any(|f| {
+            f.to_string()
+                .contains("No model is set up yet, so this chat uses lmstudio/big")
+        });
+        assert!(told, "the editor is told: {:#?}", agent.frames);
+        let config = fs::read_to_string(user.join("config.toml")).expect("read");
+        assert!(
+            !config.contains("default_model"),
+            "nothing saved yet: {config}"
+        );
+
+        agent.send(
+            json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
+            "params": {"sessionId": id, "configId": "model", "value": "lmstudio/small"}}),
+        );
+        let switched = agent.response(4);
+        assert!(switched.get("error").is_none(), "{switched}");
+        let config = fs::read_to_string(user.join("config.toml")).expect("read");
+        assert!(
+            config
+                .lines()
+                .any(|l| l == "default_model = \"lmstudio/small\""),
+            "the pick is saved: {config}"
+        );
+        drop(agent.stdin);
+        agent.child.wait().expect("wait");
+    });
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("timed out")
+        .expect("test thread");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_model_anywhere_the_editor_is_told_what_to_set_up() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(
+        user.join("config.toml"),
+        "[providers.ollama]\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+         [providers.lmstudio]\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+    )
+    .expect("write");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
+
+    let run = tokio::task::spawn_blocking(move || {
+        let new_session = |keys: &[(&str, &str)]| {
+            let mut agent = spawn_acp(tmp.path(), &user, keys);
+            agent.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+            agent.response(1);
+            agent.send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": work, "mcpServers": []}}));
+            let answer = agent.response(2);
+            drop(agent.stdin);
+            agent.child.wait().expect("wait");
+            answer
+        };
+        let failed = new_session(&[]);
+        let message = failed["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("none was found") && message.contains("OPENAI_API_KEY"),
+            "{failed}"
+        );
+        // A key in the environment is found (it was looked for among smith's own variables only).
+        let started = new_session(&[("ANTHROPIC_API_KEY", "sk-test")]);
+        assert_eq!(
+            started["result"]["configOptions"][1]["currentValue"], "anthropic/claude-opus-5-5",
+            "{started}"
+        );
+    });
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("timed out")
+        .expect("test thread");
+}

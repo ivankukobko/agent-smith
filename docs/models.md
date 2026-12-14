@@ -89,7 +89,12 @@ api = "responses"
 
 - the models in your config;
 - what local Ollama and LM Studio servers have (and whether each is loaded, with how much context);
-- Anthropic's models when `ANTHROPIC_API_KEY` is set.
+- the models of Anthropic, OpenAI and Google Gemini when their key is in your config or in the environment
+  (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`). OpenAI and Gemini are asked which
+  models the key can use, at their own API (never at a `base_url` from a config); Anthropic's are known.
+
+To start using a hosted provider without editing the config, run `smith` with no model set up: the
+[first-run list](terminal-ui.md#first-run) takes an API key and keeps it in the OS keyring.
 
 The conversation carries on with the new model, within its context window (for a local server, the context it
 has the model loaded with) and at its price: a model without one adds nothing to the cost, and what was spent

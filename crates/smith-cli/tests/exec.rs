@@ -193,7 +193,11 @@ async fn exec_reports_provider_errors_and_missing_model() {
     fs::write(fx.user.join("config.toml"), "").expect("write");
     let out = smith(&fx.work, &fx.user, &["exec", "hi"]).await;
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("no model selected"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no model is set up yet") && stderr.contains("run `smith` in a terminal"),
+        "says how to set one up: {stderr}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -104,6 +104,84 @@ impl Picker {
     }
 }
 
+/// A line of hidden text to type or paste, such as an API key. Only its length is ever shown.
+#[derive(Clone)]
+pub struct SecretInput {
+    pub title: String,
+    /// Shown above the input.
+    pub body: String,
+    value: String,
+}
+
+impl std::fmt::Debug for SecretInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretInput")
+            .field("title", &self.title)
+            .field("chars", &self.chars())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a key did to a [`SecretInput`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum Typed {
+    Open,
+    Done(String),
+    Cancelled,
+}
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Typed::Open => f.write_str("Open"),
+            Typed::Done(_) => f.write_str("Done(<hidden>)"),
+            Typed::Cancelled => f.write_str("Cancelled"),
+        }
+    }
+}
+
+impl SecretInput {
+    pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            value: String::new(),
+        }
+    }
+
+    /// How many characters have been typed.
+    pub fn chars(&self) -> usize {
+        self.value.chars().count()
+    }
+
+    /// Pasted text. Keys have no spaces or line breaks, so those (a copied trailing newline) are dropped.
+    pub fn paste(&mut self, text: &str) {
+        self.value.extend(
+            text.chars()
+                .filter(|c| !c.is_whitespace() && !c.is_control()),
+        );
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> Typed {
+        if key.kind == KeyEventKind::Release {
+            return Typed::Open;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter if !self.value.is_empty() => return Typed::Done(self.value.clone()),
+            KeyCode::Esc => return Typed::Cancelled,
+            KeyCode::Char('c') if control => return Typed::Cancelled,
+            KeyCode::Char('u') if control => self.value.clear(),
+            KeyCode::Backspace => {
+                self.value.pop();
+            }
+            KeyCode::Char(c) if !control && !c.is_whitespace() => self.value.push(c),
+            _ => {}
+        }
+        Typed::Open
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +225,22 @@ mod tests {
             }
         );
         assert_eq!(p.handle_key(key(KeyCode::Esc)), Picked::Cancelled);
+    }
+
+    #[test]
+    fn a_secret_is_typed_or_pasted_and_never_shown() {
+        let mut s = SecretInput::new("Key", "");
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Typed::Open, "empty");
+        s.paste("sk-ab c\n");
+        assert_eq!(s.chars(), 6);
+        s.handle_key(key(KeyCode::Backspace));
+        s.handle_key(key(KeyCode::Char('d')));
+        assert!(!format!("{s:?}").contains("sk-"), "{s:?}");
+        let done = s.handle_key(key(KeyCode::Enter));
+        assert_eq!(done, Typed::Done("sk-abd".into()));
+        assert_eq!(format!("{done:?}"), "Done(<hidden>)");
+        s.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(s.chars(), 0);
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), Typed::Cancelled);
     }
 }
