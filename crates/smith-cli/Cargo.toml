@@ -35,6 +35,7 @@ reqwest.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
 semver.workspace = true
+minisign-verify.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 tar.workspace = true

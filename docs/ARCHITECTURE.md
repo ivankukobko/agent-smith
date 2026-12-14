@@ -266,7 +266,8 @@ Rules that hold the shape together:
       characters through `start`. Its `Action` carries the host; `Policy::authorize` checks `policy.web`
       (deny, then the read-only floor, then allow) before the `Network` kind's "always ask".
   16. *(done)* Installers: `dist` builds release archives for macOS, Linux (musl) and Windows on a version tag,
-      with shell and PowerShell installers, checksums and GitHub attestations ([RELEASING.md](RELEASING.md)).
+      with shell and PowerShell installers, checksums signed with minisign and GitHub attestations
+      ([RELEASING.md](RELEASING.md)).
       Signing, notarization and a Homebrew tap wait for the maintainer's accounts.
   17. *(done)* Loaded context: `smith_core::ContextProbe`, implemented by the CLI for OpenAI-compatible servers
       on loopback (the side panel's `server_status`). Before each prompt the session asks what context the
@@ -287,8 +288,8 @@ Rules that hold the shape together:
   the CLI implements with the TUI's switcher) and effort, plus session modes for older clients.
   *(done)* `smith eval`: tasks in `evals/` (`task.toml` + `files/`), each run in a fresh temporary git
   repository and judged by a check command run in the sandbox.
-  *(done)* `smith update`: the release for this platform from GitHub's API, checked against its SHA-256 and
-  (with `gh`) its build attestation, unpacked in-process (`tar` + `lzma-rs`; Windows' `tar.exe` for zip),
+  *(done)* `smith update`: the release for this platform from GitHub's API, checked against its minisign-signed
+  `sha256.sum` (key compiled in, `minisign-verify`) and, when `gh` is ready, its build attestation, unpacked in-process (`tar` + `lzma-rs`; Windows' `tar.exe` for zip),
   version-checked, and renamed over the binary the installer's receipt names.
   Open: a native Windows sandbox (AppContainer) or a WSL backend; a VS Code extension of its own; signing and
   notarizing releases (needs the maintainer's accounts).

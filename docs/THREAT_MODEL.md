@@ -66,7 +66,7 @@ allowed the domain, network-capable MCP servers are behind policy, and secrets a
 | Best-effort secret redaction of every tool result (built-in, MCP, subagent, hook) before the model, the audit log or a frontend sees it: known token formats (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Google, Stripe, Hugging Face, npm, PyPI, JWTs, private-key blocks) and the values of smith's own secret-looking environment variables; `policy.redact_secrets` (on; an untrusted project can only turn it on) | Accidental secret exposure to the model/provider, e.g. `cat .env` where the sandbox can't deny it (Linux) | all OSes |
 | Audit log of every tool call: input (long strings as length + hash), decision, reason, approval, outcome; `0600`, appended per line; no decision record, no call | Undetected misuse; not knowing what an agent did | all OSes |
 | cargo-deny / cargo-audit / pinned toolchain / signed, attested releases | Supply chain | build |
-| `smith update` installs only over a binary the release installer put there; the archive must match the release's SHA-256 (which only catches damage: it comes from the same release) and, when `gh` is installed, its GitHub build attestation, checked before anything is unpacked; the new binary must report the expected version before it's renamed into place | A tampered or broken release download replacing smith | all OSes (attestation needs `gh`) |
+| `smith update` installs only over a binary the release installer put there; the release's `sha256.sum` must carry a minisign signature by a key compiled into smith (`release-keys.pub`) whose trusted comment names that release, and the archive must match its line there, all before anything is unpacked; when `gh` is installed and signed in, the archive's GitHub build attestation from `release.yml` must verify too; the new binary must report the expected version before it's renamed into place. The secret key is a secret of a `release` environment that only version tags can use, and the release isn't published until the signature is made and checked | A tampered release (changed files on GitHub, a compromised account or token that can edit releases, a malicious mirror) or a broken download replacing smith | all OSes (attestation needs `gh`) |
 
 ## Guarantees by platform
 
@@ -164,6 +164,14 @@ the sandbox; on Windows v1 it does not.
   checks the resolved path first, but a symlink swapped in between (by a background process the sandbox let
   run) would not be seen. Editor terminals: stopping background processes a command left behind is up to the
   editor, unlike smith's own process-group kill.
+- `smith update` trusts whoever holds the release-signing key. Anyone with the secret key, or able to run a
+  workflow in the `release` environment (push a version tag, or change the workflow in a tagged commit), can sign
+  a release every installed smith accepts; the GitHub build attestation, when `gh` checks it, would still show
+  which workflow built the archive. The key is only rotated by a release signed with the old key that adds the new
+  one, so a leaked key can't be revoked from a distance: a release that drops it protects only those who install
+  it, and everyone else must reinstall with the installer, which trusts HTTPS and GitHub rather than the key.
+  Nor does it stop a freeze: whoever controls what GitHub's API answers can hide newer releases, and `smith update`
+  then says there is nothing newer.
 - The audit log is append-only by convention, not enforced: anything running as you can edit it. Sandboxed
   commands can't (the state directory isn't writable for them). It has no retention limit yet.
 - Pinning is trust on first use: a server that is malicious from the start gets pinned as it is. Tool *results*

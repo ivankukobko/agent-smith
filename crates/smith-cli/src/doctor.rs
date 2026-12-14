@@ -510,7 +510,8 @@ pub(crate) fn find_program(program: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Whether `smith update` can work here: it needs the GitHub CLI, signed in, to check a release's attestation.
+/// Whether `smith update` can work here: it checks each release's signature with a key built into smith, and its
+/// GitHub build attestation too when gh is installed and signed in.
 fn check_updates(findings: &mut Vec<(Level, String)>, offline: bool) {
     if !crate::update::installed_by_installer() {
         findings.push((
@@ -519,18 +520,35 @@ fn check_updates(findings: &mut Vec<(Level, String)>, offline: bool) {
         ));
         return;
     }
-    match crate::update::gh_missing(!offline) {
-        None if offline => findings.push((
+    match crate::update::release_keys() {
+        Ok(keys) if keys.is_empty() => findings.push((
+            Level::Warn,
+            "this smith has no key to check release signatures with, so smith update installs a release only \
+             with --skip-signature: install the latest release with the installer (see the README)"
+                .into(),
+        )),
+        Ok(_) => findings.push((
             Level::Ok,
-            "smith update can check releases with the GitHub CLI (gh); whether it's signed in isn't checked \
-             (--offline)"
+            "smith update checks each release's signature with the key built into smith".into(),
+        )),
+        Err(e) => findings.push((Level::Fail, format!("{e:#}"))),
+    }
+    // gh only adds a check, so its absence is information, not a problem.
+    match crate::update::gh_unready(!offline) {
+        None if offline => findings.push((
+            Level::Info,
+            "the GitHub CLI (gh) is installed: smith update also checks each release's build attestation when \
+             gh is signed in (not checked: --offline)"
                 .into(),
         )),
         None => findings.push((
-            Level::Ok,
-            "smith update can check releases with the GitHub CLI (gh), signed in".into(),
+            Level::Info,
+            "smith update also checks each release's GitHub build attestation with gh".into(),
         )),
-        Some(missing) => findings.push((Level::Warn, missing)),
+        Some(why) => findings.push((
+            Level::Info,
+            format!("{why}, so smith update checks only the signature, not the GitHub build attestation"),
+        )),
     }
 }
 

@@ -60,6 +60,8 @@ sha2 = "0.10"
 semver = "1"
 tar = { version = "0.4", default-features = false }
 lzma-rs = "0.3"
+# Checks the minisign signature on a release's sha256.sum in `smith update` (no dependencies of its own).
+minisign-verify = "0.3"
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
