@@ -32,7 +32,7 @@ mod prompt;
 
 use controls::Choices;
 pub use controls::{MODES, SessionControls};
-pub use prompt::{prompt_images, prompt_parts, prompt_text};
+pub use prompt::{PromptParts, prompt_images, prompt_parts, prompt_text};
 
 /// Builds sessions for the adapter. The CLI loads config for the session's directory; tests script the model.
 pub trait SessionFactory: Send + Sync + 'static {
@@ -825,9 +825,9 @@ impl Shared {
                 format!("unknown session {}", req.session_id.0),
             ));
         };
-        let (typed_text, embedded_context) = prompt_parts(&req.prompt);
+        let parts = prompt_parts(&req.prompt);
         let images = prompt_images(&req.prompt);
-        if typed_text.trim().is_empty() && embedded_context.trim().is_empty() && images.is_empty() {
+        if parts.typed.trim().is_empty() && parts.context.trim().is_empty() && images.is_empty() {
             return responder.respond_with_error(error(
                 ErrorCode::INVALID_PARAMS,
                 "empty prompt: send at least one text block",
@@ -855,7 +855,7 @@ impl Shared {
             let request_cancelled = responder.cancellation();
             let on_request_cancel = cancel.clone();
             let result = tokio::select! {
-                result = run_prompt(&slot, &cx, &req.session_id, &typed_text, &embedded_context, images, &cancel, notices) => result,
+                result = run_prompt(&slot, &cx, &req.session_id, &parts, images, &cancel, notices) => result,
                 () = async move {
                     request_cancelled.cancelled().await;
                     on_request_cancel.cancel();
@@ -1030,12 +1030,12 @@ async fn run_prompt(
     slot: &Slot,
     cx: &ConnectionTo<Client>,
     session_id: &acp::SessionId,
-    typed_text: &str,
-    embedded_context: &str,
+    parts: &PromptParts,
     images: Vec<smith_providers::ContentBlock>,
     cancel: &CancellationToken,
     notices: bool,
 ) -> Result<acp::PromptResponse, Error> {
+    let (typed_text, embedded_context) = (parts.typed.as_str(), parts.context.as_str());
     let mut session = slot.session.lock().await;
     let updates = Updates {
         cx,
@@ -1064,8 +1064,16 @@ async fn run_prompt(
         .flatten()
     {
         Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
-            let mut g =
-                smith_core::Goal::parse(rest).map_err(|e| error(ErrorCode::INVALID_PARAMS, e))?;
+            // A file name in an @-mention may contain `--until`: it mustn't become the check command.
+            let offset = typed_text.len() - rest.len();
+            let mentions: Vec<std::ops::Range<usize>> = parts
+                .mentions
+                .iter()
+                .filter(|m| m.end > offset)
+                .map(|m| m.start.saturating_sub(offset)..m.end - offset)
+                .collect();
+            let mut g = smith_core::Goal::parse_with_mentions(rest, &mentions)
+                .map_err(|e| error(ErrorCode::INVALID_PARAMS, e))?;
             if !embedded_context.is_empty() {
                 g.text.push_str(embedded_context);
             }

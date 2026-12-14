@@ -1,5 +1,7 @@
 //! ACP prompt content → the text the model sees.
 
+use std::ops::Range;
+
 use agent_client_protocol::v1::schema as acp;
 
 /// Maximum total bytes accepted across embedded `<context>` blocks per prompt (512 KiB).
@@ -7,27 +9,43 @@ const MAX_CONTEXT_BYTES: usize = 512 * 1024;
 /// Maximum images accepted per prompt.
 const MAX_PROMPT_IMAGES: usize = 16;
 
-/// Flattens a prompt into `(typed_text, embedded_context)`.
+/// A prompt flattened for the model: the text with @-mentions inline, and the files the client embedded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptParts {
+    /// The text blocks, with each @-mention as `@path`.
+    pub typed: String,
+    /// Embedded files as `<context>` blocks, to go after the message.
+    pub context: String,
+    /// Where the @-mentions are in `typed` (byte ranges, `@` included). Their paths come from file names, which
+    /// a cloned repository chooses, not from what the user typed.
+    pub mentions: Vec<Range<usize>>,
+}
+
+/// Flattens a prompt into its [`PromptParts`].
 ///
-/// Slash commands (`/goal`, `/compact`, custom commands) must be parsed from `typed_text` alone so embedded
-/// file contents cannot inject flags such as `--until <cmd>`.
-pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> (String, String) {
+/// Slash commands (`/goal`, `/compact`, custom commands) must be parsed from `typed` alone so embedded file
+/// contents cannot inject flags such as `--until <cmd>`, and a flag inside a mention (a file name) doesn't count
+/// either.
+pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> PromptParts {
     let mut text = String::new();
     let mut context = String::new();
+    let mut mentions = Vec::new();
+    let mut mention = |text: &mut String, label: &str| {
+        let start = text.len();
+        text.push('@');
+        text.push_str(label);
+        mentions.push(start..text.len());
+    };
     let mut image_count = 0usize;
     for block in blocks {
         match block {
             acp::ContentBlock::Text(t) => text.push_str(&t.text),
-            acp::ContentBlock::ResourceLink(link) => {
-                text.push('@');
-                text.push_str(&uri_label(&link.uri));
-            }
+            acp::ContentBlock::ResourceLink(link) => mention(&mut text, &uri_label(&link.uri)),
             acp::ContentBlock::Resource(embedded) => match &embedded.resource {
                 acp::EmbeddedResourceResource::TextResourceContents(r) => {
                     let label = uri_label(&r.uri).replace('"', "'");
                     let body = r.text.trim_end().replace("</context>", "<\\/context>");
-                    text.push('@');
-                    text.push_str(&label);
+                    mention(&mut text, &label);
                     let remaining = MAX_CONTEXT_BYTES.saturating_sub(context.len());
                     if remaining == 0 {
                         text.push_str(" [context omitted: prompt context size limit reached]");
@@ -50,10 +68,8 @@ pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> (String, String) {
                     }
                 }
                 acp::EmbeddedResourceResource::BlobResourceContents(r) => {
-                    text.push_str(&format!(
-                        "@{} [binary attachment omitted: not supported]",
-                        uri_label(&r.uri)
-                    ));
+                    mention(&mut text, &uri_label(&r.uri));
+                    text.push_str(" [binary attachment omitted: not supported]");
                 }
                 _ => text.push_str("[attachment omitted: not supported]"),
             },
@@ -71,7 +87,11 @@ pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> (String, String) {
             _ => text.push_str("[content omitted: not supported]"),
         }
     }
-    (text, context)
+    PromptParts {
+        typed: text,
+        context,
+        mentions,
+    }
 }
 
 /// Flattens a prompt. Text stays as typed; an @-mention becomes `@path` inline. When the client embedded the
@@ -79,9 +99,9 @@ pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> (String, String) {
 /// read it again. Images go separately ([`prompt_images`]); audio and binary resources aren't supported and are
 /// replaced by a note.
 pub fn prompt_text(blocks: &[acp::ContentBlock]) -> String {
-    let (mut text, context) = prompt_parts(blocks);
-    text.push_str(&context);
-    text
+    let mut parts = prompt_parts(blocks);
+    parts.typed.push_str(&parts.context);
+    parts.typed
 }
 
 /// The prompt's images, for the model (those it can't take are noted in [`prompt_text`] instead).
@@ -194,10 +214,39 @@ mod tests {
                 ),
             )),
         ];
-        let (typed, ctx) = prompt_parts(&prompt);
+        let PromptParts {
+            typed,
+            context: ctx,
+            ..
+        } = prompt_parts(&prompt);
         assert_eq!(typed, "/goal refactor @/work/a'b.rs");
         assert!(!typed.contains("--until"));
         assert!(ctx.contains("<\\/context>"));
+    }
+
+    #[test]
+    fn mentions_are_marked_in_the_typed_text() {
+        let prompt = [
+            text("/goal tidy "),
+            acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
+                "notes",
+                "file:///w/notes%20--until%20touch%20x.md",
+            )),
+            text(" --until true"),
+        ];
+        let parts = prompt_parts(&prompt);
+        assert_eq!(
+            parts.typed,
+            "/goal tidy @/w/notes --until touch x.md --until true"
+        );
+        assert_eq!(
+            parts
+                .mentions
+                .iter()
+                .map(|m| &parts.typed[m.clone()])
+                .collect::<Vec<_>>(),
+            ["@/w/notes --until touch x.md"]
+        );
     }
 
     #[test]
