@@ -1,0 +1,92 @@
+# Configuration
+
+[← README](../README.md)
+
+- [Layers](#layers)
+- [Where to start](#where-to-start)
+- [Secrets](#secrets)
+- [Project config is untrusted](#project-config-is-untrusted)
+- [Limits](#limits)
+- [Commands](#commands)
+
+Other pages cover their own settings: [models](models.md), [safety](safety.md),
+[customizing](customizing.md), [MCP](mcp.md), [terminal UI](terminal-ui.md).
+
+## Layers
+
+TOML, layered from lowest to highest precedence:
+
+| Layer    | Location                                                                 |
+|----------|--------------------------------------------------------------------------|
+| defaults | built in                                                                 |
+| system   | `/etc/agent-smith/config.toml` · `%ProgramData%\agent-smith\config.toml` |
+| user     | `$XDG_CONFIG_HOME/agent-smith/config.toml` (default `~/.config/…`) · `%APPDATA%\agent-smith\config.toml` |
+| project  | `.agent-smith/config.toml` in the workspace or a parent directory        |
+| env      | `AGENT_SMITH_MODEL`, `AGENT_SMITH_APPROVAL`                              |
+| flags    | `--model`, `--approval`                                                  |
+
+`AGENT_SMITH_CONFIG_DIR` overrides the user config directory.
+
+## Where to start
+
+- [config.example.toml](../config.example.toml) for your user config;
+- [examples/project-config.toml](../examples/project-config.toml) for a project.
+
+For editor completion: `smith config schema > config.schema.json`, then point Taplo / Even Better TOML at it.
+
+## Secrets
+
+**Secrets are never stored in config.** `api_key` only accepts references:
+
+- `"${env:ANTHROPIC_API_KEY}"`: an environment variable;
+- `"keyring:anthropic"`: the OS credential store (macOS Keychain, Windows Credential Manager, the Secret Service
+  on Linux: GNOME Keyring or KWallet), service `agent-smith`.
+
+```bash
+smith secret set anthropic      # asks for it without echo
+op read op://dev/anthropic/key | smith secret set anthropic   # or reads it from a pipe
+smith secret check anthropic
+smith secret delete anthropic
+```
+
+On Linux, `secret-tool store --label=x service agent-smith username anthropic` works too.
+
+Sandboxed commands can't reach the keyring: the sandbox blocks the Keychain's services on macOS and D-Bus
+sockets on Linux.
+
+## Project config is untrusted
+
+A cloned repository can carry `.agent-smith/config.toml`. Until you run `smith trust` in a workspace, that file
+can only **narrow** what the agent may do: add deny/ask rules, lower limits, pick a stricter approval mode, turn
+network off. Anything else it sets is ignored and reported.
+
+Trust is pinned to the file's hash, so editing it revokes trust. Why it works this way:
+[ADR 0005](adr/0005-project-rules-only-narrow.md).
+
+## Limits
+
+Every session runs under limits; reaching one stops the prompt (`smith exec` exits with `3`). Stuck detection
+stops an agent repeating the same call (exit `4`).
+
+```toml
+[limits]
+max_turns = 100
+max_tool_calls = 500
+max_tokens = 5_000_000
+max_cost_usd = 10.0              # only for models with a price, see models.md
+max_duration_secs = 3600
+tool_timeout_secs = 300
+max_tool_output_bytes = 65536
+stuck_repeat_threshold = 3
+max_goal_rounds = 20             # prompts one /goal may take
+```
+
+## Commands
+
+```bash
+smith config show            # effective config + where each layer came from + ignored project keys
+smith config schema          # JSON Schema for config.toml
+smith config paths           # where each layer is read from
+smith trust                  # trust the current workspace's .agent-smith/config.toml
+smith trust --revoke
+```

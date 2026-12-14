@@ -1,0 +1,114 @@
+# Customizing: commands, skills and hooks
+
+[← README](../README.md)
+
+- [Custom commands](#custom-commands): your own slash commands, as Markdown prompts
+- [Built-in commands](#built-in-commands): `/init` and `/review`
+- [Skills](#skills): instructions the agent loads when a task needs them
+- [Hooks](#hooks): your commands, run at points of the agent's work
+
+## Custom commands
+
+A Markdown file becomes a slash command named after the file:
+
+| Where | Whose |
+|---|---|
+| `.agent-smith/commands/` | the project's, shared with your team |
+| `~/.config/agent-smith/commands/` (`commands/` of your config directory) | yours, in every project |
+
+A subdirectory makes a namespace: `git/commit.md` is `/git:commit`.
+
+The file's text is the prompt:
+
+- `$ARGUMENTS` stands for everything typed after the name;
+- `$1`…`$9` for the separate arguments (quotes group words);
+- without them, what you type is added at the end.
+
+```markdown
+---
+description: Check a file against our checklist
+argument-hint: <file>
+---
+Check $1 against CHECKLIST.md. List problems by severity; don't edit anything.
+```
+
+Saved as `checklist.md`, `/checklist src/main.rs` sends that prompt.
+
+- Commands show in the `/` popup (marked "project", "yours" or "built in") and in `/help`, and new files appear
+  without restarting.
+- A project's command wins over yours of the same name.
+- A file named like one of the app's own commands (`/model`, `/goal`, …) is skipped with a notice.
+- They work in `smith exec "/checklist src/main.rs"` (also with `--goal`) and in editors over ACP.
+
+> A command is only a prompt: what the agent does with it is approved like anything else. Still, a project's
+> commands deserve the same trust as its `AGENTS.md`.
+
+## Built-in commands
+
+Two come built in, and a file of the same name replaces them:
+
+- **`/init`** writes an `AGENTS.md` for the project from what the agent finds in it (or improves the one there).
+- **`/review`** reviews your uncommitted changes, or the file, commit or range you name (`/review main..HEAD`),
+  reporting problems by severity without editing anything.
+
+## Skills
+
+A skill is a folder with a `SKILL.md` (the Agent Skills format) holding instructions, and optionally scripts or
+reference files, for a kind of task. The agent sees each skill's name and description and loads the
+instructions only when a task matches (or when you say "use the release skill"), so unused skills cost little
+context.
+
+| Where | Whose |
+|---|---|
+| `.agent-smith/skills/<name>/` | the project's |
+| `<config dir>/skills/<name>/` | yours |
+
+```markdown
+---
+name: release
+description: How to cut a release of this project
+---
+1. Bump the version in Cargo.toml and run `cargo check`.
+2. Add the changes to CHANGELOG.md (see `template.md` in this skill).
+```
+
+- A project skill replaces one of yours with the same name.
+- Skills are read again at every prompt.
+- Loading a skill is a tool call like any other: the policy (`read_deny` included) decides on it and the audit
+  log records it.
+- Files inside a skill folder are read without following symlinks; your own skill folders may themselves be
+  symlinks.
+
+## Hooks
+
+Commands you configure run at points of the agent's work, in the command sandbox, without asking (you wrote
+them), shown in the conversation and recorded in the audit log.
+
+| Event | When | `{…}` | If it fails |
+|---|---|---|---|
+| `after_edit` | after the agent changes files | `{files}`, quoted | its output goes to the model with the edit's result |
+| `before_command` | before an approved agent command | `{command}` | the command is blocked, and the model is told why |
+| `prompt_end` | when the agent says it's done | | the agent is sent back to work (at most 3 times a prompt) |
+
+```toml
+[[hooks]]
+event = "after_edit"
+command = "rustfmt --edition 2024 {files}"
+paths = ["*.rs"]                  # only for these files (optional)
+
+[[hooks]]
+event = "before_command"
+command = "./scripts/allowed.sh {command}"
+
+[[hooks]]
+event = "prompt_end"
+command = "cargo test -q"
+```
+
+- When an `after_edit` hook changes a file, the model is told to read it again.
+- `before_command` runs once the policy (and you, if it asks) let the command through, so a refused command
+  never reaches it.
+- **A project's hooks run only once you trust the workspace** (`smith trust`).
+- On Windows `{command}` and `{files}` can't carry `"`, `%`, `!` or line breaks (cmd.exe expands `%VAR%` even
+  inside quotes): a command containing one is blocked by a `before_command` hook that uses `{command}`, and an
+  `after_edit` hook using `{files}` is skipped for such a file name.

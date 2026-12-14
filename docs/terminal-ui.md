@@ -1,0 +1,239 @@
+# Terminal UI
+
+[← README](../README.md)
+
+Run `smith` with no command, in your project:
+
+```bash
+smith                          # or: smith --model ollama/qwen3-coder --approval auto-edit
+```
+
+- [Approvals](#approvals)
+- [Keys](#keys)
+- [Commands](#commands)
+- [Plan mode](#plan-mode)
+- [Goal mode](#goal-mode)
+- [Attaching files and running commands](#attaching-files-and-running-commands)
+- [Compacting](#compacting)
+- [Several chats](#several-chats)
+- [Chats in their own worktree](#chats-in-their-own-worktree)
+- [Saved conversations](#saved-conversations)
+- [The side panel](#the-side-panel)
+- [Notifications](#notifications)
+- [First run](#first-run)
+- [Untrusted projects](#untrusted-projects)
+
+The model's answer streams into the transcript as rendered Markdown (headings, emphasis, code blocks, lists,
+quotes, links and tables), with each tool call and the first lines of its output. Edits show their diff in the
+transcript too.
+
+## Approvals
+
+When a call needs approval, a popup shows what it is and why, and for file edits the diff:
+
+| Key | |
+|---|---|
+| `y` | allow it |
+| `n` | deny it |
+| `a` | (when offered) allow that command or tool for the rest of the session |
+| `v` | show a long diff in full |
+
+What needs approval depends on the [approval mode](safety.md#approval-modes).
+
+## Keys
+
+| Key | |
+|---|---|
+| Enter / Alt+Enter | send / new line (pasted text keeps its newlines); while a prompt runs, Enter queues the next |
+| `/` | list the commands with what each does (Enter runs one, Tab completes it to add an argument) |
+| `@` | complete a workspace file path (fuzzy; Tab or Enter takes it, Esc closes) |
+| Ctrl+C | cancel the running prompt; when idle, clear the input, then quit |
+| Shift+Tab | switch mode: ask → auto-edit → auto → plan |
+| Up / Down | earlier prompts |
+| PageUp / PageDown, Shift+↑ / ↓, mouse wheel | scroll the transcript (on a Mac without PageUp: Fn+↑ in iTerm2, Shift+Fn+↑ in Terminal.app) |
+| Ctrl+O | the latest tool call in full: its diff and whole output (Esc closes) |
+| F2 or `/panel` | show or hide the side panel (on a Mac laptop: Fn+F2) |
+| Ctrl+N | open another chat on the same workspace |
+| Alt+1…9, Alt+← / →, a click on its tab | switch chats (or `/chat <n>`, for terminals where Option isn't Meta) |
+
+smith takes the mouse for wheel scrolling, so to select text hold Option while dragging (iTerm2), Fn
+(Terminal.app) or Shift (most other terminals).
+
+## Commands
+
+| Command | |
+|---|---|
+| `/model` | pick another model; see [switching models](models.md#switching-models) |
+| `/effort` | how hard the model thinks; see [effort](models.md#effort-thinking) |
+| `/reload` | reload an LM Studio model with the configured context; see [models](models.md#local-models-need-a-bigger-context) |
+| `/mode` | list or switch modes (`/mode plan`, `/mode read-only`, …) |
+| `/diff` | the workspace's uncommitted changes (`git diff` against `HEAD`, plus untracked files) |
+| `/undo` | revert the files the last prompt changed |
+| `/rewind` | go back to before an earlier prompt (below) |
+| `/new` or `/clear` | start a new conversation |
+| `/resume` | pick up a saved conversation |
+| `/goal` | keep the agent working until a goal is met (below) |
+| `/compact` | summarize the conversation to free context (below) |
+| `/chat`, `/worktree` | several chats (below) |
+| `/panel` | show or hide the side panel |
+| `/init`, `/review` | built-in prompts; see [customizing](customizing.md#built-in-commands) |
+| `/help`, `/quit` | |
+
+Your own commands show up here too: see [custom commands](customizing.md#custom-commands).
+
+**`/rewind`** lets you pick an earlier prompt, then whether the conversation, the files the agent changed since,
+or both go back. The prompt returns to the input to edit and send again.
+
+## Plan mode
+
+Shift+Tab, or `/mode plan`: the agent only reads, then ends its answer with a numbered plan. When it finishes,
+smith asks whether to carry the plan out, in auto-edit or ask mode, or to keep planning.
+
+## Goal mode
+
+```
+/goal <what to achieve> [--until "<command>"]
+```
+
+Keeps prompting the agent until the goal is met, for work a model tends to stop halfway through.
+
+**After each round smith checks:**
+
+- the `--until` command must succeed (exit code 0);
+- the agent's to-do list must be finished;
+- without a command, the agent must end with `GOAL: DONE`.
+
+If not, the next round's prompt says why (the command's failing output, the open items).
+
+**It stops when:**
+
+- the goal is met;
+- the agent ends with `GOAL: BLOCKED: <why>` (it needs you);
+- 3 rounds pass with no progress (no successful edit or command, the same check result, the same to-do list);
+- `limits.max_goal_rounds` (20) is reached, or any other limit;
+- you press Esc or type `/goal stop`.
+
+The `--until` command runs in the sandbox like the agent's commands, without asking (you typed it), and is
+written to the audit log.
+
+Each round is a prompt, so `/rewind` works (the first one brings `/goal …` back), and in ask mode each edit and
+command still waits for you: use auto-edit or auto to let it run. `/goal` alone shows where it stands; the
+status line shows the round and the side panel the goal. Editors get it as a `/goal` command over ACP, and
+scripts as [`smith exec --goal`](exec.md#goals).
+
+## Attaching files and running commands
+
+**`@path`** in a prompt attaches that file's contents (up to 100 KB each), and the agent counts it as read, so
+it can edit it straight away. Files `read_deny` covers aren't listed or attached.
+
+**Images.** `@shot.png` (PNG, JPEG, GIF or WebP, up to 3.75 MB) attaches an image for models that take them. It
+can be anywhere by an absolute or `~/` path, `@"…"` quotes a path with spaces, and dragging an image file into
+the terminal types its mention for you. Old images are the first thing dropped when the context window fills up.
+
+**`!command`** runs a command in your own shell in the workspace, like a terminal would (no approval and no
+sandbox, since you typed it; Ctrl+C stops it), shows its output, and gives it to the model with your next
+prompt.
+
+Prompts sent while one is running wait their turn; if that one fails or is cancelled, they come back to the
+input. The status line shows how full the model's context is (yellow from 60%, red from 85%).
+
+## Compacting
+
+`/compact` replaces the conversation with the model's summary of it (what you asked, what was done, where things
+stand, what's next), freeing the context window for more work. `/compact the API design` says what to keep
+especially. The to-do list stays; prompts before it can't be rewound to.
+
+It also happens on its own before a prompt when the conversation would fill 80% of the window, for models not on
+your machine. A local model can take minutes to summarize a full window, so for those smith drops old tool
+output instead.
+
+Settings, under `[compaction]`: `auto` (`remote`, `always`, `never`) and `at_percent` (10 to 95). Editors get
+`/compact` too.
+
+## Several chats
+
+Ctrl+N (or `/chat new [name]`) opens another chat on the same workspace, with the same model and mode. A tab bar
+lists them, marking the ones working (●) or waiting for an approval (?). Each has its own conversation, saved
+separately.
+
+Chats read freely, but **only one changes the workspace at a time**: the first prompt to edit a file or run a
+command holds the workspace until it finishes, and another chat's edit waits for it (and says so).
+
+- `/chat` lists the chats;
+- `/chat close` closes this one;
+- `/undo` reverts the latest prompt's changes, from whichever chat made them.
+
+## Chats in their own worktree
+
+To have two chats change files at the same time, `/worktree new [name]` opens a chat in a new git worktree: a
+separate checkout of the repository, on a new branch `smith/<name>` from the current commit (uncommitted changes
+in your checkout aren't in it), kept under the state directory (`~/.local/state/agent-smith/worktrees/`).
+
+That chat has its own sandbox, checkpoints and audit log, and never waits for the others. Its agent can't commit
+(the repository's `.git` is outside its sandbox); you do:
+
+- `/worktree` shows where the chat works and what it changed (in the main checkout: smith's worktrees of the
+  repository);
+- `/worktree commit [message]` commits everything in the worktree to its branch; merge it from your checkout
+  (`git merge smith/<name>`) when you're happy with it;
+- `/worktree remove` deletes the worktree and closes the chat, keeping the branch (`--force` even with
+  uncommitted changes).
+
+Quitting smith leaves worktrees as they are: `cd` into one and run `smith --continue` to carry on there. A
+trusted project config is trusted in its worktrees too, as long as it's the same file.
+
+## Saved conversations
+
+Each conversation is saved after every prompt, under the state directory
+(`~/.local/state/agent-smith/sessions/`, one folder per workspace).
+
+- `/resume` lists this workspace's, newest first (editor chats over ACP too);
+- `smith --continue` (`-c`) starts with the latest;
+- `smith --resume <id>` starts with a given one.
+
+Resuming brings back the messages, not the files: they stay as they are now.
+
+The files hold whatever the model read, so they are readable only by you (0600) and only the newest 50 per
+workspace are kept. `[sessions] save = false` turns saving off and `keep` changes the number.
+
+## The side panel
+
+F2 or `/panel`, in windows at least 100 columns wide. From top to bottom:
+
+1. **To-do list**, when the model keeps one for multi-step work (▶ in progress, ○ to do, ✓ done; with the panel
+   hidden, the status line shows "to-do 2/5 done"). The list belongs to the chat's conversation: each chat has
+   its own, and resuming or rewinding a conversation brings back its list. Editors get it as an ACP plan.
+2. **Chats** (● working, ? waiting for you) and this workspace's recent saved conversations. Click a chat to
+   switch to it, or a saved one to open it in a new chat. A conversation is only ever open in one chat;
+   `/resume` of one that's open switches to that chat.
+3. **Model**: how fast it answered the last request (tokens a second, and the wait for the first one) and how
+   full its context is. For a model on LM Studio, Ollama or llama.cpp on this machine: what that server has
+   loaded (size, quantization, the context it was loaded with, flagged when your config says otherwise, and
+   when it unloads).
+4. **System**: CPU, memory and GPU use with a short history (the GPU from `ioreg` on macOS, `nvidia-smi` or the
+   AMD driver on Linux).
+
+It refreshes every 2 seconds, and only while shown. Servers are only asked when they're on a loopback address.
+
+## Notifications
+
+When a prompt finishes or an approval is waiting while the terminal isn't in front, smith tells you: a desktop
+notification in iTerm2, WezTerm, Ghostty and kitty, the terminal bell elsewhere (and inside tmux or screen).
+Terminals that don't report focus get one only after prompts of 20 seconds or more.
+
+Settings, under `[notifications]`: `when` (`unfocused`, `always`, `never`) and `method` (`auto`, `desktop`,
+`bell`).
+
+## First run
+
+With no model set up, `smith` finds what you have (the same list as `/model`) and asks which to use. It shows the
+user config it would write (`default_model`, the provider if new, and the context window a local server reports)
+and saves it only when you confirm; your comments in an existing file are kept. API keys are written as
+`${env:…}` references, never as values.
+
+## Untrusted projects
+
+When a project's `.agent-smith/config.toml` sets things an untrusted project can't (allow rules, MCP servers…),
+`smith` shows the file and asks before the chat starts: trust it (the same as `smith trust`: pinned to the
+file's contents, and asked again when it changes), or start without those settings. See
+[project config](configuration.md#project-config-is-untrusted).
