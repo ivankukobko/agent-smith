@@ -295,7 +295,7 @@ impl Tool for Shell {
             let args: ShellArgs = parse_args(input)?;
             // The policy asked the user before any call that runs outside the sandbox (or refused it).
             let unsandboxed = escalation && args.outside_sandbox == Some(true);
-            let sandbox = sandbox.filter(|_| !unsandboxed);
+            let active_sandbox = sandbox.as_ref().filter(|_| !unsandboxed);
             if args.command.trim().is_empty() {
                 return Err(ToolError::InvalidInput("command is empty".into()));
             }
@@ -306,11 +306,7 @@ impl Tool for Shell {
                     .clamp(1, MAX_TIMEOUT_SECS),
             );
             let argv = [flag.into(), args.command.clone().into()];
-            let (program, argv) = match &sandbox {
-                Some(sb) => sb.wrap(&program, &argv),
-                None => (program, argv.to_vec()),
-            };
-            let guard = sandbox.as_ref().and_then(|sb| sb.guard());
+            let guard = active_sandbox.and_then(|sb| sb.guard());
             // Stat'ing (and on the first command, reading) the workspace is blocking work.
             let before = {
                 let ws = ws.clone();
@@ -321,9 +317,24 @@ impl Tool for Shell {
             };
             let result = match ws.editor().filter(|e| e.runs() && cfg!(unix)) {
                 Some(editor) => {
-                    run_in_editor(editor.as_ref(), &program, &argv, &dir, timeout).await
+                    run_in_editor(
+                        editor.as_ref(),
+                        sandbox.as_deref(),
+                        unsandboxed,
+                        &program,
+                        &argv,
+                        &dir,
+                        timeout,
+                    )
+                    .await
                 }
-                None => run(&program, &argv, &dir, timeout).await,
+                None => {
+                    let (program, argv) = match active_sandbox {
+                        Some(sb) => sb.wrap(&program, &argv),
+                        None => (program, argv.to_vec()),
+                    };
+                    run(&program, &argv, &dir, timeout).await
+                }
             };
             // Protected paths first, so a hook the command planted (and smith removed) isn't checkpointed.
             let mut notes = guard.map(|g| g.restore()).unwrap_or_default();
@@ -482,10 +493,18 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Runs in the editor's terminal: the same argv, started through `env -i` with the command environment,
-/// since the editor would otherwise pass on its own environment.
+/// Runs in the editor's terminal with the allowlisted command environment, since the editor would
+/// otherwise pass on its own environment.
+///
+/// When a sandbox is configured, the command, sandbox spec, and clean environment travel inside a
+/// URL-safe base64 payload to `smith __sandbox-exec --b64`: some ACP clients join `terminal/create`
+/// `args` into a shell string without quoting, which would otherwise fail on Seatbelt's `(version 1)`
+/// profile or evaluate model-supplied shell metacharacters outside the sandbox. When no sandbox is
+/// configured, it falls back to `/usr/bin/env -i`.
 async fn run_in_editor(
     editor: &dyn Editor,
+    sandbox: Option<&Sandbox>,
+    unsandboxed: bool,
     program: &Path,
     args: &[std::ffi::OsString],
     dir: &Path,
@@ -496,19 +515,37 @@ async fn run_in_editor(
             .map(str::to_owned)
             .ok_or_else(|| ToolError::InvalidInput(format!("{} is not valid UTF-8", s.display())))
     };
-    let mut argv = vec!["-i".to_owned()];
-    argv.extend(
-        command_env(std::env::vars())
-            .into_iter()
-            .filter(|(k, v)| !proxy_has_credentials(k, v))
-            .map(|(k, v)| format!("{k}={v}")),
-    );
-    argv.push(text(program.as_os_str())?);
-    for a in args {
-        argv.push(text(a)?);
-    }
+    let env: Vec<(String, String)> = command_env(std::env::vars())
+        .into_iter()
+        .filter(|(k, v)| !proxy_has_credentials(k, v))
+        .collect();
+    let (program, argv) = match sandbox {
+        Some(sb) => {
+            let prog = text(program.as_os_str())?;
+            let arg_strs = args
+                .iter()
+                .map(|a| text(a.as_os_str()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (helper, helper_args) = if unsandboxed {
+                sb.wrap_for_terminal_unsandboxed(&prog, &arg_strs, &env)
+            } else {
+                sb.wrap_for_terminal(&prog, &arg_strs, &env)
+            }
+            .map_err(ToolError::Io)?;
+            (text(helper.as_os_str())?, helper_args)
+        }
+        None => {
+            let mut argv = vec!["-i".to_owned()];
+            argv.extend(env.into_iter().map(|(k, v)| format!("{k}={v}")));
+            argv.push(text(program.as_os_str())?);
+            for a in args {
+                argv.push(text(a)?);
+            }
+            (ENV_PROGRAM.to_owned(), argv)
+        }
+    };
     let command = TerminalCommand {
-        program: ENV_PROGRAM.to_owned(),
+        program,
         args: argv,
         cwd: dir.to_owned(),
         output_limit: (2 * KEEP_BYTES) as u64,

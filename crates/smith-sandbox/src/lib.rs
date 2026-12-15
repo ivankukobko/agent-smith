@@ -13,6 +13,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 mod guard;
@@ -25,8 +26,37 @@ mod seatbelt;
 pub use guard::Guard;
 pub use seatbelt::profile as seatbelt_profile;
 
-/// First argument of the Linux helper invocation. Hidden from `smith --help`.
+/// First argument of the helper invocation. Hidden from `smith --help`.
 pub const HELPER_ARG: &str = "__sandbox-exec";
+
+/// Second argument when the helper payload (spec, env, program, args) is encoded as URL-safe base64.
+const HELPER_B64_ARG: &str = "--b64";
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HelperPayload {
+    spec: Spec,
+    #[serde(default = "default_true")]
+    confine: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    env: Option<Vec<(String, String)>>,
+    program: String,
+    args: Vec<String>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HelperInvocation {
+    pub spec: Spec,
+    pub confine: bool,
+    pub run_seatbelt: bool,
+    pub env: Option<Vec<(String, String)>>,
+    pub program: OsString,
+    pub args: Vec<OsString>,
+}
 
 /// `smith __sandbox-loopback-probe` (Linux): whether commands here can get a private localhost.
 const LOOPBACK_PROBE_ARG: &str = "__sandbox-loopback-probe";
@@ -379,6 +409,60 @@ impl Sandbox {
         out.extend(args.iter().cloned());
         (runner, out)
     }
+
+    /// The helper program and shell-safe arguments (`__sandbox-exec --b64 <token>`) for running
+    /// `program args` inside an ACP editor terminal with `env`.
+    ///
+    /// Some ACP clients join `command` and `args` into a shell string without quoting; encoding the
+    /// sandbox spec, Seatbelt flag, environment, and command into URL-safe base64 keeps every argument
+    /// restricted to `[A-Za-z0-9_-]` so the editor's shell never parses newlines, parentheses, or
+    /// model-controlled metacharacters.
+    pub fn wrap_for_terminal(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<(PathBuf, Vec<String>), String> {
+        self.wrap_terminal_inner(program, args, env, true)
+    }
+
+    /// Like [`Sandbox::wrap_for_terminal`], but skips sandboxing and resource limits inside the helper
+    /// (for commands approved to run outside the sandbox while still protecting the editor's shell).
+    pub fn wrap_for_terminal_unsandboxed(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<(PathBuf, Vec<String>), String> {
+        self.wrap_terminal_inner(program, args, env, false)
+    }
+
+    fn wrap_terminal_inner(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        confine: bool,
+    ) -> Result<(PathBuf, Vec<String>), String> {
+        let payload = HelperPayload {
+            spec: if confine {
+                self.spec.clone()
+            } else {
+                Spec::default()
+            },
+            confine,
+            env: Some(env.to_vec()),
+            program: program.to_owned(),
+            args: args.to_vec(),
+        };
+        let json = serde_json::to_vec(&payload)
+            .map_err(|e| format!("cannot encode terminal command: {e}"))?;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+        Ok((
+            self.helper.clone(),
+            vec![HELPER_ARG.to_owned(), HELPER_B64_ARG.to_owned(), encoded],
+        ))
+    }
 }
 
 /// Call first thing in `main`. If this process was started as the sandbox helper, it confines itself and
@@ -405,16 +489,64 @@ pub fn run_helper_if_requested() {
     }
 }
 
-/// The helper's arguments: the spec as JSON, then the program and its arguments. Says what's wrong on stderr.
-#[cfg(unix)]
-fn helper_args(args: Vec<OsString>) -> Option<(Spec, OsString, std::vec::IntoIter<OsString>)> {
+/// The helper's arguments: either `--b64 <urlsafe-base64>` or `<spec> <program> [args...]`.
+/// Says what's wrong on stderr.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn helper_args(args: Vec<OsString>) -> Option<HelperInvocation> {
     let mut args = args.into_iter();
-    let (Some(spec), Some(program)) = (args.next(), args.next()) else {
+    let Some(first) = args.next() else {
+        eprintln!(
+            "smith sandbox: usage: smith {HELPER_ARG} (<spec> <program> [args...] | {HELPER_B64_ARG} <payload>)"
+        );
+        return None;
+    };
+    if first == HELPER_B64_ARG {
+        let Some(token) = args.next() else {
+            eprintln!("smith sandbox: missing payload after {HELPER_B64_ARG}");
+            return None;
+        };
+        if args.next().is_some() {
+            eprintln!("smith sandbox: unexpected extra arguments after {HELPER_B64_ARG} payload");
+            return None;
+        }
+        let Ok(token) = token.into_string() else {
+            eprintln!("smith sandbox: invalid base64 payload");
+            return None;
+        };
+        let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token) else {
+            eprintln!("smith sandbox: invalid base64 payload");
+            return None;
+        };
+        let Ok(payload) = serde_json::from_slice::<HelperPayload>(&bytes) else {
+            eprintln!("smith sandbox: invalid spec");
+            return None;
+        };
+        if payload.program.is_empty() {
+            eprintln!("smith sandbox: empty program in payload");
+            return None;
+        }
+        return Some(HelperInvocation {
+            spec: payload.spec,
+            confine: payload.confine,
+            run_seatbelt: payload.confine,
+            env: payload.env,
+            program: payload.program.into(),
+            args: payload.args.into_iter().map(Into::into).collect(),
+        });
+    }
+    let Some(program) = args.next() else {
         eprintln!("smith sandbox: usage: smith {HELPER_ARG} <spec> <program> [args...]");
         return None;
     };
-    match spec.to_str().map(serde_json::from_str) {
-        Some(Ok(spec)) => Some((spec, program, args)),
+    match first.to_str().map(serde_json::from_str) {
+        Some(Ok(spec)) => Some(HelperInvocation {
+            spec,
+            confine: true,
+            run_seatbelt: false,
+            env: None,
+            program,
+            args: args.collect(),
+        }),
         _ => {
             eprintln!("smith sandbox: invalid spec");
             None
@@ -553,5 +685,105 @@ mod tests {
         let spec: Spec = serde_json::from_str(args[1].to_str().expect("utf-8")).expect("spec");
         assert_eq!(spec, Spec::default());
         assert_eq!(&args[2..], ["/bin/bash", "-c", "ls"]);
+    }
+
+    #[test]
+    fn terminal_wrap_args_are_shell_safe() {
+        let gnarly_cmd = "find . -name '*.rs'; echo \"(version 1)\n$(id)\" | cat";
+        let args = vec!["-c".to_owned(), gnarly_cmd.to_owned()];
+        let env = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("NOTE".to_owned(), "a b; (c)\n$HOME".to_owned()),
+        ];
+
+        for backend in [
+            Backend::MacosSeatbelt,
+            Backend::LinuxLandlock,
+            Backend::Container,
+        ] {
+            for limits in [
+                Limits::default(),
+                Limits {
+                    processes: 64,
+                    file_size_mb: 1024,
+                    memory_mb: 512,
+                    cpu_seconds: 30,
+                },
+            ] {
+                let mut spec = Spec::for_workspace(Path::new("/w"), None, vec![], &[], false);
+                spec.limits = limits;
+                let sb = Sandbox::new(backend, spec.clone(), PathBuf::from("/bin/smith"));
+                let (prog, wrapped) = sb
+                    .wrap_for_terminal("/bin/bash", &args, &env)
+                    .expect("wrap");
+                assert_eq!(prog, PathBuf::from("/bin/smith"));
+                assert_eq!(wrapped.len(), 3);
+                assert_eq!(wrapped[0], HELPER_ARG);
+                assert_eq!(wrapped[1], HELPER_B64_ARG);
+                assert!(
+                    !wrapped[2].is_empty()
+                        && wrapped[2]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                    "not urlsafe base64: {:?}",
+                    wrapped[2]
+                );
+
+                let inv =
+                    helper_args(wrapped[1..].iter().map(OsString::from).collect()).expect("decode");
+                assert_eq!(inv.spec, spec);
+                assert!(inv.confine);
+                assert!(inv.run_seatbelt);
+                assert_eq!(inv.env.as_deref(), Some(env.as_slice()));
+                assert_eq!(inv.program, OsString::from("/bin/bash"));
+                assert_eq!(
+                    inv.args,
+                    vec![OsString::from("-c"), OsString::from(gnarly_cmd)]
+                );
+
+                let (_, unsandboxed) = sb
+                    .wrap_for_terminal_unsandboxed("/bin/bash", &args, &env)
+                    .expect("wrap unsandboxed");
+                let inv_u = helper_args(unsandboxed[1..].iter().map(OsString::from).collect())
+                    .expect("decode unsandboxed");
+                assert_eq!(inv_u.spec, Spec::default());
+                assert!(!inv_u.confine);
+                assert!(!inv_u.run_seatbelt);
+                assert_eq!(inv_u.env.as_deref(), Some(env.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn helper_b64_defaults_confine_to_true_and_rejects_extra_args() {
+        let json = serde_json::json!({
+            "spec": Spec::default(),
+            "program": "/bin/echo",
+            "args": ["hi"]
+        })
+        .to_string();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+        let inv = helper_args(vec![HELPER_B64_ARG.into(), token.clone().into()])
+            .expect("missing confine defaults to true");
+        assert!(inv.confine);
+        assert!(inv.run_seatbelt);
+        assert_eq!(inv.env, None);
+
+        assert!(helper_args(vec![HELPER_B64_ARG.into()]).is_none());
+        assert!(
+            helper_args(vec![HELPER_B64_ARG.into(), token.into(), "extra".into()]).is_none(),
+            "extra args after --b64 token must be rejected"
+        );
+        assert!(helper_args(vec![HELPER_B64_ARG.into(), "not!valid!b64".into()]).is_none());
+
+        let empty_prog = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "spec": Spec::default(),
+                "program": "",
+                "args": []
+            })
+            .to_string(),
+        );
+        assert!(helper_args(vec![HELPER_B64_ARG.into(), empty_prog.into()]).is_none());
     }
 }

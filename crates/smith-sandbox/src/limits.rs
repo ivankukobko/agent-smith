@@ -103,17 +103,44 @@ fn user_processes() -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn helper(args: Vec<OsString>) -> i32 {
     use std::os::unix::process::CommandExt;
-    let Some((spec, program, args)) = crate::helper_args(args) else {
+    let Some(inv) = crate::helper_args(args) else {
         return 126;
     };
-    if let Err(e) = apply(&spec.limits, true) {
+    if inv.confine
+        && let Err(e) = apply(&inv.spec.limits, true)
+    {
         eprintln!("smith sandbox: {e}; not running the command");
         return 126;
     }
-    let err = std::process::Command::new(&program).args(args).exec();
+    let mut cmd = if inv.confine && inv.run_seatbelt {
+        #[cfg(target_os = "macos")]
+        {
+            let mut c = std::process::Command::new(crate::seatbelt::SANDBOX_EXEC);
+            c.arg("-p")
+                .arg(crate::seatbelt::profile(&inv.spec))
+                .arg(&inv.program)
+                .args(&inv.args);
+            c
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            eprintln!("smith sandbox: Seatbelt is only supported on macOS");
+            return 126;
+        }
+    } else {
+        let mut c = std::process::Command::new(&inv.program);
+        c.args(&inv.args);
+        c
+    };
+    if let Some(env) = &inv.env {
+        cmd.env_clear();
+        cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    }
+    let target = cmd.get_program().to_os_string();
+    let err = cmd.exec();
     eprintln!(
         "smith sandbox: cannot run {}: {err}",
-        program.to_string_lossy()
+        target.to_string_lossy()
     );
     127
 }

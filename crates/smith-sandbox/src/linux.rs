@@ -65,22 +65,30 @@ pub(crate) fn cgroup_says_container(cgroup: &str) -> bool {
         .any(|runtime| cgroup.contains(runtime))
 }
 
-/// `args`: the spec as JSON, then the program and its arguments. Returns an exit code only on failure.
+/// `args`: the spec as JSON (or `--b64 <payload>`), then the program and its arguments.
+/// Returns an exit code only on failure.
 pub fn helper(args: Vec<OsString>) -> i32 {
-    let Some((spec, program, args)) = crate::helper_args(args) else {
+    let Some(inv) = crate::helper_args(args) else {
         return 126;
     };
     // Limits first: counting the user's processes reads /proc, which the Landlock rules may not allow.
-    if let Err(e) =
-        crate::limits::apply(&spec.limits, !spec.container).and_then(|()| confine(&spec))
+    if inv.confine
+        && let Err(e) = crate::limits::apply(&inv.spec.limits, !inv.spec.container)
+            .and_then(|()| confine(&inv.spec))
     {
         eprintln!("smith sandbox: {e}; not running the command");
         return 126;
     }
-    let err = std::process::Command::new(&program).args(args).exec();
+    let mut cmd = std::process::Command::new(&inv.program);
+    cmd.args(&inv.args);
+    if let Some(env) = &inv.env {
+        cmd.env_clear();
+        cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    }
+    let err = cmd.exec();
     eprintln!(
         "smith sandbox: cannot run {}: {err}",
-        program.to_string_lossy()
+        inv.program.to_string_lossy()
     );
     127
 }

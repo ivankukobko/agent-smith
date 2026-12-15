@@ -3522,6 +3522,7 @@ dependencies = [
 name = "smith-sandbox"
 version = "0.9.7"
 dependencies = [
+ "base64 0.23.1",
  "dunce",
  "landlock",
  "libc",

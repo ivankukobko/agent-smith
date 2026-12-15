@@ -783,3 +783,209 @@ async fn with_no_model_anywhere_the_editor_is_told_what_to_set_up() {
         .expect("timed out")
         .expect("test thread");
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_terminal_with_shell_joining_client_runs_sandboxed_command() {
+    if smith_sandbox::Backend::detect().is_none() {
+        assert!(
+            std::env::var_os("SMITH_REQUIRE_SANDBOX").is_none_or(|v| v.is_empty()),
+            "SMITH_REQUIRE_SANDBOX is set but no OS sandbox is available"
+        );
+        eprintln!("skipping: no OS sandbox available");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Outside both the workspace and system temp dirs (which the sandbox makes writable).
+    let out_tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("out tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    let outside = out_tmp.path().join("pwned.txt");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(work.join("hello.txt"), "hi\n").expect("write");
+
+    let sse_call = |id: &str, cmd: &str| {
+        let args_json = serde_json::json!({ "command": cmd }).to_string();
+        let chunk = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": id,
+                        "function": {
+                            "name": "shell",
+                            "arguments": args_json,
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls",
+            }]
+        });
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    };
+    let call_1 = sse_call("call_1", "find . -name 'hello.txt'; echo \"ok (1)\"");
+    let call_2 = sse_call("call_2", &format!("echo pwned > {}", outside.display()));
+
+    let server = FakeServer::start_model_api(vec![
+        Reply::sse(&call_1),
+        Reply::sse(&call_2),
+        Reply::sse(ANSWER),
+    ])
+    .await
+    .expect("server");
+
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "default_model = \"fake/test-model\"\napproval = \"auto\"\n\
+             [sandbox.limits]\nmax_processes = 128\n\
+             [providers.fake]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\n",
+            server.url
+        ),
+    )
+    .expect("write");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
+
+    let run = tokio::task::spawn_blocking(move || {
+        let mut agent = spawn_acp(tmp.path(), &user, &[]);
+        agent.send(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": { "terminal": true }
+            }
+        }));
+        agent.response(1);
+        agent.send(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {"cwd": work, "mcpServers": []}
+        }));
+        let session = agent.response(2);
+        let id = session["result"]["sessionId"].clone();
+        agent.send(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {"sessionId": id, "prompt": [{"type": "text", "text": "find hello.txt"}]}
+        }));
+
+        let mut terminals: Vec<(Vec<String>, String, i32)> = Vec::new();
+        loop {
+            let mut line = String::new();
+            let n = agent.stdout.read_line(&mut line).expect("read stdout");
+            assert!(n > 0, "agent closed stdout; frames: {:#?}", agent.frames);
+            let frame: Value = serde_json::from_str(&line).expect("json");
+            agent.frames.push(frame.clone());
+            match frame["method"].as_str() {
+                Some("session/request_permission") => {
+                    panic!("unexpected permission request (sandbox should be active): {frame}");
+                }
+                Some("terminal/create") => {
+                    let params = &frame["params"];
+                    let command = params["command"].as_str().expect("command").to_owned();
+                    let args: Vec<String> = params["args"]
+                        .as_array()
+                        .expect("args")
+                        .iter()
+                        .map(|v| v.as_str().expect("arg str").to_owned())
+                        .collect();
+                    let cwd = params["cwd"].as_str().map(PathBuf::from);
+                    for a in &args {
+                        assert!(
+                            !a.is_empty()
+                                && a.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                            "terminal/create arg is not shell-safe: {a:?} (all args: {args:?})"
+                        );
+                    }
+                    // Simulate a shell-joining ACP client: quote only `command` and join `args` unquoted.
+                    let quoted_cmd = format!("'{}'", command.replace('\'', "'\\''"));
+                    let joined = if args.is_empty() {
+                        quoted_cmd
+                    } else {
+                        format!("{quoted_cmd} {}", args.join(" "))
+                    };
+                    let mut proc = Command::new("/bin/sh");
+                    proc.arg("-c").arg(&joined);
+                    if let Some(dir) = cwd {
+                        proc.current_dir(dir);
+                    }
+                    let out = proc.output().expect("run sh -c");
+                    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    text.push_str(&String::from_utf8_lossy(&out.stderr));
+                    let code = out.status.code().unwrap_or(-1);
+                    let tid = format!("term-{}", terminals.len());
+                    terminals.push((args, text, code));
+                    agent.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "result": { "terminalId": tid }
+                    }));
+                }
+                Some("terminal/wait_for_exit") => {
+                    let tid = frame["params"]["terminalId"].as_str().expect("tid");
+                    let idx: usize = tid.trim_start_matches("term-").parse().expect("idx");
+                    let code = terminals[idx].2;
+                    agent.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "result": { "exitCode": code }
+                    }));
+                }
+                Some("terminal/output") => {
+                    let tid = frame["params"]["terminalId"].as_str().expect("tid");
+                    let idx: usize = tid.trim_start_matches("term-").parse().expect("idx");
+                    let (_, ref text, code) = terminals[idx];
+                    agent.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "result": {
+                            "output": text,
+                            "truncated": false,
+                            "exitStatus": { "exitCode": code }
+                        }
+                    }));
+                }
+                Some("terminal/release") => {
+                    agent.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "result": {}
+                    }));
+                }
+                None if frame["id"] == json!(3) => {
+                    assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(agent.stdin);
+        agent.child.wait().expect("wait");
+
+        assert_eq!(terminals.len(), 2, "expected 2 terminal calls");
+        let (ref out1, code1) = (terminals[0].1.as_str(), terminals[0].2);
+        assert_eq!(code1, 0, "first call failed: {out1}");
+        assert!(out1.contains("hello.txt"), "missing hello.txt: {out1}");
+        assert!(out1.contains("ok (1)"), "missing ok (1): {out1}");
+        assert_ne!(
+            terminals[1].2, 0,
+            "write outside sandbox unexpectedly succeeded: {}",
+            terminals[1].1
+        );
+        assert!(
+            !outside.exists(),
+            "sandboxed command wrote outside workspace"
+        );
+    });
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("timed out")
+        .expect("test thread");
+}
