@@ -172,17 +172,33 @@ fn pipe_to_command(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("{program}: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(bytes)
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("{program}: {e}"))?;
-        // Dropping `stdin` closes the pipe so the clipboard tool sees EOF and exits.
-    }
+    // Written from another thread: a tool that never reads its input must not hold the call past the deadline.
+    // When the child goes away (exit, or the kill below), the write fails and the thread ends. Its result comes
+    // back here, so a tool that exits 0 without reading the text (a broken pipe) is still a failure.
+    let write_rx = child.stdin.take().map(|mut stdin| {
+        let (write_tx, write_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let result = stdin.write_all(&bytes).and_then(|()| stdin.flush());
+            // Dropping `stdin` closes the pipe so the clipboard tool sees EOF and exits.
+            drop(stdin);
+            let _ = write_tx.send(result);
+        });
+        write_rx
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => {
+                // The writer has seen EOF or a broken pipe by now; wait briefly for its verdict.
+                if let Some(Ok(Err(e))) = write_rx
+                    .as_ref()
+                    .map(|rx| rx.recv_timeout(Duration::from_millis(500)))
+                {
+                    return Err(format!("{program}: {e}"));
+                }
+                return Ok(());
+            }
             Ok(Some(status)) => return Err(format!("{program} exited with {status}")),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -364,6 +380,43 @@ mod tests {
         };
         slow.copy("fallback").expect("fallback copy");
         assert_eq!(*log.lock().expect("lock"), ["\x1b]52;c;ZmFsbGJhY2s=\x07"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_native_tool_that_never_reads_stdin_cannot_hold_the_copy_past_its_timeout() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let log = log.clone();
+            Arc::new(move |s: &str| log.lock().expect("lock").push(s.to_owned()))
+        };
+        // Bigger than a pipe buffer, so writing it would block on a tool that never reads it.
+        let text = "y".repeat(200 * 1024);
+        let stuck = Clipboard {
+            native: vec![NativeCommand::new("sleep", &["5"])],
+            timeout: Duration::from_millis(100),
+            tmux: false,
+            osc52: Some(sink),
+        };
+        let started = Instant::now();
+        stuck.copy(&text).expect("falls back to OSC 52");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "copy waited {:?} for a tool that never reads",
+            started.elapsed()
+        );
+        assert_eq!(log.lock().expect("lock").len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_exits_without_reading_the_text_is_a_failed_copy() {
+        // `true` exits 0 at once; the unread text must not count as copied.
+        let text = vec![b'y'; 200 * 1024];
+        assert!(
+            pipe_to_command("true", &[], &text, Duration::from_secs(2)).is_err(),
+            "a tool that never read the text reported success"
+        );
     }
 
     #[test]

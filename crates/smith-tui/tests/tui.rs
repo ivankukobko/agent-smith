@@ -736,6 +736,49 @@ async fn shell_output_and_mentioned_files_reach_the_model() {
     );
 }
 
+/// Secrets in `!command` output are redacted before the model and the screen see them, as tool output is.
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_output_is_redacted_before_the_model_sees_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("seen")]));
+    let session = session(tmp.path(), provider.clone(), approver);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let token = format!("ghp_{}", "a".repeat(36));
+    let mut input = keys(&format!("!echo {token}"));
+    input.extend(keys("what now?"));
+    let app = run_app(
+        &mut terminal,
+        stream::iter(input),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    let requests = provider.requests();
+    let sent = requests[0].messages.last().expect("message").text();
+    assert!(sent.contains("[redacted: GitHub token]"), "{sent}");
+    assert!(!sent.contains(&token), "{sent}");
+    // The command line itself is what the user typed, so only the output is checked on screen.
+    let shown_output: Vec<String> = app
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Tool {
+                preview, output, ..
+            } => Some(format!("{preview}{output}")),
+            _ => None,
+        })
+        .collect();
+    assert!(!shown_output.is_empty(), "{:#?}", app.entries);
+    assert!(
+        shown_output.iter().all(|o| !o.contains(&token)),
+        "{shown_output:?}"
+    );
+}
+
 /// `@src/` lists the files in the folder by name, not their contents, and reaches the model.
 #[tokio::test(flavor = "multi_thread")]
 async fn mentioned_folders_list_their_files() {
@@ -1643,5 +1686,69 @@ async fn deny_with_feedback_reaches_the_model() {
     assert!(app.entries.iter().any(|e| matches!(
         e,
         Entry::Assistant(text) if text.contains("skipping wrong.txt")
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clicking_approval_button_approves_tool_call() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "w1",
+            "write_file",
+            json!({"path": "clicked.txt", "content": "hi\n"}),
+        ),
+        Step::text("wrote clicked.txt"),
+    ]));
+    let mut tools = smith_tools::read_only_tools();
+    tools.push(Arc::new(smith_tools::WriteFile));
+    let session = session_with(tmp.path(), provider, approver, tools);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+
+    // In 80x24, WriteFile ("Write clicked.txt" + 4-line diff + wrapped buttons) centers a 76x13 popup
+    // at (2, 6), placing the [y] allow pill at x=3..14, y=16.
+    let click = Ok(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 5,
+        row: 16,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let steps: Vec<(Vec<io::Result<Event>>, u64)> = vec![
+        (keys("create clicked.txt"), 0),
+        (vec![click], 300),
+        (Vec::new(), 300),
+    ];
+    let input = stream::iter(steps).then(|(events, pause)| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        stream::iter(events)
+    });
+    let app = run_app(
+        &mut terminal,
+        Box::pin(input.flatten()),
+        session,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("clicked.txt")).expect("clicked.txt"),
+        "hi\n"
+    );
+    assert!(
+        app.entries
+            .iter()
+            .any(|e| matches!(e, Entry::Notice(n) if n == "allowed: Write clicked.txt")),
+        "{:#?}",
+        app.entries
+    );
+    assert!(app.entries.iter().any(|e| matches!(
+        e,
+        Entry::Assistant(text) if text.contains("wrote clicked.txt")
     )));
 }

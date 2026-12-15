@@ -358,6 +358,11 @@ impl Session {
         self
     }
 
+    /// The redactor this session applies to tool output, so a frontend can redact text it sends to the model.
+    pub fn redactor(&self) -> Arc<smith_tools::Redactor> {
+        self.redactor.clone()
+    }
+
     /// Offers `tools` on demand: they are left out of requests until the model finds them with a
     /// `tool_search` tool, which is added. Loaded tools stay for the rest of the session.
     #[must_use]
@@ -2304,10 +2309,8 @@ impl Session {
             .min(bounds.deadline.saturating_duration_since(Instant::now()));
         let started = Instant::now();
         let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let redactor = self.redactor.clone();
         let sink: smith_tools::OutputSink = Arc::new(move |chunk: &str| {
-            let clean = redactor.redact(chunk).into_owned();
-            let _ = live_tx.send(clean);
+            let _ = live_tx.send(chunk.to_owned());
         });
         let call = tokio::time::timeout(
             budget,
@@ -2316,18 +2319,25 @@ impl Session {
                 smith_tools::OUTPUT_SINK.scope(sink, tool.call(self.workspace.clone(), input)),
             ),
         );
-        tokio::pin!(call);
-        let ran = loop {
-            tokio::select! {
-                res = &mut call => break res,
-                Some(text) = live_rx.recv() => {
-                    on_event(AgentEvent::ToolOutputDelta {
-                        id: id.to_owned(),
-                        text,
-                    });
-                }
+        // Redacted here, not in the reader: a secret can straddle two chunks.
+        let mut live = smith_tools::StreamRedactor::new((*self.redactor).clone());
+        let ran = smith_tools::drive_live(call, &mut live_rx, |raw| {
+            let text = live.push(&raw);
+            if !text.is_empty() {
+                on_event(AgentEvent::ToolOutputDelta {
+                    id: id.to_owned(),
+                    text,
+                });
             }
-        };
+        })
+        .await;
+        let rest = live.finish();
+        if !rest.is_empty() {
+            on_event(AgentEvent::ToolOutputDelta {
+                id: id.to_owned(),
+                text: rest,
+            });
+        }
         let (output, is_error) = match ran {
             Err(_) => (
                 format!("timed out after {:.1}s", budget.as_secs_f64()),

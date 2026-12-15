@@ -143,6 +143,18 @@ pub(crate) enum TranscriptTarget {
     Reasoning(usize),
 }
 
+/// A clickable action button in the approval popup, paired with its drawn screen rect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalButton {
+    Allow,
+    ViewDiff,
+    Always,
+    Feedback,
+    Deny,
+    SendFeedback,
+    CancelFeedback,
+}
+
 /// How `/panel` or `Alt+[`/`Alt+]` changes the side panel's width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelResize {
@@ -381,6 +393,8 @@ pub struct App {
     /// Last drawn transcript area and clickable targets per visible row.
     pub(crate) transcript_area: ratatui::layout::Rect,
     pub(crate) row_targets: Vec<Option<TranscriptTarget>>,
+    /// Clickable button rects from the last drawn approval popup (empty when hidden or covered by the viewer).
+    pub(crate) approval_buttons: Vec<(ratatui::layout::Rect, ApprovalButton)>,
     /// Cached rendered lines per transcript entry, keyed by entry hash and width.
     pub(crate) render_cache: crate::ui::RenderCache,
     /// Full prompt texts behind the open `Ctrl+R` history picker.
@@ -1160,10 +1174,69 @@ impl App {
             };
             self.entries.push(Entry::Notice(how));
         }
+        self.approval_buttons.clear();
         Action::Answer {
             allow,
             always,
             feedback,
+        }
+    }
+
+    /// Handles a left-click in the approval popup: activates the clicked action button if any.
+    pub fn click_approval(&mut self, column: u16, row: u16) -> Action {
+        if self.viewer.is_some() || self.pending.is_none() {
+            return Action::None;
+        }
+        let Some((_, button)) = self
+            .approval_buttons
+            .iter()
+            .find(|(r, _)| column >= r.x && column < r.right() && row >= r.y && row < r.bottom())
+            .copied()
+        else {
+            return Action::None;
+        };
+        match button {
+            ApprovalButton::Allow => self.answer(true, false, None),
+            ApprovalButton::Always if self.always_offered() => self.answer(true, true, None),
+            ApprovalButton::Deny => self.answer(false, false, None),
+            ApprovalButton::ViewDiff => {
+                if let Some(pending) = &self.pending
+                    && let Some(diff) = &pending.request.preview
+                {
+                    self.viewer = Some(Viewer::new(pending.request.title.clone()).diff(diff));
+                    self.approval_buttons.clear();
+                }
+                Action::None
+            }
+            ApprovalButton::Feedback => {
+                if let Some(pending) = &mut self.pending {
+                    pending.feedback_open = true;
+                    self.approval_buttons.clear();
+                }
+                Action::None
+            }
+            ApprovalButton::SendFeedback => {
+                let Some(pending) = &self.pending else {
+                    return Action::None;
+                };
+                if !pending.feedback_open {
+                    return Action::None;
+                }
+                let text = pending.feedback.trim().to_owned();
+                let fb = (!text.is_empty()).then_some(text);
+                self.answer(false, false, fb)
+            }
+            ApprovalButton::CancelFeedback => {
+                if let Some(pending) = &mut self.pending
+                    && pending.feedback_open
+                {
+                    pending.feedback_open = false;
+                    pending.feedback.clear();
+                    self.approval_buttons.clear();
+                }
+                Action::None
+            }
+            _ => Action::None,
         }
     }
 

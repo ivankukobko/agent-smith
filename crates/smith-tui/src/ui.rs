@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Entry, Tab, ToolState, TranscriptTarget};
+use crate::app::{App, ApprovalButton, Entry, Tab, ToolState, TranscriptTarget};
 use crate::appearance::{Appearance, Palette, strip_colors};
 use crate::complete::Completion;
 use crate::panel::Panel;
@@ -206,6 +206,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, panel: &mut Panel) {
     if let Some(drawer_rect) = drawer {
         crate::panel::draw(frame, drawer_rect, app, panel, true);
     }
+    app.approval_buttons.clear();
     if let Some(viewer) = &mut app.viewer {
         draw_viewer(frame, area, viewer, palette);
     } else if app.pending.is_some() {
@@ -467,27 +468,68 @@ fn entry_lines(
     };
     match entry {
         Entry::User(text) => {
-            // A band across the full width sets the prompt apart from the replies.
-            let mut band = Vec::new();
-            push(
-                &mut band,
-                Span::styled("› ", palette.accent().bold()),
-                text,
-                Style::new().add_modifier(Modifier::BOLD),
-            );
+            // A full-width shaded card with a left accent bar and top/bottom padding rows sets the
+            // prompt apart from the replies.
+            let bar_style = palette.accent();
             let band_style = palette.user_band();
-            for mut line in band {
+            let pad_line = || {
+                Line::from(vec![
+                    Span::styled("▎", bar_style),
+                    Span::raw(" ".repeat(width.saturating_sub(1))),
+                ])
+                .style(band_style)
+            };
+            out.push(pad_line());
+            let first_prefix_width = 4; // "▎ › "
+            let text_style = Style::new().add_modifier(Modifier::BOLD);
+            let wrap_width = width.saturating_sub(first_prefix_width + 1).max(1);
+            let printable_text = printable(text);
+            let mut first = true;
+            for wrapped in wrap_words(&printable_text, wrap_width) {
+                let mut line = if first {
+                    first = false;
+                    Line::from(vec![
+                        Span::styled("▎ ", bar_style),
+                        Span::styled("› ", bar_style.bold()),
+                        Span::styled(wrapped, text_style),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled("▎   ", bar_style),
+                        Span::styled(wrapped, text_style),
+                    ])
+                };
                 let used = line.width();
                 line.spans
                     .push(Span::raw(" ".repeat(width.saturating_sub(used))));
                 out.push(line.style(band_style));
             }
+            out.push(pad_line());
         }
-        Entry::Assistant(text) => out.extend(crate::markdown::render_with(text, width, palette)),
+        Entry::Assistant(text) => {
+            // Lead model replies with an accent marker and 2-column gutter so they stand apart
+            // from smith notices, errors, and tool blocks.
+            let body_width = width.saturating_sub(2);
+            for (i, mut line) in crate::markdown::render_with(text, body_width, palette)
+                .into_iter()
+                .enumerate()
+            {
+                let lead = if i == 0 {
+                    Span::styled("● ", palette.accent())
+                } else {
+                    Span::raw("  ")
+                };
+                line.spans.insert(0, lead);
+                out.push(line);
+            }
+        }
         Entry::Reasoning(text) => {
+            // A dotted dim rail groups internal model thoughts visually apart from replies and
+            // smith system messages.
             let count = text.lines().count().max(1);
             let unit = if count == 1 { "line" } else { "lines" };
             let dim_italic = palette.dim().add_modifier(Modifier::ITALIC);
+            let inner_width = width.saturating_sub(2).max(1);
             if !reasoning_expanded {
                 let verb = if streaming {
                     "▸ thinking…"
@@ -495,17 +537,23 @@ fn entry_lines(
                     "▸ thinking"
                 };
                 let summary = format!("{verb} ({count} {unit} · click or Ctrl+T)");
-                out.push(Line::from(Span::styled(
-                    truncate(&summary, width),
-                    dim_italic,
-                )));
+                out.push(Line::from(vec![
+                    Span::styled("┆ ", palette.dim()),
+                    Span::styled(truncate(&summary, inner_width), dim_italic),
+                ]));
             } else {
                 let header = format!("▾ thinking ({count} {unit} · click or Ctrl+T)");
-                out.push(Line::from(Span::styled(
-                    truncate(&header, width),
-                    palette.dim(),
-                )));
-                push(out, Span::styled("  ", palette.dim()), text, dim_italic);
+                out.push(Line::from(vec![
+                    Span::styled("┆ ", palette.dim()),
+                    Span::styled(truncate(&header, inner_width), palette.dim()),
+                ]));
+                let body = printable(text);
+                for wrapped in wrap_words(&body, inner_width) {
+                    out.push(Line::from(vec![
+                        Span::styled("┆ ", palette.dim()),
+                        Span::styled(wrapped, dim_italic),
+                    ]));
+                }
             }
         }
         Entry::Tool {
@@ -554,13 +602,50 @@ fn entry_lines(
                 );
             }
         }
-        Entry::Notice(text) => push(out, Span::styled("· ", palette.dim()), text, palette.dim()),
-        Entry::Error(text) => push(
-            out,
-            Span::styled("error: ", Style::new().fg(palette.err).bold()),
-            text,
-            Style::new().fg(palette.err),
-        ),
+        Entry::Notice(text) => {
+            // Tag harness messages explicitly as `smith` so they never read as model prose.
+            let body = printable(text);
+            let prefix_width = 10; // "ℹ smith · "
+            let mut first = true;
+            for wrapped in wrap_words(&body, width.saturating_sub(prefix_width).max(1)) {
+                if first {
+                    first = false;
+                    out.push(Line::from(vec![
+                        Span::styled("ℹ ", Style::new().fg(palette.info)),
+                        Span::styled("smith · ", palette.dim().bold()),
+                        Span::styled(wrapped, palette.dim()),
+                    ]));
+                } else {
+                    out.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(wrapped, palette.dim()),
+                    ]));
+                }
+            }
+        }
+        Entry::Error(text) => {
+            // A solid error rail on every line plus `smith` attribution sets harness and provider
+            // errors clearly apart from model output.
+            let err_style = Style::new().fg(palette.err);
+            let body = printable(text);
+            let prefix_width = 12; // "▎ ✗ smith · "
+            let mut first = true;
+            for wrapped in wrap_words(&body, width.saturating_sub(prefix_width).max(1)) {
+                if first {
+                    first = false;
+                    out.push(Line::from(vec![
+                        Span::styled("▎ ", err_style),
+                        Span::styled("✗ smith · ", err_style.bold()),
+                        Span::styled(wrapped, err_style),
+                    ]));
+                } else {
+                    out.push(Line::from(vec![
+                        Span::styled("▎   ", err_style),
+                        Span::styled(wrapped, err_style),
+                    ]));
+                }
+            }
+        }
     }
 }
 
@@ -716,7 +801,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, todos: bool, palette: P
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_approval(frame: &mut Frame, app: &App, area: Rect, palette: Palette) {
+fn draw_approval(frame: &mut Frame, app: &mut App, area: Rect, palette: Palette) {
     let Some(pending) = &app.pending else {
         return;
     };
@@ -738,7 +823,7 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect, palette: Palette) {
     }
     let input = serde_json::to_string_pretty(&request.input).unwrap_or_default();
     let room = (area.height as usize)
-        .saturating_sub(lines.len() + 8)
+        .saturating_sub(lines.len() + 9)
         .clamp(3, 24);
     if let Some(diff) = &request.preview {
         lines.push(Line::default());
@@ -771,6 +856,9 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect, palette: Palette) {
         }
     }
     lines.push(Line::default());
+
+    let mut buttons: Vec<(ApprovalButton, &'static str, String, ratatui::style::Color)> =
+        Vec::new();
     if pending.feedback_open {
         let prompt = truncate(
             &printable(&pending.feedback),
@@ -781,33 +869,74 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect, palette: Palette) {
             Span::raw(prompt),
             Span::styled("▏", palette.accent()),
         ]));
-        lines.push(Line::from(vec![
-            Span::styled("Enter ", Style::new().fg(palette.err).bold()),
-            Span::raw("deny & send  "),
-            Span::styled("Esc ", palette.accent().bold()),
-            Span::raw("back"),
-        ]));
+        buttons.push((
+            ApprovalButton::SendFeedback,
+            "[Enter]",
+            "deny & send".into(),
+            palette.err,
+        ));
+        buttons.push((
+            ApprovalButton::CancelFeedback,
+            "[Esc]",
+            "back".into(),
+            palette.accent,
+        ));
     } else {
-        let mut keys = vec![
-            Span::styled("[y] ", Style::new().fg(palette.ok).bold()),
-            Span::raw("allow  "),
-        ];
+        buttons.push((ApprovalButton::Allow, "[y]", "allow".into(), palette.ok));
         if request.preview.is_some() {
-            keys.push(Span::styled("[v] ", palette.accent().bold()));
-            keys.push(Span::raw("view diff  "));
+            buttons.push((
+                ApprovalButton::ViewDiff,
+                "[v]",
+                "view diff".into(),
+                palette.accent,
+            ));
         }
         if let Some(scope) = &request.scope {
-            keys.push(Span::styled("[a] ", Style::new().fg(palette.ok).bold()));
-            keys.push(Span::raw(format!(
-                "always allow {}  ",
-                truncate(&printable(scope), 30)
-            )));
+            buttons.push((
+                ApprovalButton::Always,
+                "[a]",
+                format!("always allow {}", truncate(&printable(scope), 30)),
+                palette.ok,
+            ));
         }
-        keys.push(Span::styled("[f] ", Style::new().fg(palette.warn).bold()));
-        keys.push(Span::raw("deny with feedback  "));
-        keys.push(Span::styled("[n] ", Style::new().fg(palette.err).bold()));
-        keys.push(Span::raw("deny"));
-        lines.push(Line::from(truncate_spans(keys, inner_width)));
+        buttons.push((
+            ApprovalButton::Feedback,
+            "[f]",
+            "deny with feedback".into(),
+            palette.warn,
+        ));
+        buttons.push((ApprovalButton::Deny, "[n]", "deny".into(), palette.err));
+    }
+
+    let pill_bg = if palette.no_color {
+        Style::new()
+    } else {
+        Style::new().bg(palette.user_band)
+    };
+    let mut placed: Vec<(usize, usize, usize, ApprovalButton)> = Vec::new();
+    let mut row_spans: Vec<Span<'static>> = Vec::new();
+    let mut col = 0usize;
+    for (button, key, label, color) in buttons {
+        let max_label = inner_width.saturating_sub(key.width() + 3).max(1);
+        let label = truncate(&label, max_label);
+        let key_span = Span::styled(format!(" {key} "), pill_bg.fg(color).bold());
+        let label_span = Span::styled(format!("{label} "), pill_bg);
+        let pill_w = key_span.width() + label_span.width();
+        if col > 0 && col + 1 + pill_w > inner_width {
+            lines.push(Line::from(std::mem::take(&mut row_spans)));
+            col = 0;
+        }
+        if col > 0 {
+            row_spans.push(Span::raw(" "));
+            col += 1;
+        }
+        placed.push((lines.len(), col, pill_w, button));
+        row_spans.push(key_span);
+        row_spans.push(label_span);
+        col += pill_w;
+    }
+    if !row_spans.is_empty() {
+        lines.push(Line::from(row_spans));
     }
 
     let height = u16::try_from(lines.len())
@@ -824,8 +953,23 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect, palette: Palette) {
             .title(" Allow this? ")
             .border_style(Style::new().fg(palette.warn))
     };
+    let inner = block.inner(popup);
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+
+    for (line_idx, x_off, pill_w, button) in placed {
+        if line_idx < inner.height as usize && x_off < inner.width as usize {
+            let w = u16::try_from(pill_w)
+                .unwrap_or(u16::MAX)
+                .min(inner.width.saturating_sub(x_off as u16));
+            if w > 0 {
+                app.approval_buttons.push((
+                    Rect::new(inner.x + x_off as u16, inner.y + line_idx as u16, w, 1),
+                    button,
+                ));
+            }
+        }
+    }
 }
 
 /// The `@file` matches, in a box sitting on the input's top edge, the selected one highlighted.
@@ -2075,5 +2219,253 @@ mod tests {
             .expect("draw approval");
         let a_shown = render_screen(&terminal);
         assert!(a_shown.contains("Feedback: run tests only"), "{a_shown}");
+    }
+
+    #[test]
+    fn user_message_has_shaded_top_and_bottom_padding_with_accent_bar() {
+        use ratatui::style::Color;
+        let mut app = App::new(crate::app::Status {
+            model: "fake/m".into(),
+            root: "/repo".into(),
+            ..crate::app::Status::default()
+        });
+        app.tabs = vec![Tab {
+            name: "chat 1".into(),
+            ..Tab::default()
+        }];
+        app.entries
+            .push(Entry::User("first line\nsecond line".into()));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).expect("terminal");
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("draw");
+
+        let buf = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..40).map(|x| buf[(x, y)].symbol()).collect() };
+        // Row 0 is the tab row; rows 1..=4 are top padding, line 1, line 2, bottom padding.
+        assert_eq!(row(1).trim_end(), "▎");
+        assert_eq!(row(2).trim_end(), "▎ › first line");
+        assert_eq!(row(3).trim_end(), "▎   second line");
+        assert_eq!(row(4).trim_end(), "▎");
+
+        for y in 1..=4 {
+            assert_eq!(buf[(0, y)].fg, Color::Cyan, "accent bar on row {y}");
+            assert_eq!(
+                buf[(0, y)].bg,
+                Color::Indexed(236),
+                "left edge shaded on row {y}"
+            );
+            assert_eq!(
+                buf[(39, y)].bg,
+                Color::Indexed(236),
+                "right edge shaded on row {y}"
+            );
+        }
+        // Row 5 below the card is unshaded.
+        assert_eq!(buf[(0, 5)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn distinguishes_model_thoughts_responses_and_smith_notices_and_errors() {
+        use ratatui::style::Color;
+        let mut app = App::new(crate::app::Status {
+            model: "fake/m".into(),
+            root: "/repo".into(),
+            ..crate::app::Status::default()
+        });
+        app.tabs = vec![Tab {
+            name: "chat 1".into(),
+            ..Tab::default()
+        }];
+        app.show_reasoning = true;
+        app.entries
+            .push(Entry::Reasoning("weighing options".into()));
+        app.entries
+            .push(Entry::Assistant("first reply\n\nsecond paragraph".into()));
+        app.entries
+            .push(Entry::Notice("elided 3 old tool result(s)".into()));
+        app.entries
+            .push(Entry::Error("connection refused\ncheck server".into()));
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).expect("terminal");
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("draw");
+
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..20)
+            .map(|y| {
+                (0..60)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+
+        // Model thoughts: dotted rail on header and body, dim italic body.
+        let thought_header = rows
+            .iter()
+            .position(|r| r.starts_with("┆ ▾ thinking (1 line"))
+            .expect("thought header");
+        assert_eq!(rows[thought_header + 1], "┆ weighing options");
+        assert!(
+            buf[(2, (thought_header + 1) as u16)]
+                .modifier
+                .contains(Modifier::ITALIC)
+        );
+
+        // Model response: accent ● marker on first line, 2-space gutter on following lines.
+        let reply_start = rows
+            .iter()
+            .position(|r| r == "● first reply")
+            .expect("reply start");
+        assert_eq!(buf[(0, reply_start as u16)].fg, Color::Cyan);
+        assert_eq!(rows[reply_start + 2], "  second paragraph");
+
+        // Smith notice: info glyph + `smith ·` tag.
+        let notice_row = rows
+            .iter()
+            .position(|r| r == "ℹ smith · elided 3 old tool result(s)")
+            .expect("smith notice");
+        assert_eq!(buf[(0, notice_row as u16)].fg, Color::Blue);
+
+        // Smith error: red left rail on every line + bold `✗ smith ·` tag.
+        let err_row = rows
+            .iter()
+            .position(|r| r == "▎ ✗ smith · connection refused")
+            .expect("smith error");
+        assert_eq!(rows[err_row + 1], "▎   check server");
+        assert_eq!(buf[(0, err_row as u16)].fg, Color::Red);
+        assert_eq!(buf[(0, (err_row + 1) as u16)].fg, Color::Red);
+    }
+
+    #[test]
+    fn approval_popup_buttons_are_clickable_and_respect_viewer_and_feedback_mode() {
+        use crate::app::{Action, ApprovalButton, Pending};
+        use smith_core::ApprovalRequest;
+
+        let mut app = App::new(crate::app::Status::default());
+        let request = ApprovalRequest {
+            id: "1".into(),
+            tool: "write_file".into(),
+            title: "Write hello.txt".into(),
+            input: serde_json::json!({"path": "hello.txt", "content": "hi\n"}),
+            reason: "editing a file asks".into(),
+            scope: Some("edits in workspace".into()),
+            preview: Some("--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-a\n+b".into()),
+            unsandboxed: false,
+        };
+        app.pending = Some(Pending::new(request.clone()));
+
+        // Narrow enough (64 cols) so the 5 pill buttons wrap cleanly onto two rows without clipping [n].
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(64, 22)).expect("terminal");
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("draw");
+
+        let rect_text = |b: &ratatui::buffer::Buffer, r: Rect| -> String {
+            (r.x..r.right())
+                .map(|x| b[(x, r.y)].symbol())
+                .collect::<String>()
+        };
+        let find_btn = |a: &App, kind: ApprovalButton| -> Rect {
+            a.approval_buttons
+                .iter()
+                .find(|(_, k)| *k == kind)
+                .map(|(r, _)| *r)
+                .expect("recorded button")
+        };
+
+        assert_eq!(app.approval_buttons.len(), 5);
+        let r_allow = find_btn(&app, ApprovalButton::Allow);
+        let r_view = find_btn(&app, ApprovalButton::ViewDiff);
+        let r_always = find_btn(&app, ApprovalButton::Always);
+        let r_feedback = find_btn(&app, ApprovalButton::Feedback);
+        let r_deny = find_btn(&app, ApprovalButton::Deny);
+        {
+            let b = terminal.backend().buffer();
+            assert!(rect_text(b, r_allow).contains("[y] allow"));
+            assert!(rect_text(b, r_view).contains("[v] view diff"));
+            assert!(rect_text(b, r_always).contains("[a] always allow"));
+            assert!(rect_text(b, r_feedback).contains("[f] deny with feedback"));
+            assert!(rect_text(b, r_deny).contains("[n] deny"));
+            assert!(r_deny.y > r_allow.y, "wrapped onto second row");
+        }
+
+        // Clicking outside any button does nothing.
+        assert_eq!(app.click_approval(0, 0), Action::None);
+        assert!(app.pending.is_some());
+
+        // Clicking [v] opens the diff viewer and clears button hitboxes so stale clicks cannot fire under it.
+        assert_eq!(app.click_approval(r_view.x, r_view.y), Action::None);
+        assert!(app.viewer.is_some());
+        assert!(app.approval_buttons.is_empty());
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("draw viewer");
+        assert!(app.approval_buttons.is_empty());
+        assert_eq!(app.click_approval(r_allow.x, r_allow.y), Action::None);
+
+        // Close viewer, redraw, then click [f] to enter inline feedback mode.
+        app.viewer = None;
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("redraw approval");
+        let r_feedback = find_btn(&app, ApprovalButton::Feedback);
+        assert_eq!(app.click_approval(r_feedback.x, r_feedback.y), Action::None);
+        assert!(app.pending.as_ref().is_some_and(|p| p.feedback_open));
+
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("draw feedback");
+        assert_eq!(app.approval_buttons.len(), 2);
+        let r_send = find_btn(&app, ApprovalButton::SendFeedback);
+        let r_cancel = find_btn(&app, ApprovalButton::CancelFeedback);
+        {
+            let b = terminal.backend().buffer();
+            assert!(rect_text(b, r_send).contains("[Enter] deny & send"));
+            assert!(rect_text(b, r_cancel).contains("[Esc] back"));
+        }
+
+        // Clicking [Esc] back exits feedback mode cleanly.
+        assert_eq!(app.click_approval(r_cancel.x, r_cancel.y), Action::None);
+        assert!(app.pending.as_ref().is_some_and(|p| !p.feedback_open));
+
+        // Re-enter feedback mode, type a note, and click [Enter] deny & send.
+        app.pending.as_mut().expect("pending").feedback_open = true;
+        app.pending.as_mut().expect("pending").feedback = "use edit_file instead".into();
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("draw feedback 2");
+        let r_send = find_btn(&app, ApprovalButton::SendFeedback);
+        assert_eq!(
+            app.click_approval(r_send.x, r_send.y),
+            Action::Answer {
+                allow: false,
+                always: false,
+                feedback: Some("use edit_file instead".into()),
+            }
+        );
+        assert!(app.pending.is_none());
+        assert!(app.approval_buttons.is_empty());
+
+        // Clicking [y] allow and [a] always allow both produce the matching Answer actions.
+        app.pending = Some(Pending::new(request));
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("redraw");
+        let r_always = find_btn(&app, ApprovalButton::Always);
+        assert_eq!(
+            app.click_approval(r_always.x + 1, r_always.y),
+            Action::Answer {
+                allow: true,
+                always: true,
+                feedback: None,
+            }
+        );
     }
 }

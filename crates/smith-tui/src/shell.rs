@@ -59,6 +59,8 @@ fn spawn_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
+        // Bytes of a character that the next read completes; the live view never shows them half-decoded.
+        let mut pending = Vec::new();
         loop {
             match stream.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -68,10 +70,19 @@ fn spawn_reader(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(&buf[..n]);
                     if let Some(tx) = &live {
-                        let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        pending.extend_from_slice(&buf[..n]);
+                        let text = smith_tools::decode_available(&mut pending);
+                        if !text.is_empty() {
+                            let _ = tx.send(text);
+                        }
                     }
                 }
             }
+        }
+        if let Some(tx) = &live
+            && !pending.is_empty()
+        {
+            let _ = tx.send(String::from_utf8_lossy(&pending).into_owned());
         }
     })
 }

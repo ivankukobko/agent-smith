@@ -162,6 +162,10 @@ log:
 - private keys;
 - the values of smith's own secret environment variables.
 
+Output that streams in while a command runs is redacted too. A secret split across two reads is still caught:
+text that could be the start of one is held back until the rest arrives. Output of `!command` in the TUI is
+redacted the same way.
+
 It is best effort; `policy.redact_secrets = false` turns it off. How keys are stored is in
 [configuration](configuration.md#secrets).
 

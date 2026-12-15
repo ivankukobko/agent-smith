@@ -794,24 +794,33 @@ async fn worker(
                     change: None,
                 });
                 let root = session.workspace().root().to_path_buf();
+                // Output is redacted before the screen and the model see it, as tool output is in the session.
+                let redactor = session.redactor();
                 let (live_tx, mut live_rx) = mpsc::unbounded_channel::<String>();
-                let ran = {
-                    let run_fut = shell::run(&command, &root, &cancel, Some(live_tx));
-                    tokio::pin!(run_fut);
-                    loop {
-                        tokio::select! {
-                            ran = &mut run_fut => break ran,
-                            Some(text) = live_rx.recv() => {
-                                send(AgentEvent::ToolOutputDelta {
-                                    id: id.clone(),
-                                    text,
-                                });
-                            }
+                let mut live = smith_tools::StreamRedactor::new((*redactor).clone());
+                let ran = smith_tools::drive_live(
+                    shell::run(&command, &root, &cancel, Some(live_tx)),
+                    &mut live_rx,
+                    |raw| {
+                        let text = live.push(&raw);
+                        if !text.is_empty() {
+                            send(AgentEvent::ToolOutputDelta {
+                                id: id.clone(),
+                                text,
+                            });
                         }
-                    }
-                };
-                session.add_context(&ran.note_for_model(&command));
-                let mut output = ran.output.clone();
+                    },
+                )
+                .await;
+                let rest = live.finish();
+                if !rest.is_empty() {
+                    send(AgentEvent::ToolOutputDelta {
+                        id: id.clone(),
+                        text: rest,
+                    });
+                }
+                session.add_context(&redactor.redact_owned(ran.note_for_model(&command)));
+                let mut output = redactor.redact_owned(ran.output.clone());
                 if let Some(why) = ran.stopped {
                     output.push_str(&format!("\n[{why}]"));
                 } else if let Some(code) = ran.code.filter(|&c| c != 0) {
@@ -2177,7 +2186,13 @@ where
                             let has_modal = chats[active].app.pending.is_some()
                                 || chats[active].app.picker.is_some()
                                 || chats[active].app.viewer.is_some();
-                            if has_modal {
+                            if chats[active].app.viewer.is_none()
+                                && chats[active].app.pending.is_some()
+                            {
+                                let action =
+                                    chats[active].app.click_approval(mouse.column, mouse.row);
+                                dispatch(&mut chats[active], action)
+                            } else if has_modal {
                                 Control::Stay
                             } else if let Some((side, false)) = panel_rect
                                 && mouse.column == side.x

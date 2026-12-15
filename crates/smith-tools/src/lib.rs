@@ -34,7 +34,7 @@ pub use editor::{Editor, TerminalCommand, TerminalOutput};
 pub use file_cache::Before;
 pub use net::{Egress, is_public};
 pub use read::ReadFile;
-pub use redact::Redactor;
+pub use redact::{Redactor, StreamRedactor};
 pub use search::{GlobTool, GrepTool};
 pub use shell::{Shell, command_action, command_env, kill_process_tree};
 pub use todo::{TODO_TOOL, Todo, TodoStatus, TodoWrite, parse_todos, todo_progress};
@@ -80,6 +80,56 @@ pub type ToolResult = Result<String, ToolError>;
 
 /// Live output chunk sink for long-running tools (such as `shell`).
 pub type OutputSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Decodes the bytes of a live output stream that are complete UTF-8. A character split across two reads stays
+/// in `pending` until the rest arrives, so it isn't shown as replacement characters. Invalid bytes become U+FFFD.
+pub fn decode_available(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(text) => {
+                out.push_str(text);
+                pending.clear();
+                return out;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                out.push_str(&String::from_utf8_lossy(&pending[..valid]));
+                match e.error_len() {
+                    // The stream ends inside a character: keep those bytes for the next read.
+                    None => {
+                        pending.drain(..valid);
+                        return out;
+                    }
+                    Some(bad) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..valid + bad);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs `call` to completion, handing each live output chunk to `on_chunk` as it arrives. Chunks still queued
+/// when `call` finishes are handed over too, before this returns, so the last output isn't dropped.
+pub async fn drive_live<T>(
+    call: impl std::future::Future<Output = T>,
+    live: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut on_chunk: impl FnMut(String),
+) -> T {
+    tokio::pin!(call);
+    let out = loop {
+        tokio::select! {
+            res = &mut call => break res,
+            Some(text) = live.recv() => on_chunk(text),
+        }
+    };
+    while let Ok(text) = live.try_recv() {
+        on_chunk(text);
+    }
+    out
+}
 
 tokio::task_local! {
     /// The id of the tool call running in this task, set by the session around [`Tool::call`]. Lets a tool tie
@@ -239,4 +289,41 @@ pub(crate) fn clip_line(line: &str, max_chars: usize) -> String {
     let mut s: String = line.chars().take(max_chars).collect();
     s.push('…');
     s
+}
+
+#[cfg(test)]
+mod live_output_tests {
+    use super::*;
+
+    #[test]
+    fn decoding_keeps_a_split_character_until_it_is_complete() {
+        let mut pending = b"caf\xC3".to_vec();
+        assert_eq!(decode_available(&mut pending), "caf");
+        assert_eq!(pending, b"\xC3");
+        pending.extend_from_slice(b"\xA9");
+        assert_eq!(decode_available(&mut pending), "é");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn invalid_bytes_become_replacement_characters() {
+        let mut pending = b"a\xFFb".to_vec();
+        assert_eq!(decode_available(&mut pending), "a\u{FFFD}b");
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chunks_queued_when_the_call_finishes_are_still_delivered() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // The call sends two chunks and finishes in its first poll, so both are still queued at that point.
+        let call = async move {
+            tx.send("first ".into()).expect("send");
+            tx.send("second".into()).expect("send");
+            7
+        };
+        let mut got = Vec::new();
+        let out = drive_live(call, &mut rx, |text| got.push(text)).await;
+        assert_eq!(out, 7);
+        assert_eq!(got, ["first ", "second"]);
+    }
 }

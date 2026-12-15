@@ -666,16 +666,27 @@ fn reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
+        // Bytes of a character that the next read completes; the live view never shows them half-decoded.
+        let mut pending = Vec::new();
         loop {
             match stream.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     lock(&capture).push(&buf[..n]);
                     if let Some(sink) = &live {
-                        sink(&String::from_utf8_lossy(&buf[..n]));
+                        pending.extend_from_slice(&buf[..n]);
+                        let text = crate::decode_available(&mut pending);
+                        if !text.is_empty() {
+                            sink(&text);
+                        }
                     }
                 }
             }
+        }
+        if let Some(sink) = &live
+            && !pending.is_empty()
+        {
+            sink(&String::from_utf8_lossy(&pending));
         }
     })
 }
@@ -842,5 +853,31 @@ mod cmd_exe_tests {
             Some("/S /C \"echo hi> \"a b.txt\"\"".into())
         );
         assert_eq!(cmd_exe_line(Path::new("/bin/bash"), &args), None);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_character_split_across_reads_is_shown_whole() {
+        let (mut writer, read_end) = tokio::io::duplex(64);
+        let shown = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_shown = shown.clone();
+        let sink: crate::OutputSink = Arc::new(move |text: &str| {
+            sink_shown.lock().expect("lock").push(text.to_owned());
+        });
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let task = reader(read_end, capture, Some(sink));
+        // "é" is two bytes; the first one arrives alone, and the reader must wait for the second.
+        writer.write_all(b"caf\xC3").await.expect("write");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        writer.write_all(b"\xA9!\n").await.expect("write");
+        drop(writer);
+        task.await.expect("reader");
+        let text: String = shown.lock().expect("lock").concat();
+        assert_eq!(text, "café!\n");
     }
 }

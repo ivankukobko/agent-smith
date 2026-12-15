@@ -154,6 +154,96 @@ impl Redactor {
     }
 }
 
+/// Longest run of text without a line break that is held back before it is shown; a longer one is cut, keeping
+/// [`TAIL_KEEP`] bytes so a token that straddles the cut can still be matched.
+const MAX_LINE_HOLD: usize = 8 * 1024;
+const TAIL_KEEP: usize = 1024;
+/// Most text held while a private key block is open. Past this, live output stops for the rest of the stream;
+/// the final result is still redacted in full.
+const MAX_HELD: usize = 1024 * 1024;
+
+/// Redacts live output as it arrives in chunks. A secret can straddle two chunks, so text that might still be
+/// the start of one is held back until more arrives (or until [`Self::finish`]). Matches don't cross line
+/// breaks, so text up to the last line break is safe to show; a private key block is held whole until its END
+/// line. Long unbroken runs are cut with a tail kept, so a token longer than [`TAIL_KEEP`] can still show a
+/// fragment on screen. The final result is always redacted in full.
+#[derive(Debug)]
+pub struct StreamRedactor {
+    redactor: Redactor,
+    pending: String,
+    /// Set when a private key block ran past [`MAX_HELD`] without its END line.
+    gave_up: bool,
+}
+
+impl StreamRedactor {
+    pub fn new(redactor: Redactor) -> Self {
+        Self {
+            redactor,
+            pending: String::new(),
+            gave_up: false,
+        }
+    }
+
+    /// Adds a raw chunk and returns the redacted text that is safe to show now (possibly empty).
+    pub fn push(&mut self, chunk: &str) -> String {
+        if !self.redactor.enabled() {
+            return chunk.to_owned();
+        }
+        if self.gave_up {
+            return String::new();
+        }
+        self.pending.push_str(chunk);
+        let cut = self.safe_cut();
+        if self.gave_up {
+            self.pending.clear();
+            return String::new();
+        }
+        if cut == 0 {
+            return String::new();
+        }
+        let head: String = self.pending.drain(..cut).collect();
+        self.redactor.redact_owned(head)
+    }
+
+    /// The text still held back, redacted. Call once the stream has ended.
+    pub fn finish(&mut self) -> String {
+        if self.gave_up || !self.redactor.enabled() {
+            self.pending.clear();
+            return String::new();
+        }
+        let rest = std::mem::take(&mut self.pending);
+        self.redactor.redact_owned(rest)
+    }
+
+    /// Byte offset in `pending` up to which text can be shown.
+    fn safe_cut(&mut self) -> usize {
+        let text = &self.pending;
+        let mut cut = text.rfind(['\n', '\r']).map_or(0, |i| i + 1);
+        let mut open_key = false;
+        // A private key block without its END line must stay whole: the redactor only replaces the block once
+        // it can see the END line (or the end of the text).
+        if let Some(begin) = text.rfind("-----BEGIN ") {
+            let block = &text[begin..];
+            if block.contains("PRIVATE KEY-----") && !block.contains("-----END ") {
+                if text.len() - begin > MAX_HELD {
+                    self.gave_up = true;
+                    return 0;
+                }
+                cut = cut.min(begin);
+                open_key = true;
+            }
+        }
+        if !open_key && text.len() - cut > MAX_LINE_HOLD {
+            let mut target = text.len().saturating_sub(TAIL_KEEP);
+            while !text.is_char_boundary(target) {
+                target -= 1;
+            }
+            cut = cut.max(target);
+        }
+        cut
+    }
+}
+
 /// Whether an environment variable's name says it holds a secret.
 fn secret_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -294,5 +384,90 @@ mod tests {
         ] {
             assert!(!secret_name(name), "{name}");
         }
+    }
+
+    /// Pushes `chunks` through a stream redactor and returns everything that was shown, in order.
+    fn stream(redactor: Redactor, chunks: &[&str]) -> String {
+        let mut s = StreamRedactor::new(redactor);
+        let mut shown = String::new();
+        for chunk in chunks {
+            shown.push_str(&s.push(chunk));
+        }
+        shown.push_str(&s.finish());
+        shown
+    }
+
+    #[test]
+    fn a_token_split_across_chunks_is_still_redacted() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let (head, tail) = token.split_at(10);
+        let shown = stream(Redactor::new(), &["token: ", head, tail, " done\n"]);
+        assert_eq!(shown, "token: [redacted: GitHub token] done\n");
+        assert!(!shown.contains("ghp_"), "{shown}");
+    }
+
+    #[test]
+    fn a_token_split_after_a_line_break_is_still_redacted() {
+        let shown = stream(
+            Redactor::new(),
+            &["line one\nsk-ant-", "api03-", "abcdefghijklmnop\nlast"],
+        );
+        assert_eq!(shown, "line one\n[redacted: Anthropic key]\nlast");
+    }
+
+    #[test]
+    fn a_private_key_split_across_chunks_is_hidden_whole() {
+        let shown = stream(
+            Redactor::new(),
+            &[
+                "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJB",
+                "AKz\n-----END RSA PRIVATE KEY-----\nafter\n",
+            ],
+        );
+        assert_eq!(shown, "before\n[redacted: private key]\nafter\n");
+    }
+
+    #[test]
+    fn an_unfinished_private_key_is_hidden_at_the_end() {
+        let shown = stream(
+            Redactor::new(),
+            &["-----BEGIN OPENSSH PRIVATE KEY-----\nMIIB\n"],
+        );
+        assert!(!shown.contains("MIIB"), "{shown}");
+    }
+
+    #[test]
+    fn an_open_private_key_stops_live_output_past_the_limit() {
+        let mut s = StreamRedactor::new(Redactor::new());
+        assert_eq!(s.push("-----BEGIN RSA PRIVATE KEY-----\n"), "");
+        let body = "M".repeat(MAX_HELD + 1);
+        assert_eq!(s.push(&body), "");
+        assert_eq!(s.push("more\n"), "");
+        assert_eq!(s.finish(), "");
+    }
+
+    #[test]
+    fn no_text_is_lost_in_long_lines() {
+        let input = format!("{}\nend", "x".repeat(3 * MAX_LINE_HOLD + 7));
+        let chunks: Vec<String> = input
+            .as_bytes()
+            .chunks(999)
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        assert_eq!(stream(Redactor::new(), &refs), input);
+    }
+
+    #[test]
+    fn long_non_ascii_lines_are_cut_on_character_boundaries() {
+        let input = "é".repeat(MAX_LINE_HOLD);
+        assert_eq!(stream(Redactor::new(), &[&input]), input);
+    }
+
+    #[test]
+    fn disabled_redaction_passes_chunks_through_at_once() {
+        let mut s = StreamRedactor::new(Redactor::off());
+        assert_eq!(s.push("ghp_partial"), "ghp_partial");
+        assert_eq!(s.finish(), "");
     }
 }

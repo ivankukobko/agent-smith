@@ -76,6 +76,9 @@ models, marked "not running", and a prompt that fails because the server is down
 smith takes the mouse for wheel scrolling, so to select text hold Option while dragging (iTerm2), Fn
 (Terminal.app) or Shift (most other terminals).
 
+Prompt history is saved as typed, without redaction, so a secret pasted into a prompt is stored in plain text in
+`history.jsonl`. Keep secrets out of prompts, or turn saving off if you paste them.
+
 ## Commands
 
 | Command | |
@@ -154,7 +157,7 @@ the terminal types its mention for you. Old images are the first thing dropped w
 
 **`!command`** runs a command in your own shell in the workspace, like a terminal would (no approval and no
 sandbox, since you typed it; Ctrl+C stops it), shows its output, and gives it to the model with your next
-prompt.
+prompt. Secrets in that output are redacted on screen and for the model, as in any tool result.
 
 Prompts sent while one is running wait their turn; if that one fails or is cancelled, they come back to the
 input. The status line shows how full the model's context is (yellow from 60%, red from 85%).
