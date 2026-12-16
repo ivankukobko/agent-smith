@@ -133,7 +133,7 @@ fn trust_review(loaded: &LoadedConfig) -> Result<Option<Review>> {
     }
     let bytes = std::fs::read(&project.file)
         .with_context(|| format!("cannot read {}", project.file.display()))?;
-    if smith_config::sha256_hex(&bytes) != project.sha256 {
+    if smith_util::sha256_hex(&bytes) != project.sha256 {
         bail!(
             "{} changed while smith started; try again",
             project.file.display()
@@ -141,7 +141,7 @@ fn trust_review(loaded: &LoadedConfig) -> Result<Option<Review>> {
     }
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if text.len() > REVIEW_BYTES {
-        let cut = smith_config::floor_char_boundary(&text, REVIEW_BYTES);
+        let cut = smith_util::floor_char_boundary(&text, REVIEW_BYTES);
         text.truncate(cut);
         text.push_str("\n… (cut; read the whole file before trusting it)");
     }

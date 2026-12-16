@@ -8,7 +8,7 @@ use toml::{Table, Value};
 
 use crate::ConfigError;
 use crate::model::{ApprovalMode, CONFIG_VERSION, Config};
-use crate::trust::{TRUST_FILE, TrustStore, sha256_hex};
+use crate::trust::{TRUST_FILE, TrustStore};
 
 /// Per-workspace directory name.
 pub const PROJECT_DIR: &str = ".agent-smith";
@@ -540,7 +540,7 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
     if let Some((root, file)) = find_project(&opts.cwd)
         && let Some(layer) = read_layer(&file)?
     {
-        let sha256 = sha256_hex(layer.text.as_bytes());
+        let sha256 = smith_util::sha256_hex(layer.text.as_bytes());
         let trusted = match &opts.user_dir {
             Some(dir) => TrustStore::load(&dir.join(TRUST_FILE))?.is_trusted(&root, &sha256),
             None => false,

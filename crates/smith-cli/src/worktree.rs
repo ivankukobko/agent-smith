@@ -150,7 +150,7 @@ fn worktrees_dir(state: &Path, main: &Path) -> PathBuf {
         .map(|n| sanitize(&n.to_string_lossy()))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "repo".into());
-    let hash = smith_config::sha256_hex(main.to_string_lossy().as_bytes());
+    let hash = smith_util::sha256_hex(main.to_string_lossy().as_bytes());
     state
         .join("worktrees")
         .join(format!("{name}-{}", &hash[..8]))
@@ -360,11 +360,11 @@ pub(crate) fn carry_trust(user_dir: Option<&Path>, main_workspace: &Path, worktr
     let (Ok(main_text), Ok(wt_text)) = (std::fs::read(main_file), std::fs::read(wt_file)) else {
         return;
     };
-    let sha = smith_config::sha256_hex(&wt_text);
+    let sha = smith_util::sha256_hex(&wt_text);
     let Ok(mut store) = smith_config::TrustStore::load(&file) else {
         return;
     };
-    if smith_config::sha256_hex(&main_text) == sha && store.is_trusted(&main_root, &sha) {
+    if smith_util::sha256_hex(&main_text) == sha && store.is_trusted(&main_root, &sha) {
         store.trust(&wt_root, &sha);
         let _ = store.save(&file);
     }

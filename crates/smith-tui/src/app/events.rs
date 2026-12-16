@@ -46,7 +46,7 @@ impl App {
                         if text.len() <= room {
                             output.push_str(&text);
                         } else {
-                            let cut = smith_config::floor_char_boundary(&text, room);
+                            let cut = smith_util::floor_char_boundary(&text, room);
                             output.push_str(&text[..cut]);
                         }
                     }

@@ -81,7 +81,7 @@ fn utc_date(now: SystemTime) -> String {
 fn agents_md(workspace: &Workspace) -> Option<String> {
     let mut text = workspace.read_text(Path::new("AGENTS.md")).ok()?;
     if text.len() > AGENTS_MD_MAX_BYTES {
-        let cut = smith_config::floor_char_boundary(&text, AGENTS_MD_MAX_BYTES);
+        let cut = smith_util::floor_char_boundary(&text, AGENTS_MD_MAX_BYTES);
         text.truncate(cut);
         text.push_str("\n[AGENTS.md truncated]");
     }

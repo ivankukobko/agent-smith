@@ -487,7 +487,7 @@ impl Workspace {
             self.dir.create_dir_all(parent).map_err(io_err)?;
         }
         let name = resolved.file_name().unwrap_or_default().to_string_lossy();
-        let nanos = smith_config::now_nanos();
+        let nanos = smith_util::now_nanos();
         let tmp = parent.join(format!(
             ".{name}.smith-{}-{}-{nanos:x}.tmp",
             std::process::id(),

@@ -19,6 +19,7 @@ smith-config.workspace = true
 smith-policy.workspace = true
 smith-providers.workspace = true
 smith-tools.workspace = true
+smith-util.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

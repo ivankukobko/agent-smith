@@ -171,7 +171,7 @@ impl ContextBudget {
             if let ContentBlock::Text { text } = block
                 && text.len() > MAX_OLD_TEXT_BYTES
             {
-                let cut = smith_config::floor_char_boundary(text, MAX_OLD_TEXT_BYTES / 2);
+                let cut = smith_util::floor_char_boundary(text, MAX_OLD_TEXT_BYTES / 2);
                 let note = format!(
                     "\n[agent-smith: the rest ({} bytes) was elided to fit the context window.]",
                     text.len() - cut

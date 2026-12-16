@@ -35,6 +35,7 @@ smith-mcp = { path = "crates/smith-mcp" }
 smith-sandbox = { path = "crates/smith-sandbox" }
 smith-testkit = { path = "crates/smith-testkit" }
 smith-tools = { path = "crates/smith-tools" }
+smith-util = { path = "crates/smith-util" }
 
 agent-client-protocol = { version = "5.7", features = ["stdio"] }
 anyhow = "1"

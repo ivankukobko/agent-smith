@@ -71,7 +71,7 @@ impl AuditLog {
     /// The log of the workspace at `root` (canonical) under `state_dir`, for a new session.
     pub fn new(state_dir: &Path, root: &Path) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let started = smith_config::now_millis();
+        let started = smith_util::now_millis();
         Self {
             path: Self::path_for(state_dir, root),
             session: format!(
@@ -115,7 +115,7 @@ impl AuditLog {
             other => other,
         };
         let entry = AuditEntry {
-            ts_unix_ms: smith_config::now_millis_u64(),
+            ts_unix_ms: smith_util::now_millis_u64(),
             session: self.session.clone(),
             call: call.to_owned(),
             tool: tool.to_owned(),
@@ -160,7 +160,7 @@ impl AuditLog {
 
 /// The start of an error message, for a `result` entry.
 pub fn error_head(message: &str) -> String {
-    smith_config::truncate_chars(message, MAX_ERROR_CHARS)
+    smith_util::truncate_chars(message, MAX_ERROR_CHARS)
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
@@ -196,7 +196,7 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 fn hash_string(s: &str) -> Value {
-    let hex = &smith_config::sha256_hex(s.as_bytes())[..16];
+    let hex = &smith_util::sha256_hex(s.as_bytes())[..16];
     Value::String(format!("<{} chars, sha256:{hex}…>", s.chars().count()))
 }
 

@@ -1234,7 +1234,7 @@ impl Session {
             id: event_id,
             name: name.to_owned(),
             is_error,
-            output: smith_config::truncate_chars(&output, EVENT_OUTPUT_CHARS),
+            output: smith_util::truncate_chars(&output, EVENT_OUTPUT_CHARS),
         });
         if name == smith_tools::TODO_TOOL
             && !is_error
@@ -1578,8 +1578,8 @@ pub(crate) fn truncate_middle(s: String, max: usize) -> String {
     if s.len() <= max {
         return s;
     }
-    let head_end = smith_config::floor_char_boundary(&s, max * 2 / 3);
-    let tail_start = smith_config::floor_char_boundary(&s, s.len() - (max - max * 2 / 3));
+    let head_end = smith_util::floor_char_boundary(&s, max * 2 / 3);
+    let tail_start = smith_util::floor_char_boundary(&s, s.len() - (max - max * 2 / 3));
     let tail_start = tail_start.max(head_end);
     format!(
         "{}\n[... {} bytes omitted: output is limited to {max} bytes; ask for less, e.g. a line range ...]\n{}",

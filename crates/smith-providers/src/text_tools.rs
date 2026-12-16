@@ -460,7 +460,7 @@ fn strip_fence(raw: &str) -> &str {
 
 fn new_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = smith_config::now_nanos();
+    let nanos = smith_util::now_nanos();
     format!("text_{nanos:x}_{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 

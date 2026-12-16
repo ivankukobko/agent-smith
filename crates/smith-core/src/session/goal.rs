@@ -319,7 +319,7 @@ impl Session {
             id,
             name: "shell".into(),
             is_error: !passed,
-            output: smith_config::truncate_chars(&output, EVENT_OUTPUT_CHARS),
+            output: smith_util::truncate_chars(&output, EVENT_OUTPUT_CHARS),
         });
         Some((output, passed))
     }
