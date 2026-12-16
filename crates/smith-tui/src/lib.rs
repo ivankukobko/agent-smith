@@ -6,6 +6,7 @@ mod appearance;
 pub mod clipboard;
 mod complete;
 mod diffview;
+mod draw_overlays;
 mod highlight;
 pub mod history;
 mod markdown;
