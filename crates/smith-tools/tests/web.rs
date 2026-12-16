@@ -79,8 +79,7 @@ async fn server() -> u16 {
 }
 
 fn workspace() -> (tempfile::TempDir, Arc<Workspace>) {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = dunce::canonicalize(tmp.path()).expect("canonical");
+    let (tmp, root) = smith_testkit::temp_workspace();
     let guard = PathGuard::new(&PathRules::default(), None).expect("guard");
     let ws = Arc::new(Workspace::open(&root, guard).expect("workspace"));
     (tmp, ws)

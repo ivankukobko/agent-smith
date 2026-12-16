@@ -16,7 +16,9 @@ use sha2::{Digest, Sha256};
 use smith_mcp::{AuthStore, ServerConfig, ServerTransport, StartOptions, Started, start_servers};
 use smith_policy::ToolKind;
 use smith_testkit::{FakeServer, Reply};
-use smith_tools::Workspace;
+
+mod common;
+use common::workspace;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -74,11 +76,6 @@ fn start(server: &ServerConfig, dir: &Path, auth: Option<&AuthStore>) -> Started
             timeout: Duration::from_secs(10),
         },
     )
-}
-
-fn workspace(dir: &Path) -> Arc<Workspace> {
-    let policy = smith_policy::Policy::new(&smith_config::Config::default(), None).expect("policy");
-    Arc::new(Workspace::open(dir, policy.paths().clone()).expect("workspace"))
 }
 
 #[test]
