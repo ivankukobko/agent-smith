@@ -30,10 +30,7 @@ pub struct TrustedWorkspace {
 
 /// Hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::hex_encode(&Sha256::digest(bytes))
 }
 
 impl TrustStore {

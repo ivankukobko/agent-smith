@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{ToolError, Workspace};
 
@@ -21,8 +20,7 @@ const LABEL_CHARS: usize = 200;
 
 /// Names a workspace's state (checkpoints, audit log): a hash of its canonical root.
 pub fn workspace_key(root: &Path) -> String {
-    let digest = Sha256::digest(root.to_string_lossy().as_bytes());
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    smith_config::sha256_hex(root.to_string_lossy().as_bytes())[..16].to_owned()
 }
 
 /// Where the checkpoints of one workspace live.

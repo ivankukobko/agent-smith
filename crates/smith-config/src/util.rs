@@ -2,6 +2,16 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Lowercase hexadecimal encoding of `bytes`.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 /// Current Unix timestamp in whole seconds (0 if the system clock precedes the epoch).
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -42,5 +52,11 @@ mod tests {
         assert!(millis >= u128::from(secs) * 1_000);
         assert!(u128::from(millis_u64) >= u128::from(secs) * 1_000);
         assert!(nanos >= millis * 1_000_000);
+    }
+
+    #[test]
+    fn hex_encode_formats_lowercase_bytes() {
+        assert_eq!(hex_encode(&[]), "");
+        assert_eq!(hex_encode(&[0x00, 0x0a, 0xff]), "000aff");
     }
 }

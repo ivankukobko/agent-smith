@@ -12,8 +12,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 /// Files bigger than this are not cached; a command that changes one says it can't be undone.
 pub const MAX_CACHED_BYTES: u64 = 8 * 1024 * 1024;
 /// Workspaces with more files than this get no command checkpoints (each command would stat them all).
@@ -157,10 +155,7 @@ impl FileCache {
             return None;
         }
         let bytes = fs::read(path).ok()?;
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hash = smith_config::sha256_hex(&bytes);
         let blob = self.dir.join(&hash);
         if !blob.exists() {
             crate::checkpoint::write_private_atomic(&blob, &bytes).ok()?;
