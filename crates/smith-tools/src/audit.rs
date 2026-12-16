@@ -160,11 +160,7 @@ impl AuditLog {
 
 /// The start of an error message, for a `result` entry.
 pub fn error_head(message: &str) -> String {
-    let mut s: String = message.chars().take(MAX_ERROR_CHARS).collect();
-    if s.len() < message.len() {
-        s.push('…');
-    }
-    s
+    smith_config::truncate_chars(message, MAX_ERROR_CHARS)
 }
 
 fn open_append(path: &Path) -> io::Result<File> {

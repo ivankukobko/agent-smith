@@ -2464,10 +2464,7 @@ impl App {
                         if text.len() <= room {
                             output.push_str(&text);
                         } else {
-                            let mut cut = room;
-                            while !text.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
+                            let cut = smith_config::floor_char_boundary(&text, room);
                             output.push_str(&text[..cut]);
                         }
                     }
