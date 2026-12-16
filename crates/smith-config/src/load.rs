@@ -313,149 +313,184 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                     ignored.push(format!("limits.{key}"));
                 }
             }
-            "mcp" => {
-                for mk in sub("mcp").into_iter().flat_map(Table::keys) {
-                    match mk.as_str() {
-                        // Only allow narrowing toward on-demand loading (`eager` < `auto` < `lazy`),
-                        // never forcing `eager` or raising `lazy_over` to inflate prompt token spend.
-                        "tool_loading"
-                            if project.mcp.tool_loading.strictness()
-                                >= config.mcp.tool_loading.strictness() =>
-                        {
-                            config.mcp.tool_loading = project.mcp.tool_loading;
-                        }
-                        "lazy_over" if project.mcp.lazy_over <= config.mcp.lazy_over => {
-                            config.mcp.lazy_over = project.mcp.lazy_over;
-                        }
-                        "editor_servers" if !project.mcp.editor_servers => {
-                            config.mcp.editor_servers = false;
-                        }
-                        _ => ignored.push(format!("mcp.{mk}")),
-                    }
-                }
-            }
-            "sandbox" => {
-                for sk in sub("sandbox").into_iter().flat_map(Table::keys) {
-                    if sk == "network" && !project.sandbox.network {
-                        config.sandbox.network = false;
-                    } else if sk == "allow_unsandboxed" && !project.sandbox.allow_unsandboxed {
-                        config.sandbox.allow_unsandboxed = false;
-                    } else if sk == "allow_localhost" && !project.sandbox.allow_localhost {
-                        config.sandbox.allow_localhost = false;
-                    } else if sk == "limits" {
-                        // Limits can only get tighter: a lower non-zero value, or one where there was none.
-                        let limits = sub("sandbox")
-                            .and_then(|t| t.get("limits"))
-                            .and_then(Value::as_table);
-                        let (mine, theirs) = (&mut config.sandbox.limits, project.sandbox.limits);
-                        for (key, value, wanted) in [
-                            (
-                                "max_processes",
-                                &mut mine.max_processes,
-                                theirs.max_processes,
-                            ),
-                            (
-                                "max_file_size_mb",
-                                &mut mine.max_file_size_mb,
-                                theirs.max_file_size_mb,
-                            ),
-                            (
-                                "max_memory_mb",
-                                &mut mine.max_memory_mb,
-                                theirs.max_memory_mb,
-                            ),
-                            (
-                                "max_cpu_seconds",
-                                &mut mine.max_cpu_seconds,
-                                theirs.max_cpu_seconds,
-                            ),
-                        ] {
-                            if !limits.is_some_and(|t| t.contains_key(key)) {
-                                continue;
-                            }
-                            if wanted > 0 && (*value == 0 || wanted < *value) {
-                                *value = wanted;
-                            } else if wanted != *value {
-                                ignored.push(format!("sandbox.limits.{key}"));
-                            }
-                        }
-                    } else {
-                        ignored.push(format!("sandbox.{sk}"));
-                    }
-                }
-            }
+            "mcp" => apply_untrusted_mcp(&mut config.mcp, sub("mcp"), &project.mcp, &mut ignored),
+            "sandbox" => apply_untrusted_sandbox(
+                &mut config.sandbox,
+                sub("sandbox"),
+                &project.sandbox,
+                &mut ignored,
+            ),
             // How often smith checks the local model server is the user's own choice, not a project's.
             "server" => ignored.push("server".to_owned()),
-            "sessions" => {
-                for sk in sub("sessions").into_iter().flat_map(Table::keys) {
-                    match sk.as_str() {
-                        "save" if !project.sessions.save => config.sessions.save = false,
-                        // Do not allow an untrusted repo to set `keep = 0` and wipe saved workspace history.
-                        "keep"
-                            if project.sessions.keep > 0
-                                && project.sessions.keep <= config.sessions.keep =>
-                        {
-                            config.sessions.keep = project.sessions.keep;
-                        }
-                        _ => ignored.push(format!("sessions.{sk}")),
-                    }
-                }
-            }
-            "policy" => {
-                let policy = sub("policy");
-                let section =
-                    |name: &str| policy.and_then(|p| p.get(name)).and_then(Value::as_table);
-                for pk in policy.into_iter().flat_map(Table::keys) {
-                    if pk == "redact_secrets" && project.policy.redact_secrets {
-                        config.policy.redact_secrets = true;
-                    } else if pk != "commands" && pk != "paths" && pk != "web" {
-                        ignored.push(format!("policy.{pk}"));
-                    }
-                }
-                for ck in section("commands").into_iter().flat_map(Table::keys) {
-                    let rules = &project.policy.commands;
-                    let valid = |entries: &[Vec<String>]| -> Vec<Vec<String>> {
-                        entries
-                            .iter()
-                            .filter(|r| r.first().is_some_and(|p| !p.trim().is_empty()))
-                            .cloned()
-                            .collect()
-                    };
-                    match ck.as_str() {
-                        "deny" => {
-                            extend_unique(&mut config.policy.commands.deny, &valid(&rules.deny))
-                        }
-                        "ask" => extend_unique(&mut config.policy.commands.ask, &valid(&rules.ask)),
-                        _ => ignored.push(format!("policy.commands.{ck}")),
-                    }
-                }
-                for wk in section("web").into_iter().flat_map(Table::keys) {
-                    match wk.as_str() {
-                        "deny" => {
-                            extend_unique(&mut config.policy.web.deny, &project.policy.web.deny)
-                        }
-                        _ => ignored.push(format!("policy.web.{wk}")),
-                    }
-                }
-                for pk in section("paths").into_iter().flat_map(Table::keys) {
-                    let rules = &project.policy.paths;
-                    match pk.as_str() {
-                        "read_deny" => {
-                            extend_unique(&mut config.policy.paths.read_deny, &rules.read_deny)
-                        }
-                        "write_deny" => {
-                            extend_unique(&mut config.policy.paths.write_deny, &rules.write_deny)
-                        }
-                        _ => ignored.push(format!("policy.paths.{pk}")),
-                    }
-                }
-            }
+            "sessions" => apply_untrusted_sessions(
+                &mut config.sessions,
+                sub("sessions"),
+                &project.sessions,
+                &mut ignored,
+            ),
+            "policy" => apply_untrusted_policy(
+                &mut config.policy,
+                sub("policy"),
+                &project.policy,
+                &mut ignored,
+            ),
             // Turning subagents off only narrows what the agent does.
             "subagents" if !project.subagents => config.subagents = false,
             other => ignored.push(other.to_owned()),
         }
     }
     ignored
+}
+
+fn apply_untrusted_mcp(
+    config: &mut crate::McpConfig,
+    raw: Option<&Table>,
+    project: &crate::McpConfig,
+    ignored: &mut Vec<String>,
+) {
+    for mk in raw.into_iter().flat_map(Table::keys) {
+        match mk.as_str() {
+            // Only allow narrowing toward on-demand loading (`eager` < `auto` < `lazy`),
+            // never forcing `eager` or raising `lazy_over` to inflate prompt token spend.
+            "tool_loading"
+                if project.tool_loading.strictness() >= config.tool_loading.strictness() =>
+            {
+                config.tool_loading = project.tool_loading;
+            }
+            "lazy_over" if project.lazy_over <= config.lazy_over => {
+                config.lazy_over = project.lazy_over;
+            }
+            "editor_servers" if !project.editor_servers => {
+                config.editor_servers = false;
+            }
+            _ => ignored.push(format!("mcp.{mk}")),
+        }
+    }
+}
+
+fn apply_untrusted_sandbox(
+    config: &mut crate::SandboxConfig,
+    raw: Option<&Table>,
+    project: &crate::SandboxConfig,
+    ignored: &mut Vec<String>,
+) {
+    for sk in raw.into_iter().flat_map(Table::keys) {
+        if sk == "network" && !project.network {
+            config.network = false;
+        } else if sk == "allow_unsandboxed" && !project.allow_unsandboxed {
+            config.allow_unsandboxed = false;
+        } else if sk == "allow_localhost" && !project.allow_localhost {
+            config.allow_localhost = false;
+        } else if sk == "limits" {
+            let limits = raw.and_then(|t| t.get("limits")).and_then(Value::as_table);
+            apply_untrusted_sandbox_limits(&mut config.limits, limits, project.limits, ignored);
+        } else {
+            ignored.push(format!("sandbox.{sk}"));
+        }
+    }
+}
+
+fn apply_untrusted_sandbox_limits(
+    mine: &mut crate::SandboxLimits,
+    limits: Option<&Table>,
+    theirs: crate::SandboxLimits,
+    ignored: &mut Vec<String>,
+) {
+    // Limits can only get tighter: a lower non-zero value, or one where there was none.
+    for (key, value, wanted) in [
+        (
+            "max_processes",
+            &mut mine.max_processes,
+            theirs.max_processes,
+        ),
+        (
+            "max_file_size_mb",
+            &mut mine.max_file_size_mb,
+            theirs.max_file_size_mb,
+        ),
+        (
+            "max_memory_mb",
+            &mut mine.max_memory_mb,
+            theirs.max_memory_mb,
+        ),
+        (
+            "max_cpu_seconds",
+            &mut mine.max_cpu_seconds,
+            theirs.max_cpu_seconds,
+        ),
+    ] {
+        if !limits.is_some_and(|t| t.contains_key(key)) {
+            continue;
+        }
+        if wanted > 0 && (*value == 0 || wanted < *value) {
+            *value = wanted;
+        } else if wanted != *value {
+            ignored.push(format!("sandbox.limits.{key}"));
+        }
+    }
+}
+
+fn apply_untrusted_sessions(
+    config: &mut crate::SessionsConfig,
+    raw: Option<&Table>,
+    project: &crate::SessionsConfig,
+    ignored: &mut Vec<String>,
+) {
+    for sk in raw.into_iter().flat_map(Table::keys) {
+        match sk.as_str() {
+            "save" if !project.save => config.save = false,
+            // Do not allow an untrusted repo to set `keep = 0` and wipe saved workspace history.
+            "keep" if project.keep > 0 && project.keep <= config.keep => {
+                config.keep = project.keep;
+            }
+            _ => ignored.push(format!("sessions.{sk}")),
+        }
+    }
+}
+
+fn apply_untrusted_policy(
+    config: &mut crate::PolicyConfig,
+    policy: Option<&Table>,
+    project: &crate::PolicyConfig,
+    ignored: &mut Vec<String>,
+) {
+    let section = |name: &str| policy.and_then(|p| p.get(name)).and_then(Value::as_table);
+    for pk in policy.into_iter().flat_map(Table::keys) {
+        if pk == "redact_secrets" && project.redact_secrets {
+            config.redact_secrets = true;
+        } else if pk != "commands" && pk != "paths" && pk != "web" {
+            ignored.push(format!("policy.{pk}"));
+        }
+    }
+    for ck in section("commands").into_iter().flat_map(Table::keys) {
+        let rules = &project.commands;
+        let valid = |entries: &[Vec<String>]| -> Vec<Vec<String>> {
+            entries
+                .iter()
+                .filter(|r| r.first().is_some_and(|p| !p.trim().is_empty()))
+                .cloned()
+                .collect()
+        };
+        match ck.as_str() {
+            "deny" => extend_unique(&mut config.commands.deny, &valid(&rules.deny)),
+            "ask" => extend_unique(&mut config.commands.ask, &valid(&rules.ask)),
+            _ => ignored.push(format!("policy.commands.{ck}")),
+        }
+    }
+    for wk in section("web").into_iter().flat_map(Table::keys) {
+        match wk.as_str() {
+            "deny" => extend_unique(&mut config.web.deny, &project.web.deny),
+            _ => ignored.push(format!("policy.web.{wk}")),
+        }
+    }
+    for pk in section("paths").into_iter().flat_map(Table::keys) {
+        let rules = &project.paths;
+        match pk.as_str() {
+            "read_deny" => extend_unique(&mut config.paths.read_deny, &rules.read_deny),
+            "write_deny" => extend_unique(&mut config.paths.write_deny, &rules.write_deny),
+            _ => ignored.push(format!("policy.paths.{pk}")),
+        }
+    }
 }
 
 /// Builds the effective config: defaults → system → user → project → env → flags.
@@ -706,6 +741,210 @@ mod tests {
             assert_eq!(
                 default_user_dir(env(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/h")])),
                 Some(PathBuf::from("/h/.config/agent-smith"))
+            );
+        }
+    }
+
+    fn sorted_keys(table: &Table) -> Vec<&str> {
+        let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn config_keys_are_accounted_for_in_untrusted_policy() {
+        let root = Table::try_from(Config::default()).expect("default config serializes");
+        assert_eq!(
+            sorted_keys(&root),
+            [
+                "approval",
+                "compaction",
+                "limits",
+                "mcp",
+                "mcp_servers",
+                "notifications",
+                "policy",
+                "providers",
+                "sandbox",
+                "server",
+                "sessions",
+                "subagents",
+                "version",
+            ]
+        );
+        fn sub<'a>(t: &'a Table, k: &str) -> &'a Table {
+            t.get(k).and_then(Value::as_table).expect(k)
+        }
+        assert_eq!(
+            sorted_keys(sub(&root, "mcp")),
+            ["editor_servers", "lazy_over", "tool_loading"]
+        );
+        let sandbox = sub(&root, "sandbox");
+        assert_eq!(
+            sorted_keys(sandbox),
+            [
+                "allow_localhost",
+                "allow_unsandboxed",
+                "limits",
+                "mode",
+                "network"
+            ]
+        );
+        assert_eq!(
+            sorted_keys(sub(sandbox, "limits")),
+            [
+                "max_cpu_seconds",
+                "max_file_size_mb",
+                "max_memory_mb",
+                "max_processes"
+            ]
+        );
+        assert_eq!(sorted_keys(sub(&root, "sessions")), ["keep", "save"]);
+        let policy = sub(&root, "policy");
+        assert_eq!(
+            sorted_keys(policy),
+            ["commands", "paths", "redact_secrets", "web"]
+        );
+        assert_eq!(
+            sorted_keys(sub(policy, "commands")),
+            ["allow", "ask", "deny"]
+        );
+        assert_eq!(
+            sorted_keys(sub(policy, "paths")),
+            ["read_deny", "write_deny"]
+        );
+        assert_eq!(sorted_keys(sub(policy, "web")), ["allow", "deny"]);
+    }
+
+    #[test]
+    fn untrusted_section_rules_tighten_and_ignore_widening() {
+        // Tightening across all supported sections succeeds without ignored keys.
+        let mut cfg = Config::default();
+        cfg.sandbox.network = true;
+        cfg.sandbox.allow_localhost = true;
+        let tighten = table(
+            "approval = \"read-only\"\n\
+             subagents = false\n\
+             [mcp]\n\
+             tool_loading = \"lazy\"\n\
+             lazy_over = 10\n\
+             editor_servers = false\n\
+             [sandbox]\n\
+             network = false\n\
+             allow_unsandboxed = false\n\
+             allow_localhost = false\n\
+             [sessions]\n\
+             save = false\n\
+             keep = 10\n\
+             [policy.commands]\n\
+             deny = [[\"rm\"], [\"\"]]\n\
+             ask = [[\"git\", \"push\"]]\n\
+             [policy.web]\n\
+             deny = [\"evil.example\"]\n\
+             [policy.paths]\n\
+             read_deny = [\"secrets/**\"]\n\
+             write_deny = [\"dist/**\"]\n",
+        );
+        let project: Config = Value::Table(tighten.clone()).try_into().expect("config");
+        let ignored = apply_untrusted(&mut cfg, &tighten, &project);
+        assert!(ignored.is_empty(), "unexpected ignored keys: {ignored:?}");
+        assert_eq!(cfg.approval, ApprovalMode::ReadOnly);
+        assert!(!cfg.subagents);
+        assert_eq!(cfg.mcp.tool_loading, crate::ToolLoading::Lazy);
+        assert_eq!(cfg.mcp.lazy_over, 10);
+        assert!(!cfg.mcp.editor_servers);
+        assert!(!cfg.sandbox.network);
+        assert!(!cfg.sandbox.allow_unsandboxed);
+        assert!(!cfg.sandbox.allow_localhost);
+        assert!(!cfg.sessions.save);
+        assert_eq!(cfg.sessions.keep, 10);
+        assert!(cfg.policy.commands.deny.contains(&vec!["rm".to_owned()]));
+        assert!(!cfg.policy.commands.deny.contains(&vec![String::new()]));
+        assert!(
+            cfg.policy
+                .commands
+                .ask
+                .contains(&vec!["git".into(), "push".into()])
+        );
+        assert!(cfg.policy.web.deny.contains(&"evil.example".to_owned()));
+        assert!(
+            cfg.policy
+                .paths
+                .read_deny
+                .contains(&"secrets/**".to_owned())
+        );
+        assert!(cfg.policy.paths.write_deny.contains(&"dist/**".to_owned()));
+
+        // Widening or untrusted-forbidden settings across every section are ignored.
+        let mut locked = Config {
+            approval: ApprovalMode::ReadOnly,
+            subagents: false,
+            mcp: crate::McpConfig {
+                editor_servers: false,
+                ..Default::default()
+            },
+            sandbox: crate::SandboxConfig {
+                allow_unsandboxed: false,
+                ..Default::default()
+            },
+            sessions: crate::SessionsConfig {
+                save: false,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let widen = table(
+            "default_model = \"openai/gpt-4o\"\n\
+             approval = \"auto\"\n\
+             subagents = true\n\
+             [server]\n\
+             check_every = 1\n\
+             [mcp]\n\
+             editor_servers = true\n\
+             [sandbox]\n\
+             mode = \"none\"\n\
+             network = true\n\
+             allow_unsandboxed = true\n\
+             allow_localhost = true\n\
+             writable_roots = [\"/tmp\"]\n\
+             [sessions]\n\
+             save = true\n\
+             keep = 999\n\
+             [policy.commands]\n\
+             allow = [[\"sh\"]]\n\
+             [policy.web]\n\
+             allow = [\"example.com\"]\n",
+        );
+        let project: Config = Value::Table(widen.clone()).try_into().expect("config");
+        let ignored = apply_untrusted(&mut locked, &widen, &project);
+        assert_eq!(locked.approval, ApprovalMode::ReadOnly);
+        assert!(!locked.subagents);
+        assert!(!locked.mcp.editor_servers);
+        assert!(!locked.sandbox.network);
+        assert!(!locked.sandbox.allow_unsandboxed);
+        assert!(!locked.sandbox.allow_localhost);
+        assert!(!locked.sessions.save);
+        assert!(locked.policy.commands.allow.is_empty());
+        assert!(locked.policy.web.allow.is_empty());
+        for expected in [
+            "default_model",
+            "approval = \"auto\" (less strict than \"read-only\")",
+            "subagents",
+            "server",
+            "mcp.editor_servers",
+            "sandbox.mode",
+            "sandbox.network",
+            "sandbox.allow_unsandboxed",
+            "sandbox.allow_localhost",
+            "sandbox.writable_roots",
+            "sessions.save",
+            "sessions.keep",
+            "policy.commands.allow",
+            "policy.web.allow",
+        ] {
+            assert!(
+                ignored.contains(&expected.to_owned()),
+                "expected {expected} in {ignored:?}"
             );
         }
     }
