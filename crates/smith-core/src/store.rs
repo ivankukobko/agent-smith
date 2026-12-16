@@ -276,10 +276,7 @@ impl SessionStore {
 }
 
 pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
+    smith_config::now_secs()
 }
 
 /// A message the user typed (not one carrying tool results).
