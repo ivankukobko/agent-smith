@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::checkpoint::workspace_key;
 
@@ -201,8 +200,7 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 fn hash_string(s: &str) -> Value {
-    let digest = Sha256::digest(s.as_bytes());
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let hex = &smith_config::sha256_hex(s.as_bytes())[..16];
     Value::String(format!("<{} chars, sha256:{hex}…>", s.chars().count()))
 }
 

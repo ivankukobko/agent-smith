@@ -653,7 +653,7 @@ fn tool_hash(def: &ToolDef) -> String {
         h.update(part.as_bytes());
         h.update([0]);
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    smith_config::hex_encode(&h.finalize())
 }
 
 #[cfg(test)]
