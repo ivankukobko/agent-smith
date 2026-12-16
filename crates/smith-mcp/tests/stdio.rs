@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use serde_json::json;
 use smith_mcp::{PinStore, ServerConfig, ServerTransport, StartOptions, start_servers};
-use smith_tools::{Tool, ToolError, Workspace};
+use smith_tools::{Tool, ToolError};
+
+mod common;
+use common::workspace;
 
 fn script() -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -48,12 +51,6 @@ fn tool<'a>(tools: &'a [Arc<dyn Tool>], name: &str) -> &'a Arc<dyn Tool> {
         .iter()
         .find(|t| t.name() == name)
         .unwrap_or_else(|| panic!("no tool {name}"))
-}
-
-fn workspace(dir: &Path) -> Arc<Workspace> {
-    let config = smith_config::Config::default();
-    let policy = smith_policy::Policy::new(&config, None).expect("policy");
-    Arc::new(Workspace::open(dir, policy.paths().clone()).expect("workspace"))
 }
 
 #[tokio::test(flavor = "multi_thread")]

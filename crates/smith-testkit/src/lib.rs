@@ -1,6 +1,7 @@
 //! A fake HTTP server that replays canned responses (SSE included) and records the requests it received.
 //! Used to test provider adapters without network access or API keys.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -239,4 +240,11 @@ async fn write_reply(mut socket: TcpStream, reply: Reply) {
         }
     }
     let _ = socket.shutdown().await;
+}
+
+/// Creates a temporary directory and returns it together with its canonicalized path.
+pub fn temp_workspace() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = dunce::canonicalize(tmp.path()).expect("canonicalize");
+    (tmp, root)
 }
