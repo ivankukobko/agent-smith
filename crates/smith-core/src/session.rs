@@ -1033,18 +1033,22 @@ impl Session {
         limits: &Limits,
         bounds: CallBounds,
         stuck: &mut StuckDetector,
-        mut text_verdict: Verdict,
+        text_verdict: Verdict,
         calls_this_prompt: &mut u64,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> Option<StopReason> {
         let mut results = Vec::with_capacity(calls.len());
-        let mut stop_after = None;
+        let mut state = CallState {
+            stuck,
+            text_verdict,
+            stop_after: None,
+        };
         for (id, name, input) in calls {
-            let (output, is_error) = if let Some(reason) = &stop_after {
+            let (output, is_error) = if let Some(reason) = &state.stop_after {
                 (format!("not run: {reason}"), true)
             } else if self.tool_calls >= limits.max_tool_calls {
-                stop_after = Some(StopReason::LimitReached {
+                state.stop_after = Some(StopReason::LimitReached {
                     limit: "max_tool_calls".into(),
                 });
                 (
@@ -1055,13 +1059,13 @@ impl Session {
                 self.tool_calls += 1;
                 *calls_this_prompt += 1;
                 self.run_single_tool_call(
-                    &id,
-                    &name,
-                    input,
-                    bounds,
-                    stuck,
-                    &mut text_verdict,
-                    &mut stop_after,
+                    PendingCall {
+                        id: &id,
+                        name: &name,
+                        input,
+                        bounds,
+                    },
+                    &mut state,
                     on_event,
                     cancel,
                 )
@@ -1078,25 +1082,22 @@ impl Session {
             role: Role::User,
             content: results,
         });
-        stop_after
+        state.stop_after
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "runs a single tool call with preview, lock, hooks, redaction, and stuck tracking"
-    )]
     async fn run_single_tool_call(
         &mut self,
-        id: &str,
-        name: &str,
-        input: Value,
-        bounds: CallBounds,
-        stuck: &mut StuckDetector,
-        text_verdict: &mut Verdict,
-        stop_after: &mut Option<StopReason>,
+        call: PendingCall<'_>,
+        state: &mut CallState<'_>,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> (String, bool) {
+        let PendingCall {
+            id,
+            name,
+            input,
+            bounds,
+        } = call;
         let event_id = self.scoped_id(id);
         let summary = self.summarize(name, &input);
         let preview = match self.find_tool(name) {
@@ -1149,7 +1150,7 @@ impl Session {
                 .run_subagent(id, &input, bounds.deadline, on_event, cancel)
                 .await;
             if cancel.is_cancelled() {
-                *stop_after = Some(StopReason::Cancelled);
+                state.stop_after = Some(StopReason::Cancelled);
             }
             Some(done)
         } else {
@@ -1199,7 +1200,7 @@ impl Session {
             self.acted += 1;
         }
         let Some((mut output, is_error)) = executed else {
-            *stop_after = Some(StopReason::Cancelled);
+            state.stop_after = Some(StopReason::Cancelled);
             let output = "cancelled by the user".to_owned();
             on_event(AgentEvent::ToolResult {
                 id: event_id,
@@ -1209,10 +1210,11 @@ impl Session {
             });
             return (output, true);
         };
-        let verdict = stuck
+        let verdict = state
+            .stuck
             .observe(name, &input)
-            .or(stuck.observe_result(is_error, &output))
-            .or(std::mem::replace(text_verdict, Verdict::Ok));
+            .or(state.stuck.observe_result(is_error, &output))
+            .or(std::mem::replace(&mut state.text_verdict, Verdict::Ok));
         match verdict {
             Verdict::Ok => {}
             Verdict::Nudge(message) => {
@@ -1225,7 +1227,7 @@ impl Session {
                 ));
             }
             Verdict::GiveUp(detail) => {
-                *stop_after = Some(StopReason::Stuck { detail });
+                state.stop_after = Some(StopReason::Stuck { detail });
             }
         }
         on_event(AgentEvent::ToolResult {
@@ -1499,6 +1501,19 @@ struct TurnStream {
 enum TurnControl {
     Continue,
     Stop(StopReason),
+}
+
+struct PendingCall<'a> {
+    id: &'a str,
+    name: &'a str,
+    input: Value,
+    bounds: CallBounds,
+}
+
+struct CallState<'a> {
+    stuck: &'a mut StuckDetector,
+    text_verdict: Verdict,
+    stop_after: Option<StopReason>,
 }
 
 struct ToolCall<'a> {
