@@ -797,14 +797,45 @@ async fn editor_terminal_with_shell_joining_client_runs_sandboxed_command() {
     }
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    // Outside both the workspace and system temp dirs (which the sandbox makes writable).
-    let out_tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("out tempdir");
     let work = tmp.path().join("repo");
     let user = tmp.path().join("user");
-    let outside = out_tmp.path().join("pwned.txt");
     fs::create_dir_all(work.join(".git")).expect("mkdir");
     fs::create_dir_all(&user).expect("mkdir");
     fs::write(work.join("hello.txt"), "hi\n").expect("write");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
+
+    // Pick an outside path that the sandbox actually denies writing to (CARGO_TARGET_TMPDIR is inside the
+    // temp root if the checkout itself lives under `/tmp` or `/private/tmp`).
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let spec = smith_sandbox::Spec::for_workspace(&work, home.as_deref(), Vec::new(), &[], false);
+    let is_sandbox_writable = |dir: &std::path::Path| -> bool {
+        dunce::canonicalize(dir).is_ok_and(|p| spec.writable.iter().any(|w| p.starts_with(w)))
+    };
+    let target_tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let out_tmp = if !is_sandbox_writable(target_tmp) {
+        tempfile::tempdir_in(target_tmp).expect("out tempdir")
+    } else if let Some(home_dir) = home
+        .as_deref()
+        .filter(|h| h.is_dir() && !is_sandbox_writable(h))
+    {
+        tempfile::Builder::new()
+            .prefix(".smith-acp-test-")
+            .tempdir_in(home_dir)
+            .expect("out tempdir in HOME")
+    } else {
+        panic!(
+            "precondition failed: need a non-writable path outside sandbox; CARGO_TARGET_TMPDIR ({}) is covered by writable roots {:?}",
+            target_tmp.display(),
+            spec.writable
+        );
+    };
+    assert!(
+        !is_sandbox_writable(out_tmp.path()),
+        "precondition failed: outside path {} is inside sandbox-writable roots {:?}",
+        out_tmp.path().display(),
+        spec.writable
+    );
+    let outside = out_tmp.path().join("pwned.txt");
 
     let sse_call = |id: &str, cmd: &str| {
         let args_json = serde_json::json!({ "command": cmd }).to_string();
@@ -846,7 +877,6 @@ async fn editor_terminal_with_shell_joining_client_runs_sandboxed_command() {
         ),
     )
     .expect("write");
-    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
 
     let run = tokio::task::spawn_blocking(move || {
         let mut agent = spawn_acp(tmp.path(), &user, &[]);
