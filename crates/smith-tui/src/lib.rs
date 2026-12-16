@@ -13,6 +13,7 @@ pub mod notify;
 mod panel;
 mod picker;
 mod shell;
+mod text;
 mod toast;
 mod ui;
 mod viewer;
@@ -178,7 +179,7 @@ pub fn transcript(session: &Session) -> Vec<Entry> {
                         if *is_error {
                             *state = app::ToolState::Failed;
                         }
-                        *preview = app::preview_of(content);
+                        *preview = text::preview_of(content);
                         output.clone_from(content);
                     }
                 }

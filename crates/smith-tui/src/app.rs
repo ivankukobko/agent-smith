@@ -9,6 +9,7 @@ use crate::appearance::Appearance;
 use crate::clipboard;
 use crate::complete::{self, Completion};
 use crate::picker::{Choice, Picked, Picker};
+use crate::text::{ago, preview_of, tail_preview_of};
 use crate::toast::{self, Toast, ToastKind};
 use crate::viewer::{Viewer, ViewerAction};
 
@@ -161,9 +162,6 @@ pub enum PanelResize {
     Delta(i16),
     Set(u16),
 }
-
-/// Lines of a tool's output shown under it.
-const OUTPUT_PREVIEW_LINES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolState {
@@ -2727,49 +2725,6 @@ pub(crate) fn goal_state(state: &smith_core::GoalState) -> String {
         GoalState::Blocked { why } => format!("blocked: {why}"),
         GoalState::Stopped { why } => format!("stopped: {why}"),
     }
-}
-
-pub(crate) fn ago(now: u64, then: u64) -> String {
-    let secs = now.saturating_sub(then);
-    match secs {
-        0..60 => "just now".to_owned(),
-        60..3600 => format!("{} min ago", secs / 60),
-        3600..86_400 => format!("{} h ago", secs / 3600),
-        86_400..172_800 => "yesterday".to_owned(),
-        _ => format!("{} days ago", secs / 86_400),
-    }
-}
-
-pub(crate) fn preview_of(output: &str) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    let mut preview: Vec<String> = lines
-        .iter()
-        .take(OUTPUT_PREVIEW_LINES)
-        .map(|l| l.chars().take(300).collect())
-        .collect();
-    if lines.len() > OUTPUT_PREVIEW_LINES {
-        preview.push(format!(
-            "… {} more lines",
-            lines.len() - OUTPUT_PREVIEW_LINES
-        ));
-    }
-    preview.join("\n")
-}
-
-/// Last lines of live output while a tool is still running, so progress scrolls into view in real time.
-fn tail_preview_of(output: &str) -> String {
-    let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
-    let skip = lines.len().saturating_sub(OUTPUT_PREVIEW_LINES);
-    let mut preview: Vec<String> = Vec::new();
-    if skip > 0 {
-        preview.push(format!("… ({skip} earlier lines)"));
-    }
-    preview.extend(
-        lines[skip..]
-            .iter()
-            .map(|l| l.chars().take(300).collect::<String>()),
-    );
-    preview.join("\n")
 }
 
 /// The context size given to `/reload`: none, a number of tokens, or thousands of them (`16k` is 16384).

@@ -14,7 +14,7 @@ use smith_core::SessionInfo;
 
 use crate::app::{App, Status};
 use crate::appearance::Palette;
-use crate::ui::{printable, short_count, truncate};
+use crate::text::{printable, short_count, truncate};
 
 /// Default columns the side panel takes.
 pub const WIDTH: u16 = 34;

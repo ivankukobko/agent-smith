@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
 
 use crate::appearance::Palette;
-use crate::ui::{printable, truncate};
+use crate::text::{printable, truncate};
 use crate::viewer::LineKind;
 
 /// Renders unified diff lines with intra-line word-level highlighting on paired `-`/`+` blocks.
