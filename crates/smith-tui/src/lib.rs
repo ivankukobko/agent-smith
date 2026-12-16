@@ -13,6 +13,7 @@ pub mod notify;
 mod panel;
 mod picker;
 mod shell;
+mod tabs;
 mod text;
 mod toast;
 mod ui;
