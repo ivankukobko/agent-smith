@@ -16,6 +16,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smith-config.workspace = true
+smith-util.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

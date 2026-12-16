@@ -155,7 +155,7 @@ impl FileCache {
             return None;
         }
         let bytes = fs::read(path).ok()?;
-        let hash = smith_config::sha256_hex(&bytes);
+        let hash = smith_util::sha256_hex(&bytes);
         let blob = self.dir.join(&hash);
         if !blob.exists() {
             crate::checkpoint::write_private_atomic(&blob, &bytes).ok()?;

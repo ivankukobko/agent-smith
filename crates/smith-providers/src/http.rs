@@ -152,7 +152,7 @@ async fn error_body(mut resp: reqwest::Response, idle: Duration) -> String {
         }
     }
     let mut body = String::from_utf8_lossy(&bytes).into_owned();
-    smith_config::truncate_bytes(&mut body, MAX_ERROR_BODY);
+    smith_util::truncate_bytes(&mut body, MAX_ERROR_BODY);
     body
 }
 

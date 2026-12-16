@@ -13,7 +13,6 @@ mod load;
 mod model;
 mod secret;
 mod trust;
-mod util;
 
 pub use known::{KnownModel, LongContextPrice, known_model};
 pub use load::{
@@ -29,11 +28,8 @@ pub use model::{
     WireApi, mcp_url_allowed,
 };
 pub use secret::{Secret, SecretError, SecretRef, expand_secrets};
-pub use trust::{TRUST_FILE, TrustStore, TrustedWorkspace, sha256_hex};
-pub use util::{
-    ceil_char_boundary, floor_char_boundary, hex_encode, now_millis, now_millis_u64, now_nanos,
-    now_secs, truncate_bytes, truncate_chars,
-};
+pub use smith_util::sha256_hex;
+pub use trust::{TRUST_FILE, TrustStore, TrustedWorkspace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

@@ -692,7 +692,7 @@ async fn token_request(
             .map(str::to_owned),
         expires_at: value["expires_in"]
             .as_u64()
-            .map(|secs| smith_config::now_secs().saturating_add(secs)),
+            .map(|secs| smith_util::now_secs().saturating_add(secs)),
     })
 }
 
@@ -848,7 +848,7 @@ impl TokenSource for OAuthTokens {
                 .ok_or_else(|| self.hint("not signed in"))?;
             let fresh = credentials
                 .expires_at
-                .is_none_or(|at| at > smith_config::now_secs().saturating_add(EXPIRY_MARGIN_SECS));
+                .is_none_or(|at| at > smith_util::now_secs().saturating_add(EXPIRY_MARGIN_SECS));
             if fresh && !refresh {
                 return Ok(credentials.access_token);
             }

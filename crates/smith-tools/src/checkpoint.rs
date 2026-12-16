@@ -20,7 +20,7 @@ const LABEL_CHARS: usize = 200;
 
 /// Names a workspace's state (checkpoints, audit log): a hash of its canonical root.
 pub fn workspace_key(root: &Path) -> String {
-    smith_config::sha256_hex(root.to_string_lossy().as_bytes())[..16].to_owned()
+    smith_util::sha256_hex(root.to_string_lossy().as_bytes())[..16].to_owned()
 }
 
 /// Where the checkpoints of one workspace live.
@@ -224,7 +224,7 @@ impl Recorder {
             version: 1,
             root: self.root.clone(),
             label: self.label.clone(),
-            created_unix: smith_config::now_secs(),
+            created_unix: smith_util::now_secs(),
             undone: false,
             files: Vec::new(),
         });
@@ -304,7 +304,7 @@ fn write_manifest(dir: &Path, manifest: &Manifest) -> io::Result<()> {
 /// Sortable and unique across processes: milliseconds, zero-padded process id and counter.
 fn new_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let millis = smith_config::now_millis();
+    let millis = smith_util::now_millis();
     format!(
         "{millis:015}-{:010}-{:06}",
         std::process::id(),

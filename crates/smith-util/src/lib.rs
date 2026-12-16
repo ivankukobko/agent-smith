@@ -1,6 +1,8 @@
-//! Small shared helpers (time, hex formatting, UTF-8 truncation) used across crates.
+//! Small shared helpers (time, hex formatting, SHA-256, UTF-8 truncation) used across crates.
 
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 /// Lowercase hexadecimal encoding of `bytes`.
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -10,6 +12,11 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&Sha256::digest(bytes))
 }
 
 /// The byte index of the UTF-8 character boundary at or before `max_bytes` (clamped to `s.len()`).
@@ -93,6 +100,18 @@ mod tests {
     fn hex_encode_formats_lowercase_bytes() {
         assert_eq!(hex_encode(&[]), "");
         assert_eq!(hex_encode(&[0x00, 0x0a, 0xff]), "000aff");
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_digests() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

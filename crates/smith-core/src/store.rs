@@ -276,7 +276,7 @@ impl SessionStore {
 }
 
 pub fn unix_now() -> u64 {
-    smith_config::now_secs()
+    smith_util::now_secs()
 }
 
 /// A message the user typed (not one carrying tool results).
@@ -296,7 +296,7 @@ pub fn title_of(messages: &[Message]) -> String {
         .map(Message::text)
         .unwrap_or_default();
     let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut title = smith_config::truncate_chars(&line, TITLE_CHARS);
+    let mut title = smith_util::truncate_chars(&line, TITLE_CHARS);
     if title.is_empty() {
         title = "(no prompt)".to_owned();
     }

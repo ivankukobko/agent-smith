@@ -5,7 +5,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::ConfigError;
 
@@ -26,11 +25,6 @@ pub struct TrustedWorkspace {
     pub path: PathBuf,
     /// SHA-256 of `.agent-smith/config.toml` at the time it was trusted.
     pub sha256: String,
-}
-
-/// Hex SHA-256 of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    crate::hex_encode(&Sha256::digest(bytes))
 }
 
 impl TrustStore {

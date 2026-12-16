@@ -28,6 +28,7 @@ smith-tui.workspace = true
 smith-sandbox.workspace = true
 smith-providers.workspace = true
 smith-tools.workspace = true
+smith-util.workspace = true
 tokio.workspace = true
 toml.workspace = true
 toml_edit.workspace = true

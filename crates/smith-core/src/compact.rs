@@ -92,8 +92,8 @@ fn shorten(text: &str) -> String {
         return text.to_owned();
     }
     let half = MAX_RESULT_BYTES / 2;
-    let start = smith_config::floor_char_boundary(text, half);
-    let end = smith_config::ceil_char_boundary(text, text.len() - half);
+    let start = smith_util::floor_char_boundary(text, half);
+    let end = smith_util::ceil_char_boundary(text, text.len() - half);
     format!(
         "{} […{} bytes left out…] {}",
         &text[..start],
@@ -105,7 +105,7 @@ fn shorten(text: &str) -> String {
 /// The latest `keep` bytes of `transcript` (from a line start), marked as cut.
 pub(crate) fn latest_part(transcript: &str, keep: usize) -> String {
     let from = transcript.len().saturating_sub(keep);
-    let from = smith_config::ceil_char_boundary(transcript, from);
+    let from = smith_util::ceil_char_boundary(transcript, from);
     let from = transcript[from..].find('\n').map_or(from, |i| from + i + 1);
     format!(
         "[…the start of the conversation is left out…]\n{}",

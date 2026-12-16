@@ -335,7 +335,7 @@ fn listed_sum(sums: &[u8], name: &str) -> Result<String> {
 /// Checks `bytes`, the file `name`, against its line in `sums`.
 fn check_sum(bytes: &[u8], sums: &[u8], name: &str) -> Result<()> {
     let expected = listed_sum(sums, name)?;
-    let actual = smith_config::sha256_hex(bytes);
+    let actual = smith_util::sha256_hex(bytes);
     if expected != actual {
         bail!("the download doesn't match its checksum (expected {expected}, got {actual})");
     }
@@ -875,8 +875,8 @@ mod tests {
     fn checksums_must_match_the_archives_line() {
         let sums = format!(
             "{} *a.tar.xz\n{}  b.zip\n",
-            smith_config::sha256_hex(b"archive"),
-            smith_config::sha256_hex(b"other")
+            smith_util::sha256_hex(b"archive"),
+            smith_util::sha256_hex(b"other")
         );
         check_sum(b"archive", sums.as_bytes(), "a.tar.xz").expect("matches");
         check_sum(b"other", sums.as_bytes(), "b.zip").expect("matches without *");
@@ -890,7 +890,7 @@ mod tests {
             "{err}"
         );
         assert!(check_sum(b"archive", b"", "a.tar.xz").is_err());
-        let twice = format!("{sums}{} *a.tar.xz\n", smith_config::sha256_hex(b"evil"));
+        let twice = format!("{sums}{} *a.tar.xz\n", smith_util::sha256_hex(b"evil"));
         let err = check_sum(b"archive", twice.as_bytes(), "a.tar.xz").expect_err("twice");
         assert!(err.to_string().contains("twice"), "{err}");
         assert!(check_sum(b"archive", b"abc *a.tar.xz\n", "a.tar.xz").is_err());
@@ -1004,7 +1004,7 @@ mod tests {
         let work = tempfile::tempdir_in(dir.path()).expect("work");
         let version = Version::parse("9.9.9").expect("version");
         let archive = release_archive("#!/bin/sh\necho 'smith 9.9.9'\n");
-        let sums = format!("{} *a.tar.xz\n", smith_config::sha256_hex(&archive));
+        let sums = format!("{} *a.tar.xz\n", smith_util::sha256_hex(&archive));
 
         // A failed attestation installs nothing.
         let refused = install(
@@ -1022,7 +1022,7 @@ mod tests {
         // Nor does a binary that isn't the version expected.
         let work = tempfile::tempdir_in(dir.path()).expect("work");
         let liar = release_archive("#!/bin/sh\necho 'smith 1.0.0'\n");
-        let liar_sums = format!("{} *a.tar.xz\n", smith_config::sha256_hex(&liar));
+        let liar_sums = format!("{} *a.tar.xz\n", smith_util::sha256_hex(&liar));
         let err = install(
             &exe,
             work.path(),

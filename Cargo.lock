@@ -3395,6 +3395,7 @@ dependencies = [
  "smith-providers",
  "smith-testkit",
  "smith-tools",
+ "smith-util",
  "tempfile",
  "tokio",
 ]
@@ -3424,6 +3425,7 @@ dependencies = [
  "smith-testkit",
  "smith-tools",
  "smith-tui",
+ "smith-util",
  "tar",
  "tempfile",
  "tokio",
@@ -3442,7 +3444,7 @@ dependencies = [
  "secret-service",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "smith-util",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
@@ -3464,6 +3466,7 @@ dependencies = [
  "smith-policy",
  "smith-providers",
  "smith-tools",
+ "smith-util",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3486,6 +3489,7 @@ dependencies = [
  "smith-sandbox",
  "smith-testkit",
  "smith-tools",
+ "smith-util",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3515,6 +3519,7 @@ dependencies = [
  "serde_json",
  "smith-config",
  "smith-testkit",
+ "smith-util",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -3563,12 +3568,12 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "similar",
  "smith-config",
  "smith-policy",
  "smith-sandbox",
  "smith-testkit",
+ "smith-util",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3592,11 +3597,19 @@ dependencies = [
  "smith-policy",
  "smith-providers",
  "smith-tools",
+ "smith-util",
  "sysinfo",
  "tempfile",
  "tokio",
  "tokio-util",
  "unicode-width",
+]
+
+[[package]]
+name = "smith-util"
+version = "0.10.0"
+dependencies = [
+ "sha2 0.10.9",
 ]
 
 [[package]]
