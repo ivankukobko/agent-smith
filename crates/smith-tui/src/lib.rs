@@ -15,6 +15,7 @@ mod panel;
 mod picker;
 mod shell;
 mod tabs;
+mod terminal;
 mod text;
 mod toast;
 mod ui;
@@ -25,15 +26,7 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyboardEnhancementFlags,
-    MouseButton, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
-};
+use crossterm::event::{Event, EventStream, MouseButton, MouseEventKind};
 use futures_util::future::{self, BoxFuture};
 use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
@@ -44,6 +37,11 @@ use smith_core::{
 };
 use smith_providers::{ContentBlock, Role};
 use tokio::sync::{mpsc, oneshot};
+
+use terminal::{
+    InputStream, LiveInput, PlainInput, enter_terminal_modes, restore_terminal_modes,
+    resume_from_editor, suspend_for_editor,
+};
 
 pub use app::{
     App, Entry, Mode, PanelResize, Status, ToolState, TranscriptSearch, WorktreeCommand,
@@ -1108,64 +1106,6 @@ impl std::fmt::Debug for Tui {
     }
 }
 
-/// Tracks whether we pushed Kitty keyboard enhancement flags, so restore/suspend pops them cleanly.
-static KITTY_KEYBOARD_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn push_kitty_keyboard() {
-    use std::sync::atomic::Ordering;
-    if supports_keyboard_enhancement().unwrap_or(false)
-        && crossterm::execute!(
-            io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok()
-    {
-        KITTY_KEYBOARD_ENABLED.store(true, Ordering::Release);
-    }
-}
-
-fn pop_kitty_keyboard() {
-    use std::sync::atomic::Ordering;
-    if KITTY_KEYBOARD_ENABLED.swap(false, Ordering::AcqRel) {
-        let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
-    }
-}
-
-fn enter_terminal_modes() {
-    let _ = crossterm::execute!(
-        io::stdout(),
-        EnableBracketedPaste,
-        EnableMouseCapture,
-        EnableFocusChange
-    );
-    push_kitty_keyboard();
-}
-
-fn suspend_for_editor() {
-    pop_kitty_keyboard();
-    let _ = crossterm::execute!(
-        io::stdout(),
-        DisableFocusChange,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        LeaveAlternateScreen
-    );
-    let _ = disable_raw_mode();
-}
-
-fn resume_from_editor() {
-    let _ = enable_raw_mode();
-    let _ = crossterm::execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableMouseCapture,
-        EnableFocusChange
-    );
-    push_kitty_keyboard();
-}
-
 /// Splits an editor command line (from `$VISUAL` / `$EDITOR`) into program + arguments, respecting single and
 /// double quotes without spawning a shell.
 fn split_command_words(cmd: &str) -> Vec<String> {
@@ -1250,17 +1190,6 @@ fn edit_with_command(editor_cmd: &str, initial: &str) -> Result<Option<String>, 
     } else {
         Ok(Some(edited))
     }
-}
-
-fn restore_terminal_modes() {
-    pop_kitty_keyboard();
-    let _ = crossterm::execute!(
-        io::stdout(),
-        DisableFocusChange,
-        DisableMouseCapture,
-        DisableBracketedPaste
-    );
-    let _ = ratatui::try_restore();
 }
 
 impl Tui {
@@ -1384,63 +1313,6 @@ impl Tui {
         Ok(())
     }
 }
-
-/// Wraps `&mut Option<EventStream>` so external editors (`$EDITOR`) can drop the crossterm reader cleanly before
-/// taking over stdin, then recreate it when returning to the TUI.
-struct LiveInput<'a> {
-    events: &'a mut Option<EventStream>,
-}
-
-impl LiveInput<'_> {
-    fn suspend(&mut self) {
-        *self.events = None;
-    }
-
-    fn resume(&mut self) {
-        *self.events = Some(EventStream::new());
-    }
-}
-
-impl Stream for LiveInput<'_> {
-    type Item = io::Result<Event>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let stream = self.events.get_or_insert_with(EventStream::new);
-        std::pin::Pin::new(stream).poll_next(cx)
-    }
-}
-
-trait InputStream: Stream<Item = io::Result<Event>> + Unpin {
-    fn suspend(&mut self) {}
-    fn resume(&mut self) {}
-}
-
-impl InputStream for LiveInput<'_> {
-    fn suspend(&mut self) {
-        LiveInput::suspend(self);
-    }
-    fn resume(&mut self) {
-        LiveInput::resume(self);
-    }
-}
-
-struct PlainInput<S>(S);
-
-impl<S: Stream<Item = io::Result<Event>> + Unpin> Stream for PlainInput<S> {
-    type Item = io::Result<Event>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        std::pin::Pin::new(&mut self.0).poll_next(cx)
-    }
-}
-
-impl<S: Stream<Item = io::Result<Event>> + Unpin> InputStream for PlainInput<S> {}
 
 impl Drop for Tui {
     fn drop(&mut self) {
