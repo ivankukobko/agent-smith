@@ -855,7 +855,15 @@ impl Shared {
             let request_cancelled = responder.cancellation();
             let on_request_cancel = cancel.clone();
             let result = tokio::select! {
-                result = run_prompt(&slot, &cx, &req.session_id, &parts, images, &cancel, notices) => result,
+                result = run_prompt(PromptJob {
+                    slot: &slot,
+                    cx: &cx,
+                    session_id: &req.session_id,
+                    parts: &parts,
+                    images,
+                    cancel: &cancel,
+                    notices,
+                }) => result,
                 () = async move {
                     request_cancelled.cancelled().await;
                     on_request_cancel.cancel();
@@ -1025,16 +1033,26 @@ fn iso8601(secs: u64) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_prompt(
-    slot: &Slot,
-    cx: &ConnectionTo<Client>,
-    session_id: &acp::SessionId,
-    parts: &PromptParts,
+struct PromptJob<'a> {
+    slot: &'a Slot,
+    cx: &'a ConnectionTo<Client>,
+    session_id: &'a acp::SessionId,
+    parts: &'a PromptParts,
     images: Vec<smith_providers::ContentBlock>,
-    cancel: &CancellationToken,
+    cancel: &'a CancellationToken,
     notices: bool,
-) -> Result<acp::PromptResponse, Error> {
+}
+
+async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
+    let PromptJob {
+        slot,
+        cx,
+        session_id,
+        parts,
+        images,
+        cancel,
+        notices,
+    } = job;
     let (typed_text, embedded_context) = (parts.typed.as_str(), parts.context.as_str());
     let mut session = slot.session.lock().await;
     let updates = Updates {
