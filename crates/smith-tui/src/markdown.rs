@@ -9,7 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::appearance::Palette;
 use crate::highlight::{Highlighter, Lang};
-use crate::ui::{printable, truncate};
+use crate::text::{printable, truncate};
 
 /// `text` rendered as Markdown into lines at most `width` columns wide, styled with `palette`.
 pub(crate) fn render_with(text: &str, width: usize, palette: Palette) -> Vec<Line<'static>> {
