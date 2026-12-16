@@ -707,212 +707,92 @@ impl Session {
                 effort: self.config.effort,
             };
             let sent = std::time::Instant::now();
-            let mut first_output = None;
-            let mut stream = self.provider.stream(request);
-            let mut text = String::new();
-            let mut calls: Vec<(String, String, Value)> = Vec::new();
-            let mut step_usage = Usage::default();
-            let mut finish = None;
-            let mut timed_out = false;
-            let mut cancelled = false;
-            let mut reasoning_chars = 0usize;
-            let mut thinking = Vec::new();
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        cancelled = true;
-                        break;
-                    }
-                    next = tokio::time::timeout_at(deadline, stream.next()) => next,
-                };
-                match next {
-                    Err(_) => {
-                        timed_out = true;
-                        break;
-                    }
-                    Ok(None) => break,
-                    Ok(Some(Err(e))) => {
-                        // What the provider reported before failing was still billed, and the limits must see it.
-                        self.add_usage(std::mem::take(&mut step_usage));
-                        // A provider that checks reasoning blocks against the conversation refused one: send
-                        // the conversation again without any (removing all of them is always accepted).
-                        if !thinking_retried && is_thinking_rejection(&e) && self.has_thinking() {
-                            thinking_retried = true;
-                            self.strip_thinking();
-                            turns -= 1;
-                            on_event(AgentEvent::Notice {
-                                message: "the provider refused the model's earlier reasoning; sending the \
-                                          conversation again without it"
+            let mut turn = match self.stream_turn(request, deadline, on_event, cancel).await {
+                Ok(turn) => turn,
+                Err((e, step_usage)) => {
+                    // What the provider reported before failing was still billed, and the limits must see it.
+                    self.add_usage(step_usage);
+                    // A provider that checks reasoning blocks against the conversation refused one: send
+                    // the conversation again without any (removing all of them is always accepted).
+                    if !thinking_retried && is_thinking_rejection(&e) && self.has_thinking() {
+                        thinking_retried = true;
+                        self.strip_thinking();
+                        turns -= 1;
+                        on_event(AgentEvent::Notice {
+                            message:
+                                "the provider refused the model's earlier reasoning; sending the \
+                                      conversation again without it"
                                     .into(),
-                            });
-                            continue 'run;
-                        }
-                        // Leave history as it was before a failed first request, so the prompt can be retried.
-                        if turns == 1 {
-                            if let Some(orig) = pre_turn1_messages {
-                                self.messages = orig;
-                            }
-                            self.take_back_prompt(rollback);
-                        }
-                        return Err(e.into());
+                        });
+                        continue 'run;
                     }
-                    Ok(Some(Ok(event))) => {
-                        if first_output.is_none()
-                            && matches!(
-                                event,
-                                StreamEvent::TextDelta(_)
-                                    | StreamEvent::ReasoningDelta(_)
-                                    | StreamEvent::ToolCall { .. }
-                            )
-                        {
-                            first_output = Some(std::time::Instant::now());
+                    // Leave history as it was before a failed first request, so the prompt can be retried.
+                    if turns == 1 {
+                        if let Some(orig) = pre_turn1_messages {
+                            self.messages = orig;
                         }
-                        match event {
-                            StreamEvent::TextDelta(delta) => {
-                                text.push_str(&delta);
-                                on_event(AgentEvent::TextDelta { text: delta });
-                            }
-                            StreamEvent::ReasoningDelta(delta) => {
-                                reasoning_chars += delta.chars().count();
-                                on_event(AgentEvent::ReasoningDelta { text: delta });
-                            }
-                            StreamEvent::ToolCall { id, name, input } => {
-                                calls.push((id, name, input))
-                            }
-                            StreamEvent::Thinking(block) => thinking.push(block),
-                            StreamEvent::Usage(u) => step_usage.add(u),
-                            StreamEvent::Finish(reason) => finish = Some(reason),
-                        }
+                        self.take_back_prompt(rollback);
                     }
+                    return Err(e.into());
                 }
-            }
-            drop(stream);
+            };
             if let Some(budget) = &mut self.budget {
-                budget.observe(request_size, step_usage.input_tokens);
+                budget.observe(request_size, turn.step_usage.input_tokens);
             }
-            self.add_usage(step_usage);
-            self.last_context_tokens = step_usage.input_tokens;
+            self.add_usage(turn.step_usage);
+            self.last_context_tokens = turn.step_usage.input_tokens;
             on_event(AgentEvent::Usage {
                 usage: self.usage,
                 cost_usd: self.cost_usd(),
-                context_tokens: step_usage.input_tokens,
+                context_tokens: turn.step_usage.input_tokens,
                 context_window: self.config.context_window,
                 speed: crate::Speed::measure(
                     sent,
-                    first_output,
+                    turn.first_output,
                     std::time::Instant::now(),
-                    step_usage.output_tokens,
+                    turn.step_usage.output_tokens,
                 ),
             });
 
-            if timed_out || cancelled {
+            if let Some(stop_reason) = turn.interrupted {
                 // Keep whatever text arrived; drop half-received tool calls (they never ran).
-                if !text.trim().is_empty() {
+                if !turn.text.trim().is_empty() {
                     self.messages.push(Message {
                         role: Role::Assistant,
-                        content: vec![ContentBlock::Text { text: text.clone() }],
+                        content: vec![ContentBlock::Text {
+                            text: turn.text.clone(),
+                        }],
                     });
-                    last_text = text;
+                    last_text = turn.text;
                 }
-                break if cancelled {
-                    StopReason::Cancelled
-                } else {
-                    StopReason::LimitReached {
-                        limit: "max_duration_secs".into(),
-                    }
-                };
+                break stop_reason;
             }
 
-            let mut content = Vec::new();
-            // Reasoning goes first, as the model wrote it, and only with something it led to: a turn of nothing
-            // but reasoning is dropped (removing trailing reasoning is always accepted).
-            if !text.trim().is_empty() || !calls.is_empty() {
-                content.append(&mut thinking);
-            }
-            if !text.trim().is_empty() {
-                content.push(ContentBlock::Text { text: text.clone() });
-            }
-            for (id, name, input) in &calls {
-                content.push(ContentBlock::ToolUse {
-                    id: id.clone(),
-                    name: name.clone(),
-                    input: input.clone(),
-                });
-            }
-            if !content.is_empty() {
-                self.messages.push(Message {
-                    role: Role::Assistant,
-                    content,
-                });
-            }
-            last_text = text;
+            last_text = self.record_assistant_turn(&mut turn);
+            let calls = turn.calls;
             // Repeated text goes with the turn's first tool result.
-            let mut text_verdict = if calls.is_empty() {
+            let text_verdict = if calls.is_empty() {
                 Verdict::Ok
             } else {
                 stuck.observe_text(&last_text)
             };
 
-            if calls.is_empty() && last_text.trim().is_empty() {
-                // Local models in particular sometimes stop after thinking, or when their context fills up.
-                let why = match &finish {
-                    Some(FinishReason::MaxTokens) => {
-                        "it hit a token limit (often the server's context window)".to_owned()
-                    }
-                    Some(other) => format!("finish reason: {other:?}"),
-                    None => "the stream ended without a finish reason".to_owned(),
-                };
-                let thought = if reasoning_chars > 0 {
-                    format!(" after {reasoning_chars} characters of reasoning")
-                } else {
-                    String::new()
-                };
-                let message = format!("the model returned no answer{thought} ({why})");
-                if nudged_for_answer {
-                    on_event(AgentEvent::Notice {
-                        message: format!("{message}; giving up"),
-                    });
-                    break StopReason::EndTurn;
-                }
-                nudged_for_answer = true;
-                on_event(AgentEvent::Notice {
-                    message: format!("{message}; asking it to answer"),
-                });
-                self.push_user_text(NO_ANSWER_NUDGE);
-                continue;
-            }
-
             if calls.is_empty() {
-                if finish == Some(FinishReason::MaxTokens) {
-                    on_event(AgentEvent::Notice {
-                        message: format!(
-                            "the answer was cut off at {} output tokens",
-                            self.config.max_output_tokens
-                        ),
-                    });
+                match self
+                    .finish_no_tool_turn(
+                        &last_text,
+                        turn.finish,
+                        turn.reasoning_chars,
+                        &mut nudged_for_answer,
+                        &mut prompt_end_retries,
+                        on_event,
+                        cancel,
+                    )
+                    .await
+                {
+                    TurnControl::Continue => continue,
+                    TurnControl::Stop(reason) => break reason,
                 }
-                if !self.hooks.prompt_end.is_empty() {
-                    if prompt_end_retries >= crate::MAX_PROMPT_END_RETRIES {
-                        on_event(AgentEvent::Notice {
-                            message: format!(
-                                "the prompt_end hooks still fail after {} tries; stopping",
-                                crate::MAX_PROMPT_END_RETRIES
-                            ),
-                        });
-                    } else {
-                        match self.prompt_end_hooks(on_event, cancel).await {
-                            PromptEndOutcome::Done => {}
-                            PromptEndOutcome::Retry(feedback) => {
-                                prompt_end_retries += 1;
-                                self.push_user_text(&feedback);
-                                continue;
-                            }
-                            PromptEndOutcome::Cancelled => break StopReason::Cancelled,
-                        }
-                    }
-                }
-                break StopReason::EndTurn;
             }
 
             let bounds = CallBounds {
@@ -920,176 +800,19 @@ impl Session {
                 timeout: Duration::from_secs(limits.tool_timeout_secs),
                 output_cap: self.result_cap(calls.len(), &limits),
             };
-            let mut results = Vec::with_capacity(calls.len());
-            let mut stop_after = None;
-            for (id, name, input) in calls {
-                let (output, is_error) = if let Some(reason) = &stop_after {
-                    (format!("not run: {reason}"), true)
-                } else if self.tool_calls >= limits.max_tool_calls {
-                    stop_after = Some(StopReason::LimitReached {
-                        limit: "max_tool_calls".into(),
-                    });
-                    (
-                        "not run: the session's max_tool_calls limit was reached".to_owned(),
-                        true,
-                    )
-                } else {
-                    self.tool_calls += 1;
-                    calls_this_prompt += 1;
-                    let event_id = self.scoped_id(&id);
-                    let summary = self.summarize(&name, &input);
-                    let preview = match self.find_tool(&name) {
-                        Some(tool) => tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => None,
-                            p = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                tool.preview(self.workspace.clone(), input.clone()),
-                            ) => p.ok().flatten(),
-                        },
-                        None => None,
-                    };
-                    let (preview, change) = match preview {
-                        Some(p) => (Some(p.diff), p.change),
-                        None => (None, None),
-                    };
-                    on_event(AgentEvent::ToolCall {
-                        id: event_id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                        title: summary.title.clone(),
-                        activity: summary.activity,
-                        locations: self.locations(&summary.paths),
-                        preview: preview.clone(),
-                        change,
-                    });
-                    let needs_lock = self
-                        .find_tool(&name)
-                        .is_some_and(|tool| changes_workspace(tool.kind()));
-                    if needs_lock && self.edit_guard.is_none() {
-                        let lock = self.edit_lock.clone();
-                        self.edit_guard = match lock.clone().try_lock_owned() {
-                            Ok(guard) => Some(guard),
-                            Err(_) => {
-                                on_event(AgentEvent::Notice {
-                                    message:
-                                        "waiting for another chat to finish changing the workspace"
-                                            .into(),
-                                });
-                                // Cancelled while waiting: the call below sees it and stops.
-                                tokio::select! {
-                                    biased;
-                                    () = cancel.cancelled() => None,
-                                    guard = lock.lock_owned() => Some(guard),
-                                }
-                            }
-                        };
-                    }
-                    let subagent = if name == crate::SUBAGENT_TOOL && self.subagents {
-                        let done = self
-                            .run_subagent(&id, &input, deadline, on_event, cancel)
-                            .await;
-                        if cancel.is_cancelled() {
-                            stop_after = Some(StopReason::Cancelled);
-                        }
-                        Some(done)
-                    } else {
-                        None
-                    };
-                    let executed = match subagent {
-                        Some(done) => Some(done),
-                        None => tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => None,
-                            r = self.execute(&event_id, &name, &summary.title, input.clone(), preview, bounds, on_event, cancel) => Some(r),
-                        },
-                    };
-                    let executed = match executed {
-                        Some((output, false))
-                            if !self.hooks.after_edit.is_empty()
-                                && self.find_tool(&name).map(|t| t.kind())
-                                    == Some(ToolKind::Edit) =>
-                        {
-                            let notes = self
-                                .after_edit_hooks(&summary.paths, on_event, cancel)
-                                .await;
-                            Some((output + &notes, false))
-                        }
-                        other => other,
-                    };
-                    // Every result, also a subagent's or an after-edit hook's, goes through the redactor.
-                    let executed = executed
-                        .map(|(output, is_error)| (self.redactor.redact_owned(output), is_error));
-                    // Before anything is appended to the output (a stuck notice), which would hide its exit status.
-                    if let Some((output, false)) = &executed
-                        && self
-                            .find_tool(&name)
-                            .is_some_and(|t| t.kind() != ToolKind::Read)
-                        && (name != "shell" || check_passed(output))
-                    {
-                        self.acted += 1;
-                    }
-                    let Some((mut output, is_error)) = executed else {
-                        stop_after = Some(StopReason::Cancelled);
-                        let output = "cancelled by the user".to_owned();
-                        on_event(AgentEvent::ToolResult {
-                            id: event_id,
-                            name: name.clone(),
-                            is_error: true,
-                            output: output.clone(),
-                        });
-                        results.push(ContentBlock::ToolResult {
-                            tool_use_id: id,
-                            content: output,
-                            is_error: true,
-                        });
-                        continue;
-                    };
-                    let verdict = stuck
-                        .observe(&name, &input)
-                        .or(stuck.observe_result(is_error, &output))
-                        .or(std::mem::replace(&mut text_verdict, Verdict::Ok));
-                    match verdict {
-                        Verdict::Ok => {}
-                        Verdict::Nudge(message) => {
-                            on_event(AgentEvent::Notice {
-                                message: message.clone(),
-                            });
-                            output.push_str(&format!(
-                                "\n\n[agent-smith: {message}. Doing it again will not change the result. Try a \
-                                 different approach, or answer with what you have.]"
-                            ));
-                        }
-                        Verdict::GiveUp(detail) => {
-                            stop_after = Some(StopReason::Stuck { detail });
-                        }
-                    }
-                    on_event(AgentEvent::ToolResult {
-                        id: event_id,
-                        name: name.clone(),
-                        is_error,
-                        output: smith_config::truncate_chars(&output, EVENT_OUTPUT_CHARS),
-                    });
-                    if name == smith_tools::TODO_TOOL
-                        && !is_error
-                        && let Ok(items) = smith_tools::parse_todos(&input)
-                    {
-                        on_event(AgentEvent::Todos { items });
-                    }
-                    (output, is_error)
-                };
-                results.push(ContentBlock::ToolResult {
-                    tool_use_id: id,
-                    content: output,
-                    is_error,
-                });
-            }
-            // Every tool call gets a result, even when stopping, so the history stays valid for the next prompt.
-            self.messages.push(Message {
-                role: Role::User,
-                content: results,
-            });
-            if let Some(stop) = stop_after {
+            if let Some(stop) = self
+                .dispatch_tool_calls(
+                    calls,
+                    &limits,
+                    bounds,
+                    &mut stuck,
+                    text_verdict,
+                    &mut calls_this_prompt,
+                    on_event,
+                    cancel,
+                )
+                .await
+            {
                 break 'run stop;
             }
             if Instant::now() >= deadline {
@@ -1112,6 +835,412 @@ impl Session {
             cost_usd: self.cost_usd(),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
+    }
+
+    async fn stream_turn(
+        &self,
+        request: ChatRequest,
+        deadline: Instant,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<TurnStream, (smith_providers::ProviderError, Usage)> {
+        let mut first_output = None;
+        let mut stream = self.provider.stream(request);
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        let mut step_usage = Usage::default();
+        let mut finish = None;
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let mut reasoning_chars = 0usize;
+        let mut thinking = Vec::new();
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                next = tokio::time::timeout_at(deadline, stream.next()) => next,
+            };
+            match next {
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => return Err((e, step_usage)),
+                Ok(Some(Ok(event))) => {
+                    if first_output.is_none()
+                        && matches!(
+                            event,
+                            StreamEvent::TextDelta(_)
+                                | StreamEvent::ReasoningDelta(_)
+                                | StreamEvent::ToolCall { .. }
+                        )
+                    {
+                        first_output = Some(std::time::Instant::now());
+                    }
+                    match event {
+                        StreamEvent::TextDelta(delta) => {
+                            text.push_str(&delta);
+                            on_event(AgentEvent::TextDelta { text: delta });
+                        }
+                        StreamEvent::ReasoningDelta(delta) => {
+                            reasoning_chars += delta.chars().count();
+                            on_event(AgentEvent::ReasoningDelta { text: delta });
+                        }
+                        StreamEvent::ToolCall { id, name, input } => calls.push((id, name, input)),
+                        StreamEvent::Thinking(block) => thinking.push(block),
+                        StreamEvent::Usage(u) => step_usage.add(u),
+                        StreamEvent::Finish(reason) => finish = Some(reason),
+                    }
+                }
+            }
+        }
+        let interrupted = if cancelled {
+            Some(StopReason::Cancelled)
+        } else if timed_out {
+            Some(StopReason::LimitReached {
+                limit: "max_duration_secs".into(),
+            })
+        } else {
+            None
+        };
+        Ok(TurnStream {
+            text,
+            calls,
+            thinking,
+            step_usage,
+            finish,
+            reasoning_chars,
+            first_output,
+            interrupted,
+        })
+    }
+
+    fn record_assistant_turn(&mut self, turn: &mut TurnStream) -> String {
+        let mut content = Vec::new();
+        // Reasoning goes first, as the model wrote it, and only with something it led to: a turn of nothing
+        // but reasoning is dropped (removing trailing reasoning is always accepted).
+        if !turn.text.trim().is_empty() || !turn.calls.is_empty() {
+            content.append(&mut turn.thinking);
+        }
+        if !turn.text.trim().is_empty() {
+            content.push(ContentBlock::Text {
+                text: turn.text.clone(),
+            });
+        }
+        for (id, name, input) in &turn.calls {
+            content.push(ContentBlock::ToolUse {
+                id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+            });
+        }
+        if !content.is_empty() {
+            self.messages.push(Message {
+                role: Role::Assistant,
+                content,
+            });
+        }
+        std::mem::take(&mut turn.text)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "handles empty-answer nudge and prompt_end hooks with explicit loop counters"
+    )]
+    async fn finish_no_tool_turn(
+        &mut self,
+        last_text: &str,
+        finish: Option<FinishReason>,
+        reasoning_chars: usize,
+        nudged_for_answer: &mut bool,
+        prompt_end_retries: &mut u32,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> TurnControl {
+        if last_text.trim().is_empty() {
+            // Local models in particular sometimes stop after thinking, or when their context fills up.
+            let why = match &finish {
+                Some(FinishReason::MaxTokens) => {
+                    "it hit a token limit (often the server's context window)".to_owned()
+                }
+                Some(other) => format!("finish reason: {other:?}"),
+                None => "the stream ended without a finish reason".to_owned(),
+            };
+            let thought = if reasoning_chars > 0 {
+                format!(" after {reasoning_chars} characters of reasoning")
+            } else {
+                String::new()
+            };
+            let message = format!("the model returned no answer{thought} ({why})");
+            if *nudged_for_answer {
+                on_event(AgentEvent::Notice {
+                    message: format!("{message}; giving up"),
+                });
+                return TurnControl::Stop(StopReason::EndTurn);
+            }
+            *nudged_for_answer = true;
+            on_event(AgentEvent::Notice {
+                message: format!("{message}; asking it to answer"),
+            });
+            self.push_user_text(NO_ANSWER_NUDGE);
+            return TurnControl::Continue;
+        }
+
+        if finish == Some(FinishReason::MaxTokens) {
+            on_event(AgentEvent::Notice {
+                message: format!(
+                    "the answer was cut off at {} output tokens",
+                    self.config.max_output_tokens
+                ),
+            });
+        }
+        if !self.hooks.prompt_end.is_empty() {
+            if *prompt_end_retries >= crate::MAX_PROMPT_END_RETRIES {
+                on_event(AgentEvent::Notice {
+                    message: format!(
+                        "the prompt_end hooks still fail after {} tries; stopping",
+                        crate::MAX_PROMPT_END_RETRIES
+                    ),
+                });
+            } else {
+                match self.prompt_end_hooks(on_event, cancel).await {
+                    PromptEndOutcome::Done => {}
+                    PromptEndOutcome::Retry(feedback) => {
+                        *prompt_end_retries += 1;
+                        self.push_user_text(&feedback);
+                        return TurnControl::Continue;
+                    }
+                    PromptEndOutcome::Cancelled => {
+                        return TurnControl::Stop(StopReason::Cancelled);
+                    }
+                }
+            }
+        }
+        TurnControl::Stop(StopReason::EndTurn)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches a turn's tool calls while preserving sequential execution and rollback invariants"
+    )]
+    async fn dispatch_tool_calls(
+        &mut self,
+        calls: Vec<(String, String, Value)>,
+        limits: &Limits,
+        bounds: CallBounds,
+        stuck: &mut StuckDetector,
+        mut text_verdict: Verdict,
+        calls_this_prompt: &mut u64,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Option<StopReason> {
+        let mut results = Vec::with_capacity(calls.len());
+        let mut stop_after = None;
+        for (id, name, input) in calls {
+            let (output, is_error) = if let Some(reason) = &stop_after {
+                (format!("not run: {reason}"), true)
+            } else if self.tool_calls >= limits.max_tool_calls {
+                stop_after = Some(StopReason::LimitReached {
+                    limit: "max_tool_calls".into(),
+                });
+                (
+                    "not run: the session's max_tool_calls limit was reached".to_owned(),
+                    true,
+                )
+            } else {
+                self.tool_calls += 1;
+                *calls_this_prompt += 1;
+                self.run_single_tool_call(
+                    &id,
+                    &name,
+                    input,
+                    bounds,
+                    stuck,
+                    &mut text_verdict,
+                    &mut stop_after,
+                    on_event,
+                    cancel,
+                )
+                .await
+            };
+            results.push(ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: output,
+                is_error,
+            });
+        }
+        // Every tool call gets a result, even when stopping, so the history stays valid for the next prompt.
+        self.messages.push(Message {
+            role: Role::User,
+            content: results,
+        });
+        stop_after
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "runs a single tool call with preview, lock, hooks, redaction, and stuck tracking"
+    )]
+    async fn run_single_tool_call(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: Value,
+        bounds: CallBounds,
+        stuck: &mut StuckDetector,
+        text_verdict: &mut Verdict,
+        stop_after: &mut Option<StopReason>,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> (String, bool) {
+        let event_id = self.scoped_id(id);
+        let summary = self.summarize(name, &input);
+        let preview = match self.find_tool(name) {
+            Some(tool) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                p = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tool.preview(self.workspace.clone(), input.clone()),
+                ) => p.ok().flatten(),
+            },
+            None => None,
+        };
+        let (preview, change) = match preview {
+            Some(p) => (Some(p.diff), p.change),
+            None => (None, None),
+        };
+        on_event(AgentEvent::ToolCall {
+            id: event_id.clone(),
+            name: name.to_owned(),
+            input: input.clone(),
+            title: summary.title.clone(),
+            activity: summary.activity,
+            locations: self.locations(&summary.paths),
+            preview: preview.clone(),
+            change,
+        });
+        let needs_lock = self
+            .find_tool(name)
+            .is_some_and(|tool| changes_workspace(tool.kind()));
+        if needs_lock && self.edit_guard.is_none() {
+            let lock = self.edit_lock.clone();
+            self.edit_guard = match lock.clone().try_lock_owned() {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    on_event(AgentEvent::Notice {
+                        message: "waiting for another chat to finish changing the workspace".into(),
+                    });
+                    // Cancelled while waiting: the call below sees it and stops.
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => None,
+                        guard = lock.lock_owned() => Some(guard),
+                    }
+                }
+            };
+        }
+        let subagent = if name == crate::SUBAGENT_TOOL && self.subagents {
+            let done = self
+                .run_subagent(id, &input, bounds.deadline, on_event, cancel)
+                .await;
+            if cancel.is_cancelled() {
+                *stop_after = Some(StopReason::Cancelled);
+            }
+            Some(done)
+        } else {
+            None
+        };
+        let executed = match subagent {
+            Some(done) => Some(done),
+            None => tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                r = self.execute(
+                    ToolCall {
+                        id: &event_id,
+                        name,
+                        title: &summary.title,
+                        input: input.clone(),
+                        preview,
+                    },
+                    bounds,
+                    on_event,
+                    cancel,
+                ) => Some(r),
+            },
+        };
+        let executed = match executed {
+            Some((output, false))
+                if !self.hooks.after_edit.is_empty()
+                    && self.find_tool(name).map(|t| t.kind()) == Some(ToolKind::Edit) =>
+            {
+                let notes = self
+                    .after_edit_hooks(&summary.paths, on_event, cancel)
+                    .await;
+                Some((output + &notes, false))
+            }
+            other => other,
+        };
+        // Every result, also a subagent's or an after-edit hook's, goes through the redactor.
+        let executed =
+            executed.map(|(output, is_error)| (self.redactor.redact_owned(output), is_error));
+        // Before anything is appended to the output (a stuck notice), which would hide its exit status.
+        if let Some((output, false)) = &executed
+            && self
+                .find_tool(name)
+                .is_some_and(|t| t.kind() != ToolKind::Read)
+            && (name != "shell" || check_passed(output))
+        {
+            self.acted += 1;
+        }
+        let Some((mut output, is_error)) = executed else {
+            *stop_after = Some(StopReason::Cancelled);
+            let output = "cancelled by the user".to_owned();
+            on_event(AgentEvent::ToolResult {
+                id: event_id,
+                name: name.to_owned(),
+                is_error: true,
+                output: output.clone(),
+            });
+            return (output, true);
+        };
+        let verdict = stuck
+            .observe(name, &input)
+            .or(stuck.observe_result(is_error, &output))
+            .or(std::mem::replace(text_verdict, Verdict::Ok));
+        match verdict {
+            Verdict::Ok => {}
+            Verdict::Nudge(message) => {
+                on_event(AgentEvent::Notice {
+                    message: message.clone(),
+                });
+                output.push_str(&format!(
+                    "\n\n[agent-smith: {message}. Doing it again will not change the result. Try a \
+                     different approach, or answer with what you have.]"
+                ));
+            }
+            Verdict::GiveUp(detail) => {
+                *stop_after = Some(StopReason::Stuck { detail });
+            }
+        }
+        on_event(AgentEvent::ToolResult {
+            id: event_id,
+            name: name.to_owned(),
+            is_error,
+            output: smith_config::truncate_chars(&output, EVENT_OUTPUT_CHARS),
+        });
+        if name == smith_tools::TODO_TOOL
+            && !is_error
+            && let Ok(items) = smith_tools::parse_todos(&input)
+        {
+            on_event(AgentEvent::Todos { items });
+        }
+        (output, is_error)
     }
 
     /// Adds text to the conversation as the user, merging into a trailing user message (tool results) so roles
@@ -1187,18 +1316,20 @@ impl Session {
     }
 
     /// Runs one tool call through policy, approval, before-command hooks, timeout and output truncation.
-    #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
-        id: &str,
-        name: &str,
-        title: &str,
-        input: Value,
-        preview: Option<String>,
+        call: ToolCall<'_>,
         bounds: CallBounds,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> (String, bool) {
+        let ToolCall {
+            id,
+            name,
+            title,
+            input,
+            preview,
+        } = call;
         if self.deferred.iter().any(|t| t.name() == name)
             && !crate::tool_search::is_loaded(&self.loaded, name)
         {
@@ -1352,6 +1483,30 @@ impl Session {
         }
         (output, is_error)
     }
+}
+
+struct TurnStream {
+    text: String,
+    calls: Vec<(String, String, Value)>,
+    thinking: Vec<ContentBlock>,
+    step_usage: Usage,
+    finish: Option<FinishReason>,
+    reasoning_chars: usize,
+    first_output: Option<std::time::Instant>,
+    interrupted: Option<StopReason>,
+}
+
+enum TurnControl {
+    Continue,
+    Stop(StopReason),
+}
+
+struct ToolCall<'a> {
+    id: &'a str,
+    name: &'a str,
+    title: &'a str,
+    input: Value,
+    preview: Option<String>,
 }
 
 /// How long one tool call may run and how much of its output is kept.
