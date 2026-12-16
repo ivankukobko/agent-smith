@@ -6,7 +6,6 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cap_std::fs::Dir;
 use smith_policy::PathGuard;
@@ -488,9 +487,7 @@ impl Workspace {
             self.dir.create_dir_all(parent).map_err(io_err)?;
         }
         let name = resolved.file_name().unwrap_or_default().to_string_lossy();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let nanos = smith_config::now_nanos();
         let tmp = parent.join(format!(
             ".{name}.smith-{}-{}-{nanos:x}.tmp",
             std::process::id(),

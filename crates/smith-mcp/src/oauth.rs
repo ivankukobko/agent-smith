@@ -18,7 +18,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -665,7 +665,7 @@ async fn token_request(
             .map(str::to_owned),
         expires_at: value["expires_in"]
             .as_u64()
-            .map(|secs| now().saturating_add(secs)),
+            .map(|secs| smith_config::now_secs().saturating_add(secs)),
     })
 }
 
@@ -784,13 +784,6 @@ fn random_token(bytes: usize) -> Result<String, McpError> {
     Ok(URL_SAFE_NO_PAD.encode(buf))
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
-}
-
 /// Tokens from a sign-in, refreshed when needed.
 #[derive(Debug)]
 pub struct OAuthTokens {
@@ -828,7 +821,7 @@ impl TokenSource for OAuthTokens {
                 .ok_or_else(|| self.hint("not signed in"))?;
             let fresh = credentials
                 .expires_at
-                .is_none_or(|at| at > now().saturating_add(EXPIRY_MARGIN_SECS));
+                .is_none_or(|at| at > smith_config::now_secs().saturating_add(EXPIRY_MARGIN_SECS));
             if fresh && !refresh {
                 return Ok(credentials.access_token);
             }

@@ -10,7 +10,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -227,7 +226,7 @@ impl Recorder {
             version: 1,
             root: self.root.clone(),
             label: self.label.clone(),
-            created_unix: unix_now(),
+            created_unix: smith_config::now_secs(),
             undone: false,
             files: Vec::new(),
         });
@@ -307,18 +306,10 @@ fn write_manifest(dir: &Path, manifest: &Manifest) -> io::Result<()> {
 /// Sortable and unique across processes: milliseconds, zero-padded process id and counter.
 fn new_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
+    let millis = smith_config::now_millis();
     format!(
         "{millis:015}-{:010}-{:06}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }

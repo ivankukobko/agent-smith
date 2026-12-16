@@ -11,7 +11,6 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,9 +72,7 @@ impl AuditLog {
     /// The log of the workspace at `root` (canonical) under `state_dir`, for a new session.
     pub fn new(state_dir: &Path, root: &Path) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let started = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
+        let started = smith_config::now_millis();
         Self {
             path: Self::path_for(state_dir, root),
             session: format!(
@@ -119,7 +116,7 @@ impl AuditLog {
             other => other,
         };
         let entry = AuditEntry {
-            ts_unix_ms: now_ms(),
+            ts_unix_ms: smith_config::now_millis_u64(),
             session: self.session.clone(),
             call: call.to_owned(),
             tool: tool.to_owned(),
@@ -227,12 +224,6 @@ fn redact(value: Value) -> Value {
         ),
         other => other,
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ mod load;
 mod model;
 mod secret;
 mod trust;
+mod util;
 
 pub use known::{KnownModel, LongContextPrice, known_model};
 pub use load::{
@@ -29,6 +30,7 @@ pub use model::{
 };
 pub use secret::{Secret, SecretError, SecretRef, expand_secrets};
 pub use trust::{TRUST_FILE, TrustStore, TrustedWorkspace, sha256_hex};
+pub use util::{now_millis, now_millis_u64, now_nanos, now_secs};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

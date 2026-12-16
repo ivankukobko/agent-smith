@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 similar.workspace = true
+smith-config.workspace = true
 smith-policy.workspace = true
 smith-sandbox.workspace = true
 thiserror.workspace = true
@@ -35,7 +36,6 @@ url.workspace = true
 rustix = { workspace = true }
 
 [dev-dependencies]
-smith-config.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
