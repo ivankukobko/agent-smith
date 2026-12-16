@@ -529,242 +529,288 @@ fn is_other_user_tilde(s: &str) -> bool {
     !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\')
 }
 
-fn lex_posix(line: &str, opaque: &mut Option<String>) -> Vec<Tok> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut toks = Vec::new();
-    let mut cur: Option<Word> = None;
-    let mut i = 0;
-    let flush = |cur: &mut Option<Word>, toks: &mut Vec<Tok>| {
-        if let Some(w) = cur.take() {
-            toks.push(Tok::Word(w));
+struct PosixLexer<'a> {
+    chars: Vec<char>,
+    i: usize,
+    toks: Vec<Tok>,
+    cur: Option<Word>,
+    opaque: &'a mut Option<String>,
+}
+
+impl<'a> PosixLexer<'a> {
+    fn new(line: &str, opaque: &'a mut Option<String>) -> Self {
+        Self {
+            chars: line.chars().collect(),
+            i: 0,
+            toks: Vec::new(),
+            cur: None,
+            opaque,
         }
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        match c {
-            ' ' | '\t' | '\r' => {
-                flush(&mut cur, &mut toks);
-                i += 1;
-            }
-            '\n' => {
-                flush(&mut cur, &mut toks);
-                toks.push(Tok::Sep(SepKind::Sequential));
-                i += 1;
-            }
-            '#' if cur.is_none() => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
+    }
+
+    fn flush(&mut self) {
+        if let Some(w) = self.cur.take() {
+            self.toks.push(Tok::Word(w));
+        }
+    }
+
+    fn lex(mut self) -> Vec<Tok> {
+        while self.i < self.chars.len() {
+            let c = self.chars[self.i];
+            let next = self.chars.get(self.i + 1).copied();
+            match c {
+                ' ' | '\t' | '\r' => {
+                    self.flush();
+                    self.i += 1;
                 }
-            }
-            '\\' => {
-                match next {
-                    Some('\n') => continuation(&chars, i, opaque),
-                    Some(n) => {
-                        let w = cur.get_or_insert_with(Word::default);
-                        w.quote();
-                        w.text.push(n);
+                '\n' => {
+                    self.flush();
+                    self.toks.push(Tok::Sep(SepKind::Sequential));
+                    self.i += 1;
+                }
+                '#' if self.cur.is_none() => {
+                    while self.i < self.chars.len() && self.chars[self.i] != '\n' {
+                        self.i += 1;
                     }
-                    None => {}
                 }
-                i += 2;
+                '\\' => self.lex_escape(next),
+                '\'' => self.lex_single_quote(),
+                '"' => self.lex_double_quote(),
+                '$' if next == Some('\'') => self.lex_ansi_c_quote(),
+                '$' if next == Some('"') => {
+                    set(self.opaque, "it uses localized quoting");
+                    let w = self.cur.get_or_insert_with(Word::default);
+                    w.dynamic = true;
+                    w.text.push('$');
+                    self.i += 1;
+                }
+                '$' => {
+                    let w = self.cur.get_or_insert_with(Word::default);
+                    dollar(&self.chars, self.i, w, self.opaque);
+                    self.i += 1;
+                }
+                '`' => {
+                    set(self.opaque, "it uses command substitution");
+                    self.cur.get_or_insert_with(Word::default).text.push('`');
+                    self.i += 1;
+                }
+                '(' | ')' => {
+                    set(self.opaque, "it uses a subshell or process substitution");
+                    self.flush();
+                    self.i += 1;
+                }
+                ';' => {
+                    self.flush();
+                    if next == Some(';') {
+                        set(self.opaque, "it uses shell syntax (;;)");
+                    }
+                    self.toks.push(Tok::Sep(SepKind::Sequential));
+                    self.i += 1;
+                }
+                '|' => {
+                    self.flush();
+                    let (sep, step) = match next {
+                        Some('|') => (SepKind::BranchOrBg, 2),
+                        Some('&') => (SepKind::Pipeline, 2),
+                        _ => (SepKind::Pipeline, 1),
+                    };
+                    self.toks.push(Tok::Sep(sep));
+                    self.i += step;
+                }
+                '&' => self.lex_amp(next),
+                '<' | '>' => self.lex_redirect(),
+                '*' | '?' | '[' => {
+                    let w = self.cur.get_or_insert_with(Word::default);
+                    w.glob = true;
+                    w.text.push(c);
+                    self.i += 1;
+                }
+                '{' => self.lex_brace_open(),
+                '}' => self.lex_brace_close(),
+                _ => {
+                    self.cur.get_or_insert_with(Word::default).text.push(c);
+                    self.i += 1;
+                }
             }
-            '\'' => {
-                let w = cur.get_or_insert_with(Word::default);
+        }
+        self.flush();
+        self.toks
+    }
+
+    fn lex_escape(&mut self, next: Option<char>) {
+        match next {
+            Some('\n') => continuation(&self.chars, self.i, self.opaque),
+            Some(n) => {
+                let w = self.cur.get_or_insert_with(Word::default);
                 w.quote();
-                let Some(end) = chars[i + 1..].iter().position(|&c| c == '\'') else {
-                    set(opaque, "it has an unterminated quote");
+                w.text.push(n);
+            }
+            None => {}
+        }
+        self.i += 2;
+    }
+
+    fn lex_single_quote(&mut self) {
+        let w = self.cur.get_or_insert_with(Word::default);
+        w.quote();
+        let Some(end) = self.chars[self.i + 1..].iter().position(|&c| c == '\'') else {
+            set(self.opaque, "it has an unterminated quote");
+            self.i = self.chars.len();
+            return;
+        };
+        w.text.extend(&self.chars[self.i + 1..self.i + 1 + end]);
+        self.i += end + 2;
+    }
+
+    fn lex_double_quote(&mut self) {
+        let w = self.cur.get_or_insert_with(Word::default);
+        w.quote();
+        self.i += 1;
+        let mut closed = false;
+        while self.i < self.chars.len() {
+            match self.chars[self.i] {
+                '"' => {
+                    closed = true;
+                    self.i += 1;
                     break;
-                };
-                w.text.extend(&chars[i + 1..i + 1 + end]);
-                i += end + 2;
-            }
-            '"' => {
-                let w = cur.get_or_insert_with(Word::default);
-                w.quote();
-                i += 1;
-                let mut closed = false;
-                while i < chars.len() {
-                    match chars[i] {
-                        '"' => {
-                            closed = true;
-                            i += 1;
-                            break;
-                        }
-                        '\\' if matches!(chars.get(i + 1), Some('$' | '`' | '"' | '\\' | '\n')) => {
-                            if chars[i + 1] == '\n' {
-                                continuation(&chars, i, opaque);
-                            } else {
-                                w.text.push(chars[i + 1]);
-                            }
-                            i += 2;
-                        }
-                        '$' => {
-                            dollar(&chars, i, w, opaque);
-                            i += 1;
-                        }
-                        '`' => {
-                            set(opaque, "it uses command substitution");
-                            w.text.push('`');
-                            i += 1;
-                        }
-                        ch => {
-                            w.text.push(ch);
-                            i += 1;
-                        }
+                }
+                '\\' if matches!(
+                    self.chars.get(self.i + 1),
+                    Some('$' | '`' | '"' | '\\' | '\n')
+                ) =>
+                {
+                    if self.chars[self.i + 1] == '\n' {
+                        continuation(&self.chars, self.i, self.opaque);
+                    } else {
+                        w.text.push(self.chars[self.i + 1]);
                     }
+                    self.i += 2;
                 }
-                if !closed {
-                    set(opaque, "it has an unterminated quote");
+                '$' => {
+                    dollar(&self.chars, self.i, w, self.opaque);
+                    self.i += 1;
                 }
-            }
-            '$' if next == Some('\'') => {
-                // Bash ANSI-C quoting ($'...') interprets backslash escapes including \',
-                // so scan it explicitly and mark the line opaque to avoid parser/shell desync.
-                set(opaque, "it uses ANSI-C quoting");
-                let w = cur.get_or_insert_with(Word::default);
-                w.quote();
-                w.dynamic = true;
-                i += 2;
-                let mut closed = false;
-                while i < chars.len() {
-                    match chars[i] {
-                        '\\' if i + 1 < chars.len() => {
-                            w.text.push('\\');
-                            w.text.push(chars[i + 1]);
-                            i += 2;
-                        }
-                        '\'' => {
-                            closed = true;
-                            i += 1;
-                            break;
-                        }
-                        ch => {
-                            w.text.push(ch);
-                            i += 1;
-                        }
-                    }
+                '`' => {
+                    set(self.opaque, "it uses command substitution");
+                    w.text.push('`');
+                    self.i += 1;
                 }
-                if !closed {
-                    set(opaque, "it has an unterminated quote");
+                ch => {
+                    w.text.push(ch);
+                    self.i += 1;
                 }
             }
-            '$' if next == Some('"') => {
-                set(opaque, "it uses localized quoting");
-                let w = cur.get_or_insert_with(Word::default);
-                w.dynamic = true;
-                w.text.push('$');
-                i += 1;
-            }
-            '$' => {
-                let w = cur.get_or_insert_with(Word::default);
-                dollar(&chars, i, w, opaque);
-                i += 1;
-            }
-            '`' => {
-                set(opaque, "it uses command substitution");
-                cur.get_or_insert_with(Word::default).text.push('`');
-                i += 1;
-            }
-            '(' | ')' => {
-                set(opaque, "it uses a subshell or process substitution");
-                flush(&mut cur, &mut toks);
-                i += 1;
-            }
-            ';' => {
-                flush(&mut cur, &mut toks);
-                if next == Some(';') {
-                    set(opaque, "it uses shell syntax (;;)");
+        }
+        if !closed {
+            set(self.opaque, "it has an unterminated quote");
+        }
+    }
+
+    fn lex_ansi_c_quote(&mut self) {
+        // Bash ANSI-C quoting ($'...') interprets backslash escapes including \',
+        // so scan it explicitly and mark the line opaque to avoid parser/shell desync.
+        set(self.opaque, "it uses ANSI-C quoting");
+        let w = self.cur.get_or_insert_with(Word::default);
+        w.quote();
+        w.dynamic = true;
+        self.i += 2;
+        let mut closed = false;
+        while self.i < self.chars.len() {
+            match self.chars[self.i] {
+                '\\' if self.i + 1 < self.chars.len() => {
+                    w.text.push('\\');
+                    w.text.push(self.chars[self.i + 1]);
+                    self.i += 2;
                 }
-                toks.push(Tok::Sep(SepKind::Sequential));
-                i += 1;
-            }
-            '|' => {
-                flush(&mut cur, &mut toks);
-                let (sep, step) = match next {
-                    Some('|') => (SepKind::BranchOrBg, 2),
-                    Some('&') => (SepKind::Pipeline, 2),
-                    _ => (SepKind::Pipeline, 1),
-                };
-                toks.push(Tok::Sep(sep));
-                i += step;
-            }
-            '&' => {
-                flush(&mut cur, &mut toks);
-                match (next, chars.get(i + 2)) {
-                    (Some('&'), _) => {
-                        toks.push(Tok::Sep(SepKind::Sequential));
-                        i += 2;
-                    }
-                    (Some('>'), Some('>')) => {
-                        toks.push(Tok::Redirect("&>>"));
-                        i += 3;
-                    }
-                    (Some('>'), _) => {
-                        toks.push(Tok::Redirect("&>"));
-                        i += 2;
-                    }
-                    _ => {
-                        toks.push(Tok::Sep(SepKind::BranchOrBg));
-                        i += 1;
-                    }
+                '\'' => {
+                    closed = true;
+                    self.i += 1;
+                    break;
+                }
+                ch => {
+                    w.text.push(ch);
+                    self.i += 1;
                 }
             }
-            '<' | '>' => {
-                // A word of digits right before the operator is a file descriptor (`2>`), not an argument.
-                if cur.as_ref().is_some_and(|w| {
-                    !w.quoted && !w.text.is_empty() && w.text.chars().all(|c| c.is_ascii_digit())
-                }) {
-                    cur = None;
-                }
-                flush(&mut cur, &mut toks);
-                let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
-                let op = [
-                    "<<<", "<<-", "&>>", ">>", ">|", ">&", "<&", "<<", "<>", "<", ">",
-                ]
-                .into_iter()
-                .find(|op| rest.starts_with(op))
-                .unwrap_or(">");
-                toks.push(Tok::Redirect(op));
-                i += op.len();
+        }
+        if !closed {
+            set(self.opaque, "it has an unterminated quote");
+        }
+    }
+
+    fn lex_amp(&mut self, next: Option<char>) {
+        self.flush();
+        match (next, self.chars.get(self.i + 2)) {
+            (Some('&'), _) => {
+                self.toks.push(Tok::Sep(SepKind::Sequential));
+                self.i += 2;
             }
-            '*' | '?' | '[' => {
-                let w = cur.get_or_insert_with(Word::default);
-                w.glob = true;
-                w.text.push(c);
-                i += 1;
+            (Some('>'), Some('>')) => {
+                self.toks.push(Tok::Redirect("&>>"));
+                self.i += 3;
             }
-            '{' => {
-                let w = cur.get_or_insert_with(Word::default);
-                // `${` starts a parameter expansion (`dollar` already looked at it), unless the `$` was escaped.
-                let parameter = i > 0 && chars[i - 1] == '$' && (i < 2 || chars[i - 2] != '\\');
-                if !parameter {
-                    w.brace = Some(w.text.len());
-                }
-                w.text.push(c);
-                i += 1;
-            }
-            '}' => {
-                let w = cur.get_or_insert_with(Word::default);
-                // `{a,b}` and `{1..3}` become several words, so the argv seen here isn't what runs
-                // (`{rm,-rf}`, `git {push,origin}`); `{}` and `{x}` stay as they are.
-                if let Some(start) = w.brace.take() {
-                    let inner = &w.text[start + 1..];
-                    if inner.contains(',') || inner.contains("..") {
-                        set(opaque, "it uses brace expansion");
-                    }
-                }
-                w.text.push(c);
-                i += 1;
+            (Some('>'), _) => {
+                self.toks.push(Tok::Redirect("&>"));
+                self.i += 2;
             }
             _ => {
-                cur.get_or_insert_with(Word::default).text.push(c);
-                i += 1;
+                self.toks.push(Tok::Sep(SepKind::BranchOrBg));
+                self.i += 1;
             }
         }
     }
-    flush(&mut cur, &mut toks);
-    toks
+
+    fn lex_redirect(&mut self) {
+        // A word of digits right before the operator is a file descriptor (`2>`), not an argument.
+        if self.cur.as_ref().is_some_and(|w| {
+            !w.quoted && !w.text.is_empty() && w.text.chars().all(|c| c.is_ascii_digit())
+        }) {
+            self.cur = None;
+        }
+        self.flush();
+        let rest: String = self.chars[self.i..self.chars.len().min(self.i + 3)]
+            .iter()
+            .collect();
+        let op = [
+            "<<<", "<<-", "&>>", ">>", ">|", ">&", "<&", "<<", "<>", "<", ">",
+        ]
+        .into_iter()
+        .find(|op| rest.starts_with(op))
+        .unwrap_or(">");
+        self.toks.push(Tok::Redirect(op));
+        self.i += op.len();
+    }
+
+    fn lex_brace_open(&mut self) {
+        let w = self.cur.get_or_insert_with(Word::default);
+        // `${` starts a parameter expansion (`dollar` already looked at it), unless the `$` was escaped.
+        let parameter = self.i > 0
+            && self.chars[self.i - 1] == '$'
+            && (self.i < 2 || self.chars[self.i - 2] != '\\');
+        if !parameter {
+            w.brace = Some(w.text.len());
+        }
+        w.text.push('{');
+        self.i += 1;
+    }
+
+    fn lex_brace_close(&mut self) {
+        let w = self.cur.get_or_insert_with(Word::default);
+        // `{a,b}` and `{1..3}` become several words, so the argv seen here isn't what runs
+        // (`{rm,-rf}`, `git {push,origin}`); `{}` and `{x}` stay as they are.
+        if let Some(start) = w.brace.take() {
+            let inner = &w.text[start + 1..];
+            if inner.contains(',') || inner.contains("..") {
+                set(self.opaque, "it uses brace expansion");
+            }
+        }
+        w.text.push('}');
+        self.i += 1;
+    }
+}
+
+fn lex_posix(line: &str, opaque: &mut Option<String>) -> Vec<Tok> {
+    PosixLexer::new(line, opaque).lex()
 }
 
 /// Conservative lexer for Windows `cmd.exe /S /C`. Preserves backslashes as path characters and marks
@@ -1194,5 +1240,24 @@ mod tests {
                 Some(PathBuf::from("/h")),
             ]
         );
+    }
+
+    #[test]
+    fn lex_posix_covers_every_lexer_state() {
+        assert_eq!(argvs("echo trailing\\"), vec![vec!["echo", "trailing"]]);
+        assert_eq!(
+            argvs(r#"echo "a\$b\"\\" "$HOME" "x""#),
+            vec![vec!["echo", "a$b\"\\", "$HOME", "x"]]
+        );
+        assert!(opaque(r#"echo "unterminated"#).contains("unterminated"));
+        assert!(opaque(r#"echo "cmd `id`""#).contains("command substitution"));
+        assert!(opaque(r#"echo $"localized""#).contains("localized"));
+        assert!(opaque(r#"echo $'unterminated"#).contains("ANSI-C"));
+        assert!(opaque("echo a;; echo b").contains(";;"));
+
+        let append_both = parse_command_line("make &>> log.txt", None);
+        assert_eq!(append_both.opaque, None);
+        assert_eq!(append_both.commands[0].argv, vec!["make"]);
+        assert_eq!(append_both.writes, vec![PathBuf::from("log.txt")]);
     }
 }
