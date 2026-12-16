@@ -598,254 +598,32 @@ where
         }
         let toast_expiry = chats[active].app.next_toast_expiry();
         let control = tokio::select! {
-            event = input.next(), if input_open => match event {
-                Some(Ok(Event::Key(key))) => {
-                    // On narrow windows where the panel floats as a drawer, Esc closes the drawer first.
-                    let size = terminal.size().map_err(io::Error::other)?;
-                    let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-                    let drawer_open = ui::panel_area(screen, &panel).is_some_and(|(_, is_drawer)| is_drawer);
-                    let app_ref = &chats[active].app;
-                    let has_modal = app_ref.viewer.is_some()
-                        || app_ref.pending.is_some()
-                        || app_ref.picker.is_some();
-                    if drawer_open
-                        && !has_modal
-                        && key.kind != crossterm::event::KeyEventKind::Release
-                        && key.code == crossterm::event::KeyCode::Esc
-                    {
-                        panel.shown = false;
-                        Control::Stay
-                    } else {
-                        let mut action = chats[active].app.handle_key(key);
-                        // Persist submitted prompts and shell commands to disk in the background.
-                        if let Some(path) = &history_path {
-                            let to_save = match &action {
-                                app::Action::Submit(p) => Some(p.clone()),
-                                app::Action::Shell(cmd) => Some(format!("!{cmd}")),
-                                app::Action::Goal(g) => Some(format!("/goal {}", g.text)),
-                                _ => None,
-                            };
-                            if let Some(text) = to_save {
-                                let path = path.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = history::append(&path, &text);
-                                });
-                            }
-                        }
-                        // Reloading the model cuts off a prompt another chat is running on it.
-                        if matches!(action, app::Action::Reload(_)) {
-                            let model = chats[active].app.status.model.clone();
-                            let other_busy = chats.iter().enumerate().any(|(i, c)| {
-                                i != active && c.app.status.model == model && (c.app.busy || c.waiting > 0)
-                            });
-                            if other_busy {
-                                chats[active].app.set_busy(false);
-                                chats[active].app.toast(
-                                    ToastKind::Warn,
-                                    "another chat is running a prompt on this model; reload when it's done",
-                                );
-                                action = app::Action::None;
-                            }
-                        }
-                        let chat = &mut chats[active];
-                        // The `/` popup opened: read the custom commands again (a running prompt's end does it).
-                        if std::mem::take(&mut chat.app.wants_commands) && !chat.app.busy {
-                            chat.send(Job::Commands);
-                        }
-                        dispatch(chat, action)
-                    }
-                }
-                Some(Ok(Event::FocusGained | Event::FocusLost)) => {
-                    let focused = matches!(event, Some(Ok(Event::FocusGained)));
-                    if let Some(notifier) = &mut notifier {
-                        notifier.focused = Some(focused);
-                    }
-                    Control::Stay
-                }
-                Some(Ok(Event::Paste(text))) => {
-                    chats[active].app.paste(&text);
-                    Control::Stay
-                }
-                Some(Ok(Event::Mouse(mouse))) => {
-                    let size = terminal.size().map_err(io::Error::other)?;
-                    let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-                    let panel_rect = ui::panel_area(screen, &panel);
-                    let in_panel = panel_rect.is_some_and(|(r, _)| {
-                        mouse.column >= r.x
-                            && mouse.column < r.right()
-                            && mouse.row >= r.y
-                            && mouse.row < r.bottom()
-                    });
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            let has_modal = chats[active].app.pending.is_some()
-                                || chats[active].app.picker.is_some()
-                                || chats[active].app.viewer.is_some();
-                            if !has_modal && in_panel {
-                                panel.scroll_lines(WHEEL_LINES);
-                            } else {
-                                chats[active].app.scroll_lines(WHEEL_LINES);
-                            }
-                            Control::Stay
-                        }
-                        MouseEventKind::ScrollDown => {
-                            let has_modal = chats[active].app.pending.is_some()
-                                || chats[active].app.picker.is_some()
-                                || chats[active].app.viewer.is_some();
-                            if !has_modal && in_panel {
-                                panel.scroll_lines(-WHEEL_LINES);
-                            } else {
-                                chats[active].app.scroll_lines(-WHEEL_LINES);
-                            }
-                            Control::Stay
-                        }
-                        MouseEventKind::Drag(MouseButton::Left) if panel.dragging => {
-                            panel.set_width(size.width.saturating_sub(mouse.column), size.width);
-                            Control::Stay
-                        }
-                        MouseEventKind::Up(MouseButton::Left) if panel.dragging => {
-                            panel.dragging = false;
-                            Control::Stay
-                        }
-                        MouseEventKind::Down(MouseButton::Left) => {
-                            let has_modal = chats[active].app.pending.is_some()
-                                || chats[active].app.picker.is_some()
-                                || chats[active].app.viewer.is_some();
-                            if chats[active].app.viewer.is_none()
-                                && chats[active].app.pending.is_some()
-                            {
-                                let action =
-                                    chats[active].app.click_approval(mouse.column, mouse.row);
-                                dispatch(&mut chats[active], action)
-                            } else if has_modal {
-                                Control::Stay
-                            } else if let Some((side, false)) = panel_rect
-                                && mouse.column == side.x
-                                && mouse.row >= side.y
-                            {
-                                // Left border of the docked side panel: begin drag-resize.
-                                panel.dragging = true;
-                                Control::Stay
-                            } else {
-                                let tab = (mouse.row == 0)
-                                    .then(|| {
-                                        ui::tab_at(
-                                            &chats[active].app.tabs,
-                                            chats[active].app.active_tab,
-                                            size.width,
-                                            mouse.column,
-                                        )
-                                    })
-                                    .flatten();
-                                let row = panel_rect.and_then(|(side, drawer)| {
-                                    panel::target_at(
-                                        side,
-                                        drawer,
-                                        &chats[active].app,
-                                        &panel,
-                                        mouse.column,
-                                        mouse.row,
-                                    )
-                                });
-                                let drawer_open = panel_rect.is_some_and(|(_, d)| d);
-                                match (tab, row) {
-                                    (Some(ui::TabHit::Chat(i)), _) => Control::Select(i),
-                                    (None, Some(panel::Target::Chat(i))) => {
-                                        if drawer_open {
-                                            panel.shown = false;
-                                        }
-                                        Control::Select(i)
-                                    }
-                                    (Some(ui::TabHit::Prev), _) => Control::Next(false),
-                                    (Some(ui::TabHit::Next), _) => Control::Next(true),
-                                    (Some(ui::TabHit::New), _) => Control::New(None),
-                                    (Some(ui::TabHit::Close), _) => {
-                                        // Closing a working chat stops its prompt, so ask first.
-                                        if chats[active].app.busy {
-                                            chats[active].app.ask_close();
-                                            Control::Stay
-                                        } else {
-                                            Control::Close
-                                        }
-                                    }
-                                    (None, Some(panel::Target::Saved(id))) => {
-                                        if drawer_open {
-                                            panel.shown = false;
-                                        }
-                                        Control::OpenSaved(id)
-                                    }
-                                    (None, None) => {
-                                        if drawer_open && !in_panel && mouse.row > 0 {
-                                            panel.shown = false;
-                                        } else if !in_panel {
-                                            chats[active]
-                                                .app
-                                                .click_transcript(mouse.column, mouse.row);
-                                        }
-                                        Control::Stay
-                                    }
-                                }
-                            }
-                        }
-                        _ => Control::Stay,
-                    }
-                }
-                Some(Ok(_)) => Control::Stay,
-                Some(Err(e)) => return Err(e),
-                None => {
-                    input_open = false;
-                    chats.iter_mut().for_each(Chat::deny_all);
-                    Control::Stay
-                }
-            },
+            event = input.next(), if input_open => {
+                handle_input_event(
+                    event,
+                    terminal,
+                    &mut chats,
+                    active,
+                    &mut panel,
+                    &history_path,
+                    &mut notifier,
+                    &mut input_open,
+                )?
+            }
             Some((id, report)) = reports.recv() => {
-                if matches!(report, Report::Finished(_))
-                    && let Some(chat) = chats.iter().find(|c| c.id == id)
-                {
-                    check_server(chat.host.clone(), &chat.app.status.model, &asking_server, &panel_tx);
-                }
-                // A prompt's end saves its conversation; a resume changes which one a chat has.
-                if matches!(report, Report::Finished(_) | Report::Resumed(..)) {
-                    panel.recent_stale = true;
-                }
-                if let Report::Finished(result) = &report
-                    && let Some(chat) = chats.iter_mut().find(|c| c.id == id)
-                {
-                    let ran = chat.busy_since.take().map_or_else(Default::default, |t| t.elapsed());
-                    if let Some(notifier) = &notifier {
-                        let outcome = match result {
-                            Ok(r) if r.stop == smith_core::StopReason::EndTurn => "done".to_owned(),
-                            Ok(r) => format!("stopped: {}", r.stop),
-                            Err(e) => format!("failed: {e}"),
-                        };
-                        notifier.notify(&format!("smith · {}: {outcome}", chat.name), ran);
-                    }
-                }
-                if let Some(i) = chats.iter().position(|c| c.id == id)
-                    && let Some(new) = on_report(&mut chats[i], report, &inbox, &mut next_id)
-                {
-                    chats.push(new);
-                    active = chats.len() - 1;
-                }
-                if let Some(i) = chats.iter().position(|c| c.closing) {
-                    if chats.len() > 1 {
-                        let closed = chats.remove(i);
-                        let said = closed.app.entries.last().cloned();
-                        stopped.push(closed.stop());
-                        active = if active > i {
-                            active - 1
-                        } else {
-                            active.min(chats.len() - 1)
-                        };
-                        chats[active].app.entries.extend(said);
-                        panel.recent_stale = true;
-                    } else {
-                        chats[i].closing = false;
-                        chats[i].app.entries.push(Entry::Notice(
-                            "this chat's workspace is gone; /quit exits".into(),
-                        ));
-                    }
-                }
+                handle_worker_report(
+                    id,
+                    report,
+                    &mut chats,
+                    &mut active,
+                    &mut stopped,
+                    &mut panel,
+                    &notifier,
+                    &asking_server,
+                    &panel_tx,
+                    &inbox,
+                    &mut next_id,
+                );
                 Control::Stay
             }
             _ = busy_tick.tick(), if chats[active].app.busy => Control::Stay,
@@ -860,174 +638,35 @@ where
                 Control::Stay
             }
             _ = tick.tick(), if panel.shown => {
-                let sampler = sampler.get_or_insert_with(Default::default).clone();
-                let chat = &chats[active];
-                refresh_panel(&sampler, chat.host.clone(), &chat.app.status.model, &asking_server, &panel_tx);
-                if std::mem::take(&mut panel.recent_stale)
-                    && let Some(host) = chat.host.clone()
-                {
-                    let tx = panel_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _ = tx.send(PanelUpdate::Recent(host.saved_sessions()));
-                    });
-                }
+                handle_panel_tick(&mut sampler, &chats[active], &mut panel, &asking_server, &panel_tx);
                 Control::Stay
             }
             Some(update) = panel_updates.recv() => {
-                match update {
-                    PanelUpdate::Machine(machine) => panel.record(machine),
-                    PanelUpdate::Recent(list) => panel.recent = list,
-                    PanelUpdate::Server(model, server) => {
-                        for chat in chats.iter_mut().filter(|c| c.app.status.model == model) {
-                            chat.app.server = server_state(&model, server.as_ref());
-                        }
-                        panel.server_for = model;
-                        panel.server = server;
-                    }
-                }
+                handle_panel_update(update, &mut chats, &mut panel);
                 Control::Stay
             }
             Some((id, ask)) = asks.recv() => {
-                match chats.iter_mut().find(|c| c.id == id) {
-                    Some(chat) if input_open => {
-                        if let Some(notifier) = &notifier {
-                            let ran = chat.busy_since.map_or_else(Default::default, |t| t.elapsed());
-                            notifier.notify(
-                                &format!("smith · {}: approve? {}", chat.name, ask.request.title),
-                                ran,
-                            );
-                        }
-                        chat.asks.push_back(ask);
-                        show_next(&mut chat.app, &mut chat.asks, &chat.always);
-                    }
-                    _ => {
-                        let _ = ask.reply.send(ApprovalOutcome::Deny(None));
-                    }
-                }
+                handle_approval_ask(id, ask, &mut chats, input_open, &notifier);
                 Control::Stay
             }
         };
-        match control {
-            Control::Stay => {}
-            Control::Quit => break,
-            Control::NewWorktree(name) => open_worktree_chat(&mut chats[active], name, &inbox),
-            Control::New(name) => {
-                if let Some(mut new) = open_chat(&mut chats[active], name, &inbox, &mut next_id) {
-                    if let Some(path) = &history_path {
-                        new.app.load_history(history::load(path));
-                    }
-                    chats.push(new);
-                    active = chats.len() - 1;
-                    panel.recent_stale = true;
-                }
-            }
-            Control::Resume(id) => match chats
-                .iter()
-                .position(|c| c.conversation().as_deref() == Some(&id))
-            {
-                Some(open) if open != active => switch_to_open(&mut chats, &mut active, open),
-                _ => chats[active].send(Job::Resume(id)),
-            },
-            Control::OpenSaved(id) => {
-                match chats
-                    .iter()
-                    .position(|c| c.conversation().as_deref() == Some(&id))
-                {
-                    Some(open) => switch_to_open(&mut chats, &mut active, open),
-                    None => {
-                        if let Some(mut new) =
-                            open_chat(&mut chats[active], None, &inbox, &mut next_id)
-                        {
-                            new.send(Job::Resume(id));
-                            chats.push(new);
-                            active = chats.len() - 1;
-                        }
-                    }
-                }
-                panel.recent_stale = true;
-            }
-            Control::TogglePanel => {
-                panel.shown = !panel.shown;
-                panel.scroll = 0;
-                panel.dragging = false;
-                panel.recent_stale = panel.shown;
-            }
-            Control::ResizePanel(resize) => {
-                let width = terminal.size().map_err(io::Error::other)?.width;
-                if !panel.shown {
-                    panel.shown = true;
-                    panel.recent_stale = true;
-                }
-                match resize {
-                    app::PanelResize::Delta(delta) => panel.nudge_width(delta, width),
-                    app::PanelResize::Set(target) => panel.set_width(target, width),
-                }
-                chats[active].app.toast(
-                    ToastKind::Info,
-                    format!("panel width: {} cols", panel.width),
-                );
-            }
-            Control::Copy { text, label } => match &clipboard {
-                Some(cb) => {
-                    let cb = cb.clone();
-                    let res = tokio::task::spawn_blocking(move || cb.copy(&text))
-                        .await
-                        .unwrap_or_else(|e| Err(format!("clipboard task failed: {e}")));
-                    match res {
-                        Ok(()) => chats[active].app.toast(ToastKind::Info, label),
-                        Err(e) => chats[active].app.toast(ToastKind::Warn, e),
-                    }
-                }
-                None => chats[active]
-                    .app
-                    .toast(ToastKind::Warn, "clipboard isn't available here"),
-            },
-            Control::OpenEditor => {
-                if !live_terminal {
-                    chats[active]
-                        .app
-                        .toast(ToastKind::Warn, "external editor isn't available here");
-                } else {
-                    let initial = chats[active].app.input.clone();
-                    input.suspend();
-                    suspend_for_editor();
-                    let result = tokio::task::spawn_blocking(move || edit_in_editor(&initial))
-                        .await
-                        .unwrap_or_else(|e| Err(format!("editor task failed: {e}")));
-                    resume_from_editor();
-                    let _ = terminal.clear();
-                    input.resume();
-                    match result {
-                        Ok(Some(edited)) => {
-                            chats[active].app.set_input(edited);
-                            chats[active].app.update_completion();
-                        }
-                        Ok(None) => {}
-                        Err(e) => chats[active].app.toast(ToastKind::Warn, e),
-                    }
-                }
-            }
-            Control::Select(i) if i < chats.len() => active = i,
-            Control::Select(_) => {}
-            Control::Next(forward) => {
-                let n = chats.len();
-                active = if forward {
-                    (active + 1) % n
-                } else {
-                    (active + n - 1) % n
-                };
-            }
-            Control::Close => {
-                if chats.len() == 1 {
-                    chats[0]
-                        .app
-                        .toast(ToastKind::Info, "this is the only chat; /quit exits");
-                } else {
-                    stopped.push(chats.remove(active).stop());
-                    active = active.min(chats.len() - 1);
-                    panel.recent_stale = true;
-                }
-            }
+        if apply_control(
+            control,
+            terminal,
+            input,
+            &mut chats,
+            &mut active,
+            &mut stopped,
+            &mut panel,
+            &inbox,
+            &mut next_id,
+            &history_path,
+            &clipboard,
+            live_terminal,
+        )
+        .await?
+        {
+            break;
         }
     }
     let mut workers = stopped;
@@ -1042,4 +681,543 @@ where
     // Let cancelled prompts wind down, so the sessions (and their MCP servers) close cleanly.
     let _ = tokio::time::timeout(Duration::from_secs(3), future::join_all(workers)).await;
     Ok(shown.unwrap_or_default())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "select! branch handler updates terminal loop state explicitly"
+)]
+fn handle_input_event<B>(
+    event: Option<io::Result<Event>>,
+    terminal: &Terminal<B>,
+    chats: &mut [Chat],
+    active: usize,
+    panel: &mut panel::Panel,
+    history_path: &Option<std::path::PathBuf>,
+    notifier: &mut Option<notify::Notifier>,
+    input_open: &mut bool,
+) -> io::Result<Control>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    match event {
+        Some(Ok(Event::Key(key))) => {
+            handle_key_event(key, terminal, chats, active, panel, history_path)
+        }
+        Some(Ok(Event::FocusGained | Event::FocusLost)) => {
+            let focused = matches!(event, Some(Ok(Event::FocusGained)));
+            if let Some(notifier) = notifier {
+                notifier.focused = Some(focused);
+            }
+            Ok(Control::Stay)
+        }
+        Some(Ok(Event::Paste(text))) => {
+            chats[active].app.paste(&text);
+            Ok(Control::Stay)
+        }
+        Some(Ok(Event::Mouse(mouse))) => handle_mouse_event(mouse, terminal, chats, active, panel),
+        Some(Ok(_)) => Ok(Control::Stay),
+        Some(Err(e)) => Err(e),
+        None => {
+            *input_open = false;
+            chats.iter_mut().for_each(Chat::deny_all);
+            Ok(Control::Stay)
+        }
+    }
+}
+
+fn handle_key_event<B>(
+    key: crossterm::event::KeyEvent,
+    terminal: &Terminal<B>,
+    chats: &mut [Chat],
+    active: usize,
+    panel: &mut panel::Panel,
+    history_path: &Option<std::path::PathBuf>,
+) -> io::Result<Control>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    // On narrow windows where the panel floats as a drawer, Esc closes the drawer first.
+    let size = terminal.size().map_err(io::Error::other)?;
+    let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+    let drawer_open = ui::panel_area(screen, panel).is_some_and(|(_, is_drawer)| is_drawer);
+    let app_ref = &chats[active].app;
+    let has_modal =
+        app_ref.viewer.is_some() || app_ref.pending.is_some() || app_ref.picker.is_some();
+    if drawer_open
+        && !has_modal
+        && key.kind != crossterm::event::KeyEventKind::Release
+        && key.code == crossterm::event::KeyCode::Esc
+    {
+        panel.shown = false;
+        return Ok(Control::Stay);
+    }
+
+    let mut action = chats[active].app.handle_key(key);
+    // Persist submitted prompts and shell commands to disk in the background.
+    if let Some(path) = history_path {
+        let to_save = match &action {
+            app::Action::Submit(p) => Some(p.clone()),
+            app::Action::Shell(cmd) => Some(format!("!{cmd}")),
+            app::Action::Goal(g) => Some(format!("/goal {}", g.text)),
+            _ => None,
+        };
+        if let Some(text) = to_save {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = history::append(&path, &text);
+            });
+        }
+    }
+    // Reloading the model cuts off a prompt another chat is running on it.
+    if matches!(action, app::Action::Reload(_)) {
+        let model = chats[active].app.status.model.clone();
+        let other_busy = chats.iter().enumerate().any(|(i, c)| {
+            i != active && c.app.status.model == model && (c.app.busy || c.waiting > 0)
+        });
+        if other_busy {
+            chats[active].app.set_busy(false);
+            chats[active].app.toast(
+                ToastKind::Warn,
+                "another chat is running a prompt on this model; reload when it's done",
+            );
+            action = app::Action::None;
+        }
+    }
+    let chat = &mut chats[active];
+    // The `/` popup opened: read the custom commands again (a running prompt's end does it).
+    if std::mem::take(&mut chat.app.wants_commands) && !chat.app.busy {
+        chat.send(Job::Commands);
+    }
+    Ok(dispatch(chat, action))
+}
+
+fn handle_mouse_event<B>(
+    mouse: crossterm::event::MouseEvent,
+    terminal: &Terminal<B>,
+    chats: &mut [Chat],
+    active: usize,
+    panel: &mut panel::Panel,
+) -> io::Result<Control>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let size = terminal.size().map_err(io::Error::other)?;
+    let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+    let panel_rect = ui::panel_area(screen, panel);
+    let in_panel = panel_rect.is_some_and(|(r, _)| {
+        mouse.column >= r.x
+            && mouse.column < r.right()
+            && mouse.row >= r.y
+            && mouse.row < r.bottom()
+    });
+    let control = match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            scroll_wheel(&mut chats[active].app, panel, in_panel, WHEEL_LINES);
+            Control::Stay
+        }
+        MouseEventKind::ScrollDown => {
+            scroll_wheel(&mut chats[active].app, panel, in_panel, -WHEEL_LINES);
+            Control::Stay
+        }
+        MouseEventKind::Drag(MouseButton::Left) if panel.dragging => {
+            panel.set_width(size.width.saturating_sub(mouse.column), size.width);
+            Control::Stay
+        }
+        MouseEventKind::Up(MouseButton::Left) if panel.dragging => {
+            panel.dragging = false;
+            Control::Stay
+        }
+        MouseEventKind::Down(MouseButton::Left) => handle_left_click(
+            mouse.column,
+            mouse.row,
+            size.width,
+            &mut chats[active],
+            panel,
+            panel_rect,
+            in_panel,
+        ),
+        _ => Control::Stay,
+    };
+    Ok(control)
+}
+
+fn scroll_wheel(app: &mut App, panel: &mut panel::Panel, in_panel: bool, lines: isize) {
+    let has_modal = app.pending.is_some() || app.picker.is_some() || app.viewer.is_some();
+    if !has_modal && in_panel {
+        panel.scroll_lines(lines);
+    } else {
+        app.scroll_lines(lines);
+    }
+}
+
+fn handle_left_click(
+    column: u16,
+    row_pos: u16,
+    screen_width: u16,
+    chat: &mut Chat,
+    panel: &mut panel::Panel,
+    panel_rect: Option<(ratatui::layout::Rect, bool)>,
+    in_panel: bool,
+) -> Control {
+    let has_modal =
+        chat.app.pending.is_some() || chat.app.picker.is_some() || chat.app.viewer.is_some();
+    if chat.app.viewer.is_none() && chat.app.pending.is_some() {
+        let action = chat.app.click_approval(column, row_pos);
+        return dispatch(chat, action);
+    }
+    if has_modal {
+        return Control::Stay;
+    }
+    if let Some((side, false)) = panel_rect
+        && column == side.x
+        && row_pos >= side.y
+    {
+        // Left border of the docked side panel: begin drag-resize.
+        panel.dragging = true;
+        return Control::Stay;
+    }
+
+    let tab = (row_pos == 0)
+        .then(|| ui::tab_at(&chat.app.tabs, chat.app.active_tab, screen_width, column))
+        .flatten();
+    let target = panel_rect.and_then(|(side, drawer)| {
+        panel::target_at(side, drawer, &chat.app, panel, column, row_pos)
+    });
+    let drawer_open = panel_rect.is_some_and(|(_, d)| d);
+    match (tab, target) {
+        (Some(ui::TabHit::Chat(i)), _) => Control::Select(i),
+        (None, Some(panel::Target::Chat(i))) => {
+            if drawer_open {
+                panel.shown = false;
+            }
+            Control::Select(i)
+        }
+        (Some(ui::TabHit::Prev), _) => Control::Next(false),
+        (Some(ui::TabHit::Next), _) => Control::Next(true),
+        (Some(ui::TabHit::New), _) => Control::New(None),
+        (Some(ui::TabHit::Close), _) => {
+            // Closing a working chat stops its prompt, so ask first.
+            if chat.app.busy {
+                chat.app.ask_close();
+                Control::Stay
+            } else {
+                Control::Close
+            }
+        }
+        (None, Some(panel::Target::Saved(id))) => {
+            if drawer_open {
+                panel.shown = false;
+            }
+            Control::OpenSaved(id)
+        }
+        (None, None) => {
+            if drawer_open && !in_panel && row_pos > 0 {
+                panel.shown = false;
+            } else if !in_panel {
+                chat.app.click_transcript(column, row_pos);
+            }
+            Control::Stay
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "select! branch handler updates chat list, panel, and active tab explicitly"
+)]
+fn handle_worker_report(
+    id: u32,
+    report: Report,
+    chats: &mut Vec<Chat>,
+    active: &mut usize,
+    stopped: &mut Vec<tokio::task::JoinHandle<()>>,
+    panel: &mut panel::Panel,
+    notifier: &Option<notify::Notifier>,
+    asking_server: &Arc<std::sync::atomic::AtomicBool>,
+    panel_tx: &mpsc::UnboundedSender<PanelUpdate>,
+    inbox: &Inbox,
+    next_id: &mut u32,
+) {
+    if matches!(report, Report::Finished(_))
+        && let Some(chat) = chats.iter().find(|c| c.id == id)
+    {
+        check_server(
+            chat.host.clone(),
+            &chat.app.status.model,
+            asking_server,
+            panel_tx,
+        );
+    }
+    // A prompt's end saves its conversation; a resume changes which one a chat has.
+    if matches!(report, Report::Finished(_) | Report::Resumed(..)) {
+        panel.recent_stale = true;
+    }
+    if let Report::Finished(result) = &report
+        && let Some(chat) = chats.iter_mut().find(|c| c.id == id)
+    {
+        let ran = chat
+            .busy_since
+            .take()
+            .map_or_else(Default::default, |t| t.elapsed());
+        if let Some(notifier) = notifier {
+            let outcome = match result {
+                Ok(r) if r.stop == smith_core::StopReason::EndTurn => "done".to_owned(),
+                Ok(r) => format!("stopped: {}", r.stop),
+                Err(e) => format!("failed: {e}"),
+            };
+            notifier.notify(&format!("smith · {}: {outcome}", chat.name), ran);
+        }
+    }
+    if let Some(i) = chats.iter().position(|c| c.id == id)
+        && let Some(new) = on_report(&mut chats[i], report, inbox, next_id)
+    {
+        chats.push(new);
+        *active = chats.len() - 1;
+    }
+    if let Some(i) = chats.iter().position(|c| c.closing) {
+        if chats.len() > 1 {
+            let closed = chats.remove(i);
+            let said = closed.app.entries.last().cloned();
+            stopped.push(closed.stop());
+            *active = if *active > i {
+                *active - 1
+            } else {
+                (*active).min(chats.len() - 1)
+            };
+            chats[*active].app.entries.extend(said);
+            panel.recent_stale = true;
+        } else {
+            chats[i].closing = false;
+            chats[i].app.entries.push(Entry::Notice(
+                "this chat's workspace is gone; /quit exits".into(),
+            ));
+        }
+    }
+}
+
+fn handle_panel_tick(
+    sampler: &mut Option<Arc<std::sync::Mutex<panel::Sampler>>>,
+    chat: &Chat,
+    panel: &mut panel::Panel,
+    asking_server: &Arc<std::sync::atomic::AtomicBool>,
+    panel_tx: &mpsc::UnboundedSender<PanelUpdate>,
+) {
+    let sampler = sampler.get_or_insert_with(Default::default).clone();
+    refresh_panel(
+        &sampler,
+        chat.host.clone(),
+        &chat.app.status.model,
+        asking_server,
+        panel_tx,
+    );
+    if std::mem::take(&mut panel.recent_stale)
+        && let Some(host) = chat.host.clone()
+    {
+        let tx = panel_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(PanelUpdate::Recent(host.saved_sessions()));
+        });
+    }
+}
+
+fn handle_panel_update(update: PanelUpdate, chats: &mut [Chat], panel: &mut panel::Panel) {
+    match update {
+        PanelUpdate::Machine(machine) => panel.record(machine),
+        PanelUpdate::Recent(list) => panel.recent = list,
+        PanelUpdate::Server(model, server) => {
+            for chat in chats.iter_mut().filter(|c| c.app.status.model == model) {
+                chat.app.server = server_state(&model, server.as_ref());
+            }
+            panel.server_for = model;
+            panel.server = server;
+        }
+    }
+}
+
+fn handle_approval_ask(
+    id: u32,
+    ask: approvals::Ask,
+    chats: &mut [Chat],
+    input_open: bool,
+    notifier: &Option<notify::Notifier>,
+) {
+    match chats.iter_mut().find(|c| c.id == id) {
+        Some(chat) if input_open => {
+            if let Some(notifier) = notifier {
+                let ran = chat
+                    .busy_since
+                    .map_or_else(Default::default, |t| t.elapsed());
+                notifier.notify(
+                    &format!("smith · {}: approve? {}", chat.name, ask.request.title),
+                    ran,
+                );
+            }
+            chat.asks.push_back(ask);
+            show_next(&mut chat.app, &mut chat.asks, &chat.always);
+        }
+        _ => {
+            let _ = ask.reply.send(ApprovalOutcome::Deny(None));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "control dispatcher updates terminal, chats, panel, and active index"
+)]
+async fn apply_control<B, S>(
+    control: Control,
+    terminal: &mut Terminal<B>,
+    input: &mut S,
+    chats: &mut Vec<Chat>,
+    active: &mut usize,
+    stopped: &mut Vec<tokio::task::JoinHandle<()>>,
+    panel: &mut panel::Panel,
+    inbox: &Inbox,
+    next_id: &mut u32,
+    history_path: &Option<std::path::PathBuf>,
+    clipboard: &Option<Clipboard>,
+    live_terminal: bool,
+) -> io::Result<bool>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    S: InputStream,
+{
+    match control {
+        Control::Stay => {}
+        Control::Quit => return Ok(true),
+        Control::NewWorktree(name) => open_worktree_chat(&mut chats[*active], name, inbox),
+        Control::New(name) => {
+            if let Some(mut new) = open_chat(&mut chats[*active], name, inbox, next_id) {
+                if let Some(path) = history_path {
+                    new.app.load_history(history::load(path));
+                }
+                chats.push(new);
+                *active = chats.len() - 1;
+                panel.recent_stale = true;
+            }
+        }
+        Control::Resume(id) => match chats
+            .iter()
+            .position(|c| c.conversation().as_deref() == Some(&id))
+        {
+            Some(open) if open != *active => switch_to_open(chats, active, open),
+            _ => chats[*active].send(Job::Resume(id)),
+        },
+        Control::OpenSaved(id) => {
+            match chats
+                .iter()
+                .position(|c| c.conversation().as_deref() == Some(&id))
+            {
+                Some(open) => switch_to_open(chats, active, open),
+                None => {
+                    if let Some(mut new) = open_chat(&mut chats[*active], None, inbox, next_id) {
+                        new.send(Job::Resume(id));
+                        chats.push(new);
+                        *active = chats.len() - 1;
+                    }
+                }
+            }
+            panel.recent_stale = true;
+        }
+        Control::TogglePanel => {
+            panel.shown = !panel.shown;
+            panel.scroll = 0;
+            panel.dragging = false;
+            panel.recent_stale = panel.shown;
+        }
+        Control::ResizePanel(resize) => {
+            let width = terminal.size().map_err(io::Error::other)?.width;
+            if !panel.shown {
+                panel.shown = true;
+                panel.recent_stale = true;
+            }
+            match resize {
+                app::PanelResize::Delta(delta) => panel.nudge_width(delta, width),
+                app::PanelResize::Set(target) => panel.set_width(target, width),
+            }
+            chats[*active].app.toast(
+                ToastKind::Info,
+                format!("panel width: {} cols", panel.width),
+            );
+        }
+        Control::Copy { text, label } => match clipboard {
+            Some(cb) => {
+                let cb = cb.clone();
+                let res = tokio::task::spawn_blocking(move || cb.copy(&text))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("clipboard task failed: {e}")));
+                match res {
+                    Ok(()) => chats[*active].app.toast(ToastKind::Info, label),
+                    Err(e) => chats[*active].app.toast(ToastKind::Warn, e),
+                }
+            }
+            None => chats[*active]
+                .app
+                .toast(ToastKind::Warn, "clipboard isn't available here"),
+        },
+        Control::OpenEditor => {
+            open_in_editor(terminal, input, &mut chats[*active].app, live_terminal).await;
+        }
+        Control::Select(i) if i < chats.len() => *active = i,
+        Control::Select(_) => {}
+        Control::Next(forward) => {
+            let n = chats.len();
+            *active = if forward {
+                (*active + 1) % n
+            } else {
+                (*active + n - 1) % n
+            };
+        }
+        Control::Close => {
+            if chats.len() == 1 {
+                chats[0]
+                    .app
+                    .toast(ToastKind::Info, "this is the only chat; /quit exits");
+            } else {
+                stopped.push(chats.remove(*active).stop());
+                *active = (*active).min(chats.len() - 1);
+                panel.recent_stale = true;
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn open_in_editor<B, S>(
+    terminal: &mut Terminal<B>,
+    input: &mut S,
+    app: &mut App,
+    live_terminal: bool,
+) where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    S: InputStream,
+{
+    if !live_terminal {
+        app.toast(ToastKind::Warn, "external editor isn't available here");
+        return;
+    }
+    let initial = app.input.clone();
+    input.suspend();
+    suspend_for_editor();
+    let result = tokio::task::spawn_blocking(move || edit_in_editor(&initial))
+        .await
+        .unwrap_or_else(|e| Err(format!("editor task failed: {e}")));
+    resume_from_editor();
+    let _ = terminal.clear();
+    input.resume();
+    match result {
+        Ok(Some(edited)) => {
+            app.set_input(edited);
+            app.update_completion();
+        }
+        Ok(None) => {}
+        Err(e) => app.toast(ToastKind::Warn, e),
+    }
 }
