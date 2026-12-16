@@ -1,0 +1,384 @@
+use std::sync::Arc;
+
+use serde_json::json;
+use smith_config::{ApprovalMode, Limits};
+use smith_core::{AgentEvent, CancellationToken, DenyApprovals, Price, SessionConfig, StopReason};
+use smith_providers::ContentBlock;
+use smith_providers::mock::{ScriptedProvider, Step};
+
+use crate::common::{fixture, result_text, run, session_with, windowed, write_lines};
+
+#[tokio::test]
+async fn old_tool_output_is_elided_to_fit_the_window() {
+    let fx = fixture(ApprovalMode::Ask);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write_lines(&fx, name, 100);
+    }
+    let read = |id: &str, path: &str| Step::tool(id, "read_file", json!({"path": path}));
+    let p = Arc::new(ScriptedProvider::new([
+        read("c1", "a.txt"),
+        read("c2", "b.txt"),
+        read("c3", "c.txt"),
+        Step::text("done"),
+    ]));
+    let mut s = windowed(&fx, p.clone());
+    let (report, events) = run(&mut s, "the question").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    assert_eq!(report.text, "done");
+    assert!(
+        events.iter().any(|e| matches!(e,
+            AgentEvent::Notice { message } if message.contains("elided") && message.contains("context window"))),
+        "{events:?}"
+    );
+
+    let last = &p.requests()[3].messages;
+    assert_eq!(
+        last[0].text(),
+        "the question",
+        "the question is never dropped"
+    );
+    let results: Vec<&str> = last
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(result_text)
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert!(results[0].contains("output elided"), "{}", results[0]);
+    assert!(
+        results[2].contains("c.txt line 0100"),
+        "the newest output stays"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_that_cannot_fit_stops_before_sending_and_is_taken_back() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([Step::text("hello")]));
+    let mut s = windowed(&fx, p.clone());
+    let (report, events) = run(&mut s, &"q".repeat(30_000)).await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "context_window".into()
+        }
+    );
+    assert!(p.requests().is_empty(), "nothing sent");
+    assert!(s.messages().is_empty(), "the prompt was taken back");
+    assert!(
+        events.iter().any(|e| matches!(e,
+            AgentEvent::Notice { message } if message.contains("no longer fits"))),
+        "{events:?}"
+    );
+    let (report, _) = run(&mut s, "hi").await;
+    assert_eq!(report.text, "hello");
+}
+
+#[tokio::test]
+async fn tool_output_is_capped_to_the_window() {
+    let fx = fixture(ApprovalMode::Ask);
+    write_lines(&fx, "long.txt", 400); // ~25 KB as numbered lines; the cap is about 8 KB
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c1", "read_file", json!({"path": "long.txt"})),
+        Step::text("ok"),
+    ]));
+    let mut s = windowed(&fx, p.clone());
+    run(&mut s, "read it").await;
+    let sent = &p.requests()[1].messages;
+    let result = sent
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(result_text)
+        .expect("result");
+    assert!(result.len() < 9000, "{}", result.len());
+    assert!(result.contains("bytes omitted"), "{result}");
+    assert!(result.contains("long.txt line 0001") && result.contains("line 0400"));
+}
+
+/// `/compact` replaces the conversation with the model's summary, keeping the to-do list; earlier prompts can't
+/// be rewound to. Failing leaves the conversation as it was.
+#[tokio::test]
+async fn compaction_replaces_the_conversation_with_a_summary() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool(
+            "1",
+            "todo_write",
+            json!({"todos": [{"content": "fix the parser", "status": "in_progress"}]}),
+        ),
+        Step::text("started"),
+        Step::text(""),
+        Step::text("The user wants the parser fixed; a.rs was read."),
+        Step::text("carrying on"),
+    ]));
+    let mut s = session_with(
+        &fx,
+        provider.clone(),
+        Limits::default(),
+        vec![Arc::new(smith_tools::TodoWrite)],
+        Arc::new(DenyApprovals),
+        None,
+    );
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    let mut on_event = |e| events.push(e);
+    assert!(
+        s.compact("", &mut on_event, &cancel).await.is_err(),
+        "nothing yet"
+    );
+    run(&mut s, "fix the parser").await;
+    let before = s.messages().to_vec();
+    let failed = s.compact("", &mut on_event, &cancel).await;
+    assert!(failed.is_err_and(|e| e.to_string().contains("no summary")));
+    assert_eq!(s.messages(), before, "unchanged after a failure");
+
+    let done = s
+        .compact("the parser bug", &mut on_event, &cancel)
+        .await
+        .expect("compact");
+    assert_eq!(
+        done.summary,
+        "The user wants the parser fixed; a.rs was read."
+    );
+    assert!(!done.automatic, "{done:?}");
+    let asked = provider.requests()[3].clone();
+    assert!(asked.system.starts_with("You summarize a conversation"));
+    assert!(asked.tools.is_empty());
+    assert_eq!(asked.messages.len(), 1);
+    assert!(
+        matches!(&asked.messages[0].content[0], ContentBlock::Text { text }
+            if text.starts_with("<conversation>\nUser: fix the parser\n\nAgent called todo_write")
+                && text.ends_with("Keep especially: the parser bug")),
+        "{asked:?}"
+    );
+    assert_eq!(
+        s.messages().len(),
+        3,
+        "summary, the to-do call and its result"
+    );
+    assert!(
+        matches!(&s.messages()[0].content[0], ContentBlock::Text { text } if text.contains("compacted") && text.ends_with("a.rs was read."))
+    );
+    assert_eq!(s.todos()[0].content, "fix the parser");
+    assert!(s.prompt_marks().is_empty());
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Usage { .. })));
+
+    let (report, _) = run(&mut s, "go on").await;
+    assert_eq!(report.text, "carrying on");
+    let sent = &provider.requests()[4].messages;
+    assert_eq!(
+        sent.len(),
+        3,
+        "the next prompt joins the to-do result: {sent:?}"
+    );
+}
+
+/// With `auto_compact_at`, a prompt that would fill that much of the window compacts the conversation first.
+#[tokio::test]
+async fn a_full_conversation_compacts_before_the_next_prompt() {
+    let fx = fixture(ApprovalMode::Ask);
+    write_lines(&fx, "long.txt", 300);
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("1", "read_file", json!({"path": "long.txt"})),
+        Step::text("read it"),
+        Step::text("summary: long.txt was read"),
+        Step::text("next answer"),
+    ]));
+    let mut s = windowed(&fx, provider.clone());
+    s.switch_model(
+        provider.clone(),
+        SessionConfig {
+            auto_compact_at: Some(10),
+            ..s.config().clone()
+        },
+    );
+    run(&mut s, "read long.txt").await;
+    let (report, events) = run(&mut s, "and then?").await;
+    assert_eq!(report.text, "next answer");
+    let notices: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Notice { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(notices[0].contains("compacting it first"), "{notices:?}");
+    assert!(
+        notices[1].starts_with("compacted the conversation"),
+        "{notices:?}"
+    );
+    let sent = &provider.requests()[3].messages;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].content.len(), 2, "the summary, then the prompt");
+}
+
+/// Answers each prompt's question with the next of its answers.
+#[derive(Debug)]
+struct Loaded(std::sync::Mutex<std::collections::VecDeque<Option<u64>>>);
+
+impl smith_core::ContextProbe for Loaded {
+    fn loaded_context(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Option<smith_core::LoadedContext>> {
+        let tokens = self.0.lock().expect("lock").pop_front().flatten();
+        Box::pin(async move {
+            tokens.map(|tokens| smith_core::LoadedContext {
+                tokens,
+                server: "LM Studio".into(),
+                reload_hint: Some("lms load m --context-length 6000 -y".into()),
+            })
+        })
+    }
+}
+
+/// The context a local server loaded the model with is the window, whatever the config says.
+#[tokio::test]
+async fn the_window_follows_the_context_the_server_loaded() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new(
+        ["one", "two", "three", "four", "five"].map(Step::text),
+    ));
+    let answers = [Some(4000), None, Some(8000), Some(8000), Some(6000)];
+    let probe = Loaded(std::sync::Mutex::new(answers.into()));
+    let mut s = windowed(&fx, provider).with_context_probe(Arc::new(probe), Some(6000));
+    let notices = |events: &[AgentEvent]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Notice { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let (_, events) = run(&mut s, "1").await;
+    assert_eq!(s.config().context_window, Some(4000));
+    assert_eq!(
+        notices(&events),
+        [
+            "LM Studio has m loaded with a 4000 token context, less than the 6000 in the config, so the \
+          conversation is kept within 4000. To use 6000: lms load m --context-length 6000 -y"
+        ]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Usage {
+            context_window: Some(4000),
+            ..
+        }
+    )));
+
+    let (_, events) = run(&mut s, "2").await;
+    assert_eq!(
+        s.config().context_window,
+        Some(4000),
+        "no answer: unchanged"
+    );
+    assert!(notices(&events).is_empty());
+
+    let (_, events) = run(&mut s, "3").await;
+    assert_eq!(
+        s.config().context_window,
+        Some(8000),
+        "more than the config says"
+    );
+    assert_eq!(
+        notices(&events),
+        [
+            "LM Studio has m loaded with a 8000 token context, more than the 6000 in the config: using 8000"
+        ]
+    );
+
+    let (_, events) = run(&mut s, "4").await;
+    assert!(notices(&events).is_empty(), "said once");
+
+    let (_, events) = run(&mut s, "5").await;
+    assert_eq!(s.config().context_window, Some(6000));
+    assert_eq!(
+        notices(&events),
+        ["LM Studio has m loaded with the 6000 token context the config sets"]
+    );
+}
+
+/// Switching models mid-session takes the new model's context window and price from the next request on: the
+/// window the conversation is trimmed to, the one `Usage` reports, and what requests cost. What was spent
+/// stays spent.
+#[tokio::test]
+async fn a_switched_model_brings_its_own_window_and_price() {
+    let fx = fixture(ApprovalMode::Ask);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write_lines(&fx, name, 100);
+    }
+    let read = |id: &str, path: &str| Step::tool(id, "read_file", json!({"path": path}));
+    let p = Arc::new(ScriptedProvider::new([
+        read("c1", "a.txt"),
+        read("c2", "b.txt"),
+        read("c3", "c.txt"),
+        Step::text("read them"),
+        Step::text("on the small model"),
+    ]));
+    let price = Some(Price {
+        input_usd_per_mtok: 10.0,
+        output_usd_per_mtok: 10.0,
+        ..Price::default()
+    });
+    let mut s = session_with(
+        &fx,
+        p.clone(),
+        Limits::default(),
+        vec![],
+        Arc::new(DenyApprovals),
+        price,
+    );
+    let mut cfg = s.config().clone();
+    cfg.context_window = Some(1_000_000);
+    s.switch_model(p.clone(), cfg);
+    let (_, events) = run(&mut s, "read the files").await;
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, AgentEvent::Usage { context_window, .. }
+        if *context_window != Some(1_000_000)))
+    );
+    let spent = s.cost_usd().expect("priced");
+    assert!(spent > 0.0);
+    let results = |req: &smith_providers::ChatRequest| -> Vec<String> {
+        req.messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(result_text)
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(
+        results(&p.requests()[3])
+            .iter()
+            .all(|r| !r.contains("output elided")),
+        "everything fits a 1M window"
+    );
+
+    // A local model: a small window and no price.
+    let mut cfg = s.config().clone();
+    cfg.model = "local".into();
+    cfg.context_window = Some(6000);
+    cfg.price = None;
+    s.switch_model(p.clone(), cfg);
+    let (report, events) = run(&mut s, "and now?").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    let windows: Vec<Option<u64>> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Usage { context_window, .. } => Some(*context_window),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(windows, [Some(6000)], "the new model's window");
+    assert!(
+        results(&p.requests()[4])
+            .iter()
+            .any(|r| r.contains("output elided")),
+        "trimmed to the new window"
+    );
+    assert_eq!(s.cost_usd(), Some(spent), "the new model costs nothing");
+    assert!(events.iter().any(|e| matches!(e,
+        AgentEvent::Usage { cost_usd: Some(c), .. } if *c == spent)));
+}

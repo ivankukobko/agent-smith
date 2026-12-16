@@ -1,0 +1,329 @@
+use std::fs;
+use std::sync::Arc;
+
+use serde_json::json;
+use smith_config::{ApprovalMode, Limits};
+use smith_core::{AgentEvent, CancellationToken, StopReason};
+use smith_providers::mock::{ScriptedProvider, Step};
+use smith_providers::{ContentBlock, ProviderError, Role};
+
+use crate::common::{assert_roles_alternate, fixture, run, session};
+
+#[tokio::test]
+async fn reads_a_file_then_answers() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c1", "read_file", json!({"path": "README.md"})),
+        Step::text("It is 42."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, events) = run(&mut s, "what is the answer?").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    assert_eq!(report.text, "It is 42.");
+    assert_eq!((report.turns, report.tool_calls), (2, 1));
+    assert_eq!(report.usage.total(), 30);
+    assert_eq!(report.cost_usd, None);
+
+    let reqs = p.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].system, "sys");
+    assert_eq!(
+        reqs[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read_file", "glob", "grep"]
+    );
+    let second = &reqs[1].messages;
+    assert_eq!(
+        second.len(),
+        3,
+        "user, assistant tool_use, user tool_result"
+    );
+    match &second[2].content[0] {
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => {
+            assert_eq!(tool_use_id, "c1");
+            assert!(content.contains("The answer is 42."));
+            assert!(!is_error);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(&events[0], AgentEvent::TurnStarted { turn: 1 }));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolCall { name, .. } if name == "read_file"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "It is 42."))
+    );
+}
+
+#[tokio::test]
+async fn unknown_tools_and_denied_paths_become_error_results() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tools(&[
+            ("c1", "rm_rf", json!({})),
+            ("c2", "read_file", json!({"path": ".env"})),
+        ]),
+        Step::text("ok"),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, _) = run(&mut s, "go").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    let results = match &p.requests()[1].messages[2].content[..] {
+        [
+            ContentBlock::ToolResult {
+                content: a,
+                is_error: true,
+                ..
+            },
+            ContentBlock::ToolResult {
+                content: b,
+                is_error: true,
+                ..
+            },
+        ] => (a.clone(), b.clone()),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(
+        results.0.contains("unknown tool \"rm_rf\""),
+        "{}",
+        results.0
+    );
+    assert!(
+        results.1.contains("read_deny") && !results.1.contains("hunter2"),
+        "{}",
+        results.1
+    );
+}
+
+#[tokio::test]
+async fn failed_first_request_rolls_back_history() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::Fail(ProviderError::Network("down".into())),
+        Step::text("hi"),
+    ]));
+    let mut s = session(&fx, p, Limits::default());
+    let err = s
+        .run("go", &mut |_| {}, &CancellationToken::new())
+        .await
+        .expect_err("provider error");
+    assert!(err.to_string().contains("down"));
+    assert!(s.messages().is_empty());
+    let (report, _) = run(&mut s, "go again").await;
+    assert_eq!(report.text, "hi");
+    assert_eq!(s.messages().len(), 2);
+}
+
+#[tokio::test]
+async fn blank_answer_text_is_not_kept() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::text(" \n"),
+        Step::text("answer"),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, _) = run(&mut s, "hi").await;
+    assert_eq!(report.text, "answer");
+    for request in p.requests() {
+        for m in &request.messages {
+            for b in &m.content {
+                if let ContentBlock::Text { text } = b {
+                    assert!(!text.trim().is_empty(), "{:?}", request.messages);
+                }
+            }
+        }
+        assert_roles_alternate(&request.messages);
+    }
+}
+
+#[test]
+fn system_prompt_includes_agents_md() {
+    let fx = fixture(ApprovalMode::Ask);
+    fs::write(
+        fx.ws.root().join("AGENTS.md"),
+        "Run `make check` before finishing.",
+    )
+    .expect("write");
+    let prompt = smith_core::system_prompt(
+        &fx.ws,
+        ApprovalMode::Ask,
+        &["read_file", "grep"],
+        "lmstudio/google/gemma-4-e4b",
+    );
+    assert!(prompt.contains("You run on the model lmstudio/google/gemma-4-e4b."));
+    assert!(prompt.contains("Git repository: no\n"));
+    assert!(prompt.contains("Today's date (UTC): 20"));
+    assert!(prompt.contains("Available tools: read_file, grep"));
+    assert!(prompt.contains("<agents_md>\nRun `make check` before finishing.\n</agents_md>"));
+}
+
+#[test]
+fn workspace_root_prefers_project_then_git() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = dunce::canonicalize(tmp.path()).expect("canon");
+    let deep = root.join("a/b/c");
+    fs::create_dir_all(&deep).expect("mkdir");
+    assert_eq!(smith_core::find_workspace_root(&deep), deep);
+    fs::create_dir_all(root.join("a/.git")).expect("mkdir");
+    assert_eq!(smith_core::find_workspace_root(&deep), root.join("a"));
+    fs::create_dir_all(root.join("a/b/.agent-smith")).expect("mkdir");
+    fs::write(root.join("a/b/.agent-smith/config.toml"), "").expect("write");
+    assert_eq!(smith_core::find_workspace_root(&deep), root.join("a/b"));
+}
+
+fn reasoning_only() -> Step {
+    Step::Events(vec![
+        smith_providers::StreamEvent::ReasoningDelta("hmm".into()),
+        smith_providers::StreamEvent::Finish(smith_providers::FinishReason::EndTurn),
+    ])
+}
+
+#[tokio::test]
+async fn empty_answer_is_nudged_once() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c", "glob", json!({"pattern": "*.md"})),
+        reasoning_only(),
+        Step::text("README.md is the only markdown file."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, events) = run(&mut s, "go").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    assert_eq!(report.text, "README.md is the only markdown file.");
+    assert_eq!(report.turns, 3);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ReasoningDelta { text } if text == "hmm"))
+    );
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { message }
+        if message.contains("no answer after 3 characters of reasoning") && message.contains("asking it to answer"))));
+    // The nudge is merged into the tool-result message so roles keep alternating.
+    let third = &p.requests()[2].messages;
+    assert_eq!(third.len(), 3);
+    assert_eq!(third[2].role, Role::User);
+    assert!(
+        matches!(&third[2].content[..], [ContentBlock::ToolResult { .. }, ContentBlock::Text { text }] if text.contains("no answer and no tool call"))
+    );
+}
+
+#[tokio::test]
+async fn repeated_empty_answers_give_up() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        reasoning_only(),
+        reasoning_only(),
+        Step::text("unused"),
+    ]));
+    let mut s = session(&fx, p, Limits::default());
+    let (report, events) = run(&mut s, "go").await;
+    assert_eq!(
+        (report.stop, report.turns, report.text.as_str()),
+        (StopReason::EndTurn, 2, "")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Notice { message } if message.ends_with("giving up")))
+    );
+    // First prompt message and the nudge were merged into one user message.
+    assert_eq!(s.messages().len(), 1);
+}
+
+fn thinking(signature: &str) -> ContentBlock {
+    ContentBlock::Thinking {
+        thinking: "plan".into(),
+        signature: signature.into(),
+    }
+}
+
+fn thinking_then_tool(signature: &str) -> Step {
+    use smith_providers::{FinishReason, StreamEvent};
+    Step::Events(vec![
+        StreamEvent::ReasoningDelta("plan".into()),
+        StreamEvent::Thinking(thinking(signature)),
+        StreamEvent::ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            input: json!({"path": "README.md"}),
+        },
+        StreamEvent::Finish(FinishReason::ToolUse),
+    ])
+}
+
+fn has_thinking(req: &smith_providers::ChatRequest) -> bool {
+    req.messages
+        .iter()
+        .any(|m| m.content.iter().any(ContentBlock::is_thinking))
+}
+
+/// The model's reasoning goes back with its turn, first, while the conversation and model stay the same.
+#[tokio::test]
+async fn reasoning_goes_back_with_its_turn() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        thinking_then_tool("s1"),
+        Step::text("It is 42."),
+        Step::text("Still 42."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    run(&mut s, "what is the answer?").await;
+    let reqs = p.requests();
+    assert_eq!(reqs[1].messages[1].content[0], thinking("s1"));
+    assert!(matches!(
+        reqs[1].messages[1].content[1],
+        ContentBlock::ToolUse { .. }
+    ));
+
+    // Another model can't read it: switching drops all of it.
+    let mut cfg = s.config().clone();
+    cfg.model = "other".into();
+    s.switch_model(p.clone(), cfg);
+    run(&mut s, "and now?").await;
+    let reqs = p.requests();
+    assert!(!has_thinking(&reqs[2]), "dropped after the switch");
+}
+
+/// A provider that refuses earlier reasoning gets the conversation again without any, once.
+#[tokio::test]
+async fn refused_reasoning_is_dropped_and_the_request_sent_again() {
+    let fx = fixture(ApprovalMode::Ask);
+    let refusal = || {
+        Step::Fail(ProviderError::Http {
+            url: "u".into(),
+            status: 400,
+            body: "messages.1.content.0: Invalid `signature` in `thinking` block".into(),
+        })
+    };
+    let p = Arc::new(ScriptedProvider::new([
+        thinking_then_tool("s1"),
+        refusal(),
+        Step::text("It is 42."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, events) = run(&mut s, "what is the answer?").await;
+    assert_eq!(report.text, "It is 42.");
+    assert_eq!(report.turns, 2, "the refused request is not a turn");
+    let reqs = p.requests();
+    assert!(has_thinking(&reqs[1]));
+    assert!(!has_thinking(&reqs[2]));
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::Notice { message } if message.contains("earlier reasoning"))
+    ));
+    assert!(
+        !s.messages()
+            .iter()
+            .any(|m| m.content.iter().any(ContentBlock::is_thinking))
+    );
+}
