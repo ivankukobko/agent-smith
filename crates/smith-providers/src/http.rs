@@ -152,19 +152,8 @@ async fn error_body(mut resp: reqwest::Response, idle: Duration) -> String {
         }
     }
     let mut body = String::from_utf8_lossy(&bytes).into_owned();
-    truncate(&mut body, MAX_ERROR_BODY);
+    smith_config::truncate_bytes(&mut body, MAX_ERROR_BODY);
     body
-}
-
-fn truncate(s: &mut String, max: usize) {
-    if s.len() > max {
-        let mut cut = max;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-        s.push('…');
-    }
 }
 
 /// Turns SSE events into provider events. Implementations push into `out`.

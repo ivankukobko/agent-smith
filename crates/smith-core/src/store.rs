@@ -296,10 +296,7 @@ pub fn title_of(messages: &[Message]) -> String {
         .map(Message::text)
         .unwrap_or_default();
     let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut title: String = line.chars().take(TITLE_CHARS).collect();
-    if title.len() < line.len() {
-        title.push('…');
-    }
+    let mut title = smith_config::truncate_chars(&line, TITLE_CHARS);
     if title.is_empty() {
         title = "(no prompt)".to_owned();
     }

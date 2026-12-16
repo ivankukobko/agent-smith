@@ -141,10 +141,7 @@ fn trust_review(loaded: &LoadedConfig) -> Result<Option<Review>> {
     }
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if text.len() > REVIEW_BYTES {
-        let mut cut = REVIEW_BYTES;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = smith_config::floor_char_boundary(&text, REVIEW_BYTES);
         text.truncate(cut);
         text.push_str("\n… (cut; read the whole file before trusting it)");
     }

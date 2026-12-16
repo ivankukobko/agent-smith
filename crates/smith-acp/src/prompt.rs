@@ -51,10 +51,7 @@ pub fn prompt_parts(blocks: &[acp::ContentBlock]) -> PromptParts {
                         text.push_str(" [context omitted: prompt context size limit reached]");
                     } else {
                         let snippet = if body.len() > remaining {
-                            let mut cut = remaining;
-                            while !body.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
+                            let cut = smith_config::floor_char_boundary(&body, remaining);
                             format!(
                                 "{}\n[… truncated to fit prompt context limit]",
                                 &body[..cut]

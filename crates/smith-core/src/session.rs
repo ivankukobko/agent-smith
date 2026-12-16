@@ -829,7 +829,7 @@ impl Session {
             id,
             name: "shell".into(),
             is_error: !passed,
-            output: clip_chars(&output, EVENT_OUTPUT_CHARS),
+            output: smith_config::truncate_chars(&output, EVENT_OUTPUT_CHARS),
         });
         Some((output, passed))
     }
@@ -2007,7 +2007,7 @@ impl Session {
                         id: event_id,
                         name: name.clone(),
                         is_error,
-                        output: clip_chars(&output, EVENT_OUTPUT_CHARS),
+                        output: smith_config::truncate_chars(&output, EVENT_OUTPUT_CHARS),
                     });
                     if name == smith_tools::TODO_TOOL
                         && !is_error
@@ -2430,14 +2430,8 @@ pub(crate) fn truncate_middle(s: String, max: usize) -> String {
     if s.len() <= max {
         return s;
     }
-    let floor = |mut i: usize| {
-        while !s.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
-    };
-    let head_end = floor(max * 2 / 3);
-    let tail_start = floor(s.len() - (max - max * 2 / 3));
+    let head_end = smith_config::floor_char_boundary(&s, max * 2 / 3);
+    let tail_start = smith_config::floor_char_boundary(&s, s.len() - (max - max * 2 / 3));
     let tail_start = tail_start.max(head_end);
     format!(
         "{}\n[... {} bytes omitted: output is limited to {max} bytes; ask for less, e.g. a line range ...]\n{}",
@@ -2445,13 +2439,6 @@ pub(crate) fn truncate_middle(s: String, max: usize) -> String {
         tail_start - head_end,
         &s[tail_start..]
     )
-}
-
-fn clip_chars(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s.to_owned(),
-    }
 }
 
 #[cfg(test)]
