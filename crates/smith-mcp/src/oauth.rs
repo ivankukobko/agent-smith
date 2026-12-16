@@ -328,6 +328,28 @@ async fn discover(
     target: &OAuthTarget,
     resource: &Url,
 ) -> Result<AuthServer, McpError> {
+    let challenge = probe_www_authenticate(http, target, resource).await?;
+    let challenge_scopes: Vec<String> = auth_param(&challenge, "scope")
+        .map(|s| s.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let (issuer, supported) = discover_resource_metadata(http, resource, &challenge).await?;
+    let server = discover_auth_server(http, resource, &issuer).await?;
+    validate_auth_endpoints(&server, resource)?;
+    Ok(AuthServer {
+        scopes: if challenge_scopes.is_empty() {
+            supported
+        } else {
+            challenge_scopes
+        },
+        ..server
+    })
+}
+
+async fn probe_www_authenticate(
+    http: &OAuthHttp,
+    target: &OAuthTarget,
+    resource: &Url,
+) -> Result<String, McpError> {
     // An unauthenticated request should get a 401 naming the resource metadata.
     let mut probe = http
         .client
@@ -353,20 +375,23 @@ async fn discover(
             target.name
         )));
     }
-    let challenge = probe
+    Ok(probe
         .headers()
         .get(WWW_AUTHENTICATE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
-        .to_owned();
-    let challenge_scopes: Vec<String> = auth_param(&challenge, "scope")
-        .map(|s| s.split_whitespace().map(str::to_owned).collect())
-        .unwrap_or_default();
+        .to_owned())
+}
 
+async fn discover_resource_metadata(
+    http: &OAuthHttp,
+    resource: &Url,
+    challenge: &str,
+) -> Result<(String, Vec<String>), McpError> {
     let origin = resource.origin().ascii_serialization();
     let path = resource.path().trim_end_matches('/');
     let mut candidates = Vec::new();
-    if let Some(url) = auth_param(&challenge, "resource_metadata") {
+    if let Some(url) = auth_param(challenge, "resource_metadata") {
         candidates.push(url);
     }
     if !path.is_empty() {
@@ -375,8 +400,7 @@ async fn discover(
         ));
     }
     candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
-    let metadata = first_json(http, resource, &candidates).await;
-    let (issuer, supported) = match &metadata {
+    match &first_json(http, resource, &candidates).await {
         Some((from, m)) => {
             // RFC 9728 §3.3: metadata for another resource (another server's, say) must not be used.
             let claimed = m["resource"].as_str().unwrap_or_default();
@@ -385,18 +409,25 @@ async fn discover(
                     "the resource metadata at {from} is for {claimed:?}, not {resource}; refusing to sign in"
                 )));
             }
-            (
+            Ok((
                 m["authorization_servers"][0]
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| origin.clone()),
                 strings(&m["scopes_supported"]),
-            )
+            ))
         }
         // Servers from before RFC 9728 are their own authorization server.
-        None => (origin.clone(), Vec::new()),
-    };
-    let issuer_url = Url::parse(&issuer)
+        None => Ok((origin, Vec::new())),
+    }
+}
+
+async fn discover_auth_server(
+    http: &OAuthHttp,
+    resource: &Url,
+    issuer: &str,
+) -> Result<AuthServer, McpError> {
+    let issuer_url = Url::parse(issuer)
         .map_err(|e| McpError::Protocol(format!("bad issuer {issuer:?}: {e}")))?;
     if !oauth_endpoint_allowed(&issuer_url, resource) {
         return Err(McpError::Protocol(format!(
@@ -417,7 +448,7 @@ async fn discover(
             format!("{issuer_origin}{issuer_path}/.well-known/openid-configuration"),
         ]
     };
-    let server = match first_json(http, resource, &candidates).await {
+    match first_json(http, resource, &candidates).await {
         Some((from, m)) => {
             // RFC 8414 §3.3: the metadata must be the issuer's own, or another server could pose as it.
             let claimed = m["issuer"].as_str().unwrap_or_default();
@@ -434,7 +465,7 @@ async fn discover(
                     "the authorization server doesn't support PKCE with S256".into(),
                 ));
             }
-            AuthServer {
+            Ok(AuthServer {
                 authorization_endpoint: m["authorization_endpoint"]
                     .as_str()
                     .ok_or_else(|| McpError::Protocol("no authorization_endpoint".into()))?
@@ -445,16 +476,19 @@ async fn discover(
                     .to_owned(),
                 registration_endpoint: m["registration_endpoint"].as_str().map(str::to_owned),
                 scopes: Vec::new(),
-            }
+            })
         }
         // The defaults of the 2025-03-26 spec.
-        None => AuthServer {
+        None => Ok(AuthServer {
             authorization_endpoint: format!("{issuer_origin}/authorize"),
             token_endpoint: format!("{issuer_origin}/token"),
             registration_endpoint: Some(format!("{issuer_origin}/register")),
             scopes: Vec::new(),
-        },
-    };
+        }),
+    }
+}
+
+fn validate_auth_endpoints(server: &AuthServer, resource: &Url) -> Result<(), McpError> {
     for endpoint in [&server.authorization_endpoint, &server.token_endpoint]
         .into_iter()
         .chain(server.registration_endpoint.as_ref())
@@ -466,14 +500,7 @@ async fn discover(
             )));
         }
     }
-    Ok(AuthServer {
-        scopes: if challenge_scopes.is_empty() {
-            supported
-        } else {
-            challenge_scopes
-        },
-        ..server
-    })
+    Ok(())
 }
 
 /// The first of `urls` that answers 200 with a JSON object, and where it came from. The server named the first of
