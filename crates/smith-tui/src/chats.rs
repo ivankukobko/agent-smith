@@ -8,7 +8,8 @@ use tokio::sync::mpsc;
 
 use crate::approvals::{Ask, Remembered, answer, show_next};
 use crate::toast::ToastKind;
-use crate::{App, Entry, Forking, Host, Job, NewChat, Report, app, worker};
+use crate::worker::{Forking, Job, NewChat, Report, worker};
+use crate::{App, Entry, Host, app};
 
 /// One chat: its screen state, the task that owns its session, and its approvals.
 pub(crate) struct Chat {
