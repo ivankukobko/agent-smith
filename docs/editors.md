@@ -67,7 +67,7 @@ require("codecompanion").setup({
 - `session/cancel` (a prompt sent right after a cancel waits for it);
 - images and attached files;
 - limit/stuck stop reasons shown to the user;
-- `/goal`, `/compact` and your [custom commands](customizing.md#custom-commands).
+- `/goal`, `/compact`, `/context [all]` (what fills the context window, by category, as a text table; no model call) and your [custom commands](customizing.md#custom-commands). A project command can't take the place of a built-in one.
 
 **Saved chats.** Chats are saved as in the [terminal UI](terminal-ui.md#saved-conversations), titled by their
 first prompt. The editor's history lists them (`session/list`), reopens one with its messages shown again

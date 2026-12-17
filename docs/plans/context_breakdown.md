@@ -1,6 +1,6 @@
 # Plan: a context breakdown (`/context` and the side panel)
 
-Status: phases 1 (core), 2 (`/context`) and 3 (panel) implemented; phase 4 not yet.
+Status: all four phases implemented.
 
 ## Goal
 
@@ -145,7 +145,7 @@ Each phase ships on its own.
    hint appears only when its condition holds, hostile names are cleaned.
 3. **Panel.** The section, `Target::Context`, staleness and refresh, narrow layout. Panel tests next to the
    existing ones (`shows_the_server_and_flags_a_context_mismatch` is the model).
-4. **Editors (optional).** `/context` as a text reply over ACP, in `crates/smith-acp` and
+4. **Editors (done).** The page text moved into `smith-core` (`context_report`) so both frontends share it. `/context` as a text reply over ACP, in `crates/smith-acp` and
    `crates/smith-cli/src/acp.rs`, plus an `acp.rs` test.
 
 After each phase: `cargo fmt --all`, `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets`,

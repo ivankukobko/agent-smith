@@ -688,7 +688,7 @@ fn context_lines(
 ) -> Vec<Line<'static>> {
     use smith_core::PartKind;
 
-    use crate::context_view::{FREE, RESERVED, bar, glyph};
+    use smith_core::{FREE, RESERVED, context_bar as bar, context_glyph as glyph};
 
     let dim = palette.dim();
     let short = |kind: PartKind| match kind {

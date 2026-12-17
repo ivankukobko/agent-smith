@@ -603,13 +603,20 @@ impl Shared {
                 .input(acp::AvailableCommandInput::Unstructured(
                     acp::UnstructuredCommandInput::new("[what to keep especially]"),
                 )),
+                acp::AvailableCommand::new(
+                    "context",
+                    "Show what fills the context window, by category: system prompt, tools, skills, messages",
+                )
+                .input(acp::AvailableCommandInput::Unstructured(
+                    acp::UnstructuredCommandInput::new("[all]"),
+                )),
             ];
-            // The custom commands of this workspace and the user's (`/goal` and `/compact` are built in).
+            // The custom commands of this workspace and the user's (`/goal`, `/compact` and `/context` are built in).
             commands.extend(
                 custom
                     .commands
                     .iter()
-                    .filter(|c| c.name != "goal" && c.name != "compact")
+                    .filter(|c| !matches!(c.name.as_str(), "goal" | "compact" | "context"))
                     .map(|c| {
                         let command = acp::AvailableCommand::new(&c.name, &c.description);
                         match &c.argument_hint {
@@ -1062,14 +1069,16 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
         terminals: Some(&slot.terminals),
         diffs: Some(&slot.diffs),
     };
-    // Built-in `/goal` and `/compact` are parsed strictly from `typed_text` (never from embedded file
+    // Built-in `/goal`, `/compact` and `/context` are parsed strictly from `typed_text` (never from embedded file
     // context) and cannot be shadowed by untrusted project commands.
     let matches_cmd = |t: &str, cmd: &str| {
         t.trim_start()
             .strip_prefix(cmd)
             .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
     };
-    let is_builtin = matches_cmd(typed_text, "/goal") || matches_cmd(typed_text, "/compact");
+    let is_builtin = ["/goal", "/compact", "/context"]
+        .iter()
+        .any(|cmd| matches_cmd(typed_text, cmd));
     let expanded = if is_builtin {
         None
     } else {
@@ -1120,6 +1129,26 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
         } else {
             acp::StopReason::EndTurn
         }));
+    }
+    // `/context [all]`: what fills the window, from what the session holds (no model call). A code block keeps
+    // the bar and columns as they are; no line of the report starts with a fence.
+    if expanded.is_none()
+        && let Some(arg) = typed_text
+            .trim_start()
+            .strip_prefix("/context")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
+        let message = match arg.trim() {
+            "" | "all" => format!(
+                "```text\n{}\n```\n",
+                smith_core::context_report(&session.context_breakdown(), arg.trim() == "all")
+            ),
+            _ => "Usage: /context [all]\n".to_owned(),
+        };
+        updates.send(acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new(text_block(message)),
+        ));
+        return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
     }
     let full_text = format!(
         "{}{embedded_context}",

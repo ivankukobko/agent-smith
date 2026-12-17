@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 mod breakdown;
+mod breakdown_text;
 mod commands;
 mod compact;
 mod context;
@@ -29,6 +30,9 @@ mod subagent;
 mod tool_search;
 
 pub use breakdown::{ContextBreakdown, ContextItem, ContextPart, PartKind};
+pub use breakdown_text::{
+    FREE, RESERVED, bar as context_bar, glyph as context_glyph, report as context_report,
+};
 pub use commands::{CommandSource, Commands, CustomCommand, PROJECT_COMMANDS_DIR, load_commands};
 pub use compact::Compacted;
 pub use goal::{BLOCKED_MARK, DONE_MARK, Goal, GoalOutcome, GoalReport, GoalState, STALL_ROUNDS};
