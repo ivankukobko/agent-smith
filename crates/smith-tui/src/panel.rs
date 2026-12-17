@@ -114,6 +114,8 @@ impl Default for Panel {
 /// What a click on a panel line does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    /// Open the `/context` page.
+    Context,
     /// Switch to the chat at this index.
     Chat(usize),
     /// Open this saved conversation in a new chat.
@@ -476,6 +478,12 @@ pub fn lines(
             out.push(row("context", value, Style::new()));
         }
     }
+    // What fills the window, under the gauge: a click opens the whole page.
+    let context_start = out.len();
+    if let Some(b) = &app.context {
+        out.extend(context_lines(b, width, palette));
+    }
+    let context_rows = out.len() - context_start;
     if let (Some(real), Some(set)) = (loaded.and_then(|m| m.context), configured)
         && real != set
     {
@@ -663,10 +671,61 @@ pub fn lines(
         out.push(Line::from(Span::styled("F2 or /panel hides this", dim)));
     }
     let (mut lines, mut targets): (Vec<_>, Vec<_>) = top.into_iter().unzip();
-    targets.extend(std::iter::repeat_n(None, out.len()));
+    targets.extend((0..out.len()).map(|i| {
+        (i >= context_start && i < context_start + context_rows).then_some(Target::Context)
+    }));
     lines.extend(out);
     let (out, targets) = (lines, targets);
     (out, targets)
+}
+
+/// The panel's share of the context breakdown: a bar, then a row per category with its tokens and percent of
+/// the window (the percent drops first when the panel is narrow). Categories with nothing in them are left out.
+fn context_lines(
+    b: &smith_core::ContextBreakdown,
+    width: usize,
+    palette: Palette,
+) -> Vec<Line<'static>> {
+    use smith_core::PartKind;
+
+    use crate::context_view::{FREE, RESERVED, bar, glyph};
+
+    let dim = palette.dim();
+    let short = |kind: PartKind| match kind {
+        PartKind::SystemPrompt => "System",
+        PartKind::ProjectInstructions => "AGENTS.md",
+        PartKind::Tools => "Tools",
+        PartKind::McpTools => "MCP tools",
+        PartKind::Skills => "Skills",
+        PartKind::Prompts => "Prompts",
+        PartKind::Replies => "Replies",
+        PartKind::ToolCalls => "Tool calls",
+        PartKind::ToolResults => "Results",
+        PartKind::Images => "Images",
+        PartKind::DeferredTools => "Not loaded",
+    };
+    let with_percent = width >= 28;
+    let row = |mark: char, name: &str, tokens: u64, style: Style| {
+        let mut text = format!("{mark} {name:<11}{:>6}", short_count(tokens));
+        if with_percent && let Some(p) = b.percent(tokens) {
+            text.push_str(&format!(" {p:>3}%"));
+        }
+        Line::from(Span::styled(truncate(&text, width), style))
+    };
+    let mut out = vec![Line::from(Span::styled(
+        format!("[{}]", bar(b, width.saturating_sub(2).max(1))),
+        dim,
+    ))];
+    out.extend(
+        b.parts
+            .iter()
+            .map(|p| row(glyph(p.kind), short(p.kind), p.tokens, Style::new())),
+    );
+    if b.window.is_some() {
+        out.push(row(RESERVED, "Reserved", b.reserved, dim));
+        out.push(row(FREE, "Free", b.free().unwrap_or(0), dim));
+    }
+    out
 }
 
 /// The "Goal" section: the round, the goal (two lines at most) and where it stands. Empty without a goal.
@@ -1127,5 +1186,78 @@ mod tests {
         // A short panel lists fewer saved conversations.
         let (short, _) = super::lines(&app, &panel, 33, 12, now);
         assert!(text(&short).iter().all(|l| !l.contains("old one")));
+    }
+
+    fn breakdown() -> smith_core::ContextBreakdown {
+        use smith_core::{ContextBreakdown, ContextPart, PartKind};
+        let part = |kind, tokens| ContextPart {
+            kind,
+            tokens,
+            items: Vec::new(),
+        };
+        ContextBreakdown {
+            window: Some(10_000),
+            reported: None,
+            calibrated: false,
+            parts: vec![
+                part(PartKind::SystemPrompt, 1_200),
+                part(PartKind::McpTools, 1_500),
+                part(PartKind::ToolResults, 3_000),
+            ],
+            used: 5_700,
+            reserved: 1_000,
+            compact_at: None,
+            deferred: part(PartKind::DeferredTools, 0),
+        }
+    }
+
+    #[test]
+    fn shows_what_fills_the_context_and_a_click_opens_the_page() {
+        let mut app = App::new(Status {
+            context: Some((5_700, Some(10_000))),
+            ..Status::default()
+        });
+        let panel = Panel::default();
+        let none = text(&lines(&app, &panel, 33, 60, 0).0);
+        assert!(!none.iter().any(|l| l.contains("System")), "{none:#?}");
+
+        app.context = Some(Box::new(breakdown()));
+        let (lines, targets) = lines(&app, &panel, 33, 60, 0);
+        let shown = text(&lines);
+        let find = |s: &str| shown.iter().position(|l| l.contains(s)).expect(s);
+        assert!(shown[find("System")].contains("1.2k") && shown[find("System")].contains("12%"));
+        assert!(shown[find("MCP tools")].contains("15%"), "{shown:#?}");
+        assert!(shown[find("Results")].contains("30%"));
+        assert!(shown[find("Free")].contains("3.3k"));
+        // Nothing to show is left out.
+        assert!(
+            !shown
+                .iter()
+                .any(|l| l.contains("Images") || l.contains("Skills"))
+        );
+        // The bar and every row open the page; the model section above does not.
+        let bar = shown.iter().position(|l| l.starts_with('[')).expect("bar");
+        for target in &targets[bar..=find("Free")] {
+            assert_eq!(target, &Some(Target::Context), "{shown:#?}");
+        }
+        assert_eq!(targets[bar - 1], None);
+        assert_eq!(targets[find("Free") + 1], None);
+    }
+
+    #[test]
+    fn a_narrow_panel_drops_the_percent_and_keeps_to_its_width() {
+        let mut app = App::new(Status::default());
+        app.context = Some(Box::new(breakdown()));
+        let width = 24;
+        let shown = text(&lines(&app, &Panel::default(), width, 60, 0).0);
+        let row = shown.iter().find(|l| l.contains("MCP tools")).expect("row");
+        assert!(row.contains("1.5k") && !row.contains('%'), "{row}");
+        assert!(
+            shown
+                .iter()
+                .filter(|l| l.contains("1.") || l.starts_with('['))
+                .all(|l| l.chars().count() <= width),
+            "{shown:#?}"
+        );
     }
 }

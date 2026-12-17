@@ -1,6 +1,6 @@
 # Plan: a context breakdown (`/context` and the side panel)
 
-Status: phases 1 (core) and 2 (`/context`) implemented; phases 3 and 4 not yet.
+Status: phases 1 (core), 2 (`/context`) and 3 (panel) implemented; phase 4 not yet.
 
 ## Goal
 
@@ -106,8 +106,9 @@ the total wrong by tens of percent but keeps the proportions, which is what the 
 - A click on the section (a new `Target::Context`) opens `/context`.
 - Narrow panel (24 columns): labels shorten, the bar keeps its length, the percent drops before the label does.
   It scrolls like the rest.
-- Refresh: the panel asks for a breakdown only while shown, and only when the chat's history changed since the
-  last one (`context_stale`, set on `Report::Finished`, compaction, `/clear`, `/undo`, `/rewind`, resume and a
+- Refresh (as built): the worker sends a breakdown after every job, so it is always current when the panel is
+  opened and nothing tracks staleness; the cost is a byte count over the history per job. The original design
+  (below) asked only while shown (`context_stale`, set on `Report::Finished`, compaction, `/clear`, `/undo`, `/rewind`, resume and a
   model switch, the way `recent_stale` works). The request queues behind a running prompt, so during a prompt the
   panel keeps its last breakdown while the footer gauge keeps moving from `Usage` events.
 - The footer stays as it is.

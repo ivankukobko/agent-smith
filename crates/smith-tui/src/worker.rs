@@ -119,6 +119,8 @@ pub(crate) enum Report {
     Todos(Vec<smith_core::Todo>),
     /// What fills the context window, for `/context`; whether to list every item.
     Context(Box<smith_core::ContextBreakdown>, bool),
+    /// The same, sent after every job for the side panel, which shows it without being asked.
+    Breakdown(Box<smith_core::ContextBreakdown>),
     Commands(smith_core::Commands),
     Compacted(Result<smith_core::Compacted, String>),
     /// `/reload` is done: the context the model is loaded with and what happened.
@@ -277,6 +279,8 @@ pub(crate) async fn worker(
         *template.lock().unwrap_or_else(PoisonError::into_inner) = session.template();
         // The to-do list follows the conversation: resumed, rewound or cleared.
         let _ = out.send(Report::Todos(session.todos()));
+        // What fills the context window follows the conversation too, for the side panel.
+        let _ = out.send(Report::Breakdown(Box::new(session.context_breakdown())));
         // Custom commands are read again after every job, so new and changed files show up.
         let _ = out.send(Report::Commands(session.custom_commands()));
         if !prompt {

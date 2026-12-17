@@ -922,6 +922,13 @@ fn handle_left_click(
                 Control::Close
             }
         }
+        (None, Some(panel::Target::Context)) => {
+            if drawer_open {
+                panel.shown = false;
+            }
+            chat.send(worker::Job::Context(false));
+            Control::Stay
+        }
         (None, Some(panel::Target::Saved(id))) => {
             if drawer_open {
                 panel.shown = false;

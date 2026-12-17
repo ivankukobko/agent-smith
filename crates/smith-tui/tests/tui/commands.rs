@@ -565,6 +565,8 @@ async fn context_opens_the_breakdown() {
         assert!(page.contains(wanted), "{wanted}: {page}");
     }
     assert!(screen(&terminal).contains("Context"));
+    // The side panel is fed after every job, not only by the command.
+    assert!(app.context.is_some());
 
     // Anything but `all` is a usage error, not a page.
     let (approver, inbox) = approvals();

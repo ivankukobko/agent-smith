@@ -444,6 +444,7 @@ pub(crate) fn on_report(
         Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
         Report::RewindPoints(points) => app.open_rewind(points),
         Report::Todos(items) => app.todos = items,
+        Report::Breakdown(breakdown) => app.context = Some(breakdown),
         Report::Context(breakdown, all) => {
             app.viewer = Some(crate::context_view::page(&breakdown, all));
         }

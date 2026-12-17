@@ -281,7 +281,10 @@ F2 or `/panel` (docked on the right in windows at least 100 columns wide, or as 
 3. **Model**: how fast it answered the last request (tokens a second, and the wait for the first one) and how
    full its context is. For a model on LM Studio, Ollama or llama.cpp on this machine: what that server has
    loaded (size, quantization, the context it was loaded with, flagged when your config says otherwise, and
-   when it unloads).
+   when it unloads). Under the gauge, a bar and a row per category of what fills the window (system prompt,
+   `AGENTS.md`, tools, MCP tools, results, and so on, with the answer's reserve and what is free); click it for
+   the `/context` page. It is read after each prompt or command, so while a prompt runs it shows the state
+   before it. On a narrow panel the percentages drop first.
 4. **System**: CPU, memory and GPU use with a short history (the GPU from `ioreg` on macOS, `nvidia-smi` or the
    AMD driver on Linux).
 

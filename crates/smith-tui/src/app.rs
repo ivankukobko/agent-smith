@@ -420,6 +420,8 @@ pub struct App {
     pub rewind_points: Vec<smith_core::RewindPoint>,
     /// The model's to-do list in this chat, newest version.
     pub todos: Vec<smith_core::Todo>,
+    /// What filled the context window after the last job, for the side panel.
+    pub context: Option<Box<smith_core::ContextBreakdown>>,
     /// Tells you when prompts finish or approvals wait (the app sets it; tests leave it unset).
     pub notifier: Option<crate::notify::Notifier>,
     /// Copies text to the terminal clipboard via OSC 52 (the app sets it; tests can inject a mock).

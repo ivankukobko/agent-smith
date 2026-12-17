@@ -18,7 +18,7 @@ const NOTABLE_PERCENT: u64 = 10;
 /// Past this percent of the window, the conversation is close to full.
 const FULL_PERCENT: u64 = 80;
 
-fn glyph(kind: PartKind) -> char {
+pub(crate) fn glyph(kind: PartKind) -> char {
     match kind {
         PartKind::SystemPrompt => '█',
         PartKind::ProjectInstructions => '▓',
@@ -50,19 +50,20 @@ fn label(kind: PartKind) -> &'static str {
     }
 }
 
-const FREE: char = '·';
-const RESERVED: char = '~';
+pub(crate) const FREE: char = '·';
+pub(crate) const RESERVED: char = '~';
 const COMPACT_MARK: char = '|';
 
 /// The bar: one run of cells per category, then the reserve, then what is free, with `|` where automatic
 /// compaction starts. Without a window the bar is the used part only.
-fn bar(b: &ContextBreakdown) -> String {
+pub(crate) fn bar(b: &ContextBreakdown, width: usize) -> String {
+    let width = width.max(1);
     let total = b.window.unwrap_or(b.used).max(1);
-    let mut cells: Vec<char> = Vec::with_capacity(BAR);
+    let mut cells: Vec<char> = Vec::with_capacity(width);
     let mut sofar = 0u64;
     let push_to = |cells: &mut Vec<char>, upto: u64, c: char| {
-        let end = ((upto as f64 / total as f64) * BAR as f64).round() as usize;
-        while cells.len() < end.min(BAR) {
+        let end = ((upto as f64 / total as f64) * width as f64).round() as usize;
+        while cells.len() < end.min(width) {
             cells.push(c);
         }
     };
@@ -76,10 +77,10 @@ fn bar(b: &ContextBreakdown) -> String {
         push_to(&mut cells, reserve_start, FREE);
         push_to(&mut cells, window, RESERVED);
     }
-    cells.resize(BAR, FREE);
+    cells.resize(width, FREE);
     if let (Some(at), Some(window)) = (b.compact_at, b.window) {
-        let i = ((at as f64 / window.max(1) as f64) * BAR as f64) as usize;
-        if let Some(cell) = cells.get_mut(i.min(BAR - 1)) {
+        let i = ((at as f64 / window.max(1) as f64) * width as f64) as usize;
+        if let Some(cell) = cells.get_mut(i.min(width - 1)) {
             *cell = COMPACT_MARK;
         }
     }
@@ -183,7 +184,7 @@ pub(crate) fn page(b: &ContextBreakdown, all: bool) -> Viewer {
             short_count(b.used)
         ),
     });
-    lines.push(format!("[{}]", bar(b)));
+    lines.push(format!("[{}]", bar(b, BAR)));
     if b.compact_at.is_some() {
         lines.push(format!(
             "  {COMPACT_MARK} compacts automatically here   {RESERVED} kept for the answer   {FREE} free"
@@ -291,21 +292,21 @@ mod tests {
             part(PartKind::SystemPrompt, 2_000, &[]),
             part(PartKind::ToolResults, 3_000, &[]),
         ]);
-        let bar = bar(&b);
+        let bar = bar(&b, BAR);
         assert_eq!(bar.chars().count(), BAR);
         assert!(bar.starts_with("█████████"), "{bar}");
         assert!(bar.ends_with("~~~~"), "{bar}");
         assert!(bar.contains('▟') && bar.contains(FREE));
         // Even a full window keeps to the width.
         let full = breakdown(vec![part(PartKind::Tools, 50_000, &[])]);
-        assert_eq!(super::bar(&full).chars().count(), BAR);
+        assert_eq!(super::bar(&full, BAR).chars().count(), BAR);
     }
 
     #[test]
     fn the_compaction_mark_sits_at_its_share_of_the_window() {
         let mut b = breakdown(vec![part(PartKind::SystemPrompt, 1_000, &[])]);
         b.compact_at = Some(5_000);
-        let bar = bar(&b);
+        let bar = bar(&b, BAR);
         assert_eq!(bar.chars().position(|c| c == COMPACT_MARK), Some(BAR / 2));
     }
 

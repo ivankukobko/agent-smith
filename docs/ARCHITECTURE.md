@@ -293,6 +293,11 @@ Rules that hold the shape together:
       with a notice comparing it with the configured `context_window`. `/reload [tokens]` (`Host::reload_model`) loads the model
       again through LM Studio's `/api/v1/models/unload` and `/load` (unload first, so two copies never share
       memory) and sets the session's window to the loaded `context_length`.
+  19. *(done)* Context breakdown. `Session::context_breakdown` sizes what the next request would carry, by
+      category (system prompt, `AGENTS.md`, built-in, MCP and skill tool definitions, and the history split into
+      prompts, replies, tool calls, tool results and images), from the session's own data: no request, no tool,
+      no approval. Bytes become tokens with the bytes-per-token figure the provider's counts taught the budget.
+      `/context` shows it as a page; the worker also sends it after every job for the side panel.
 - **Phase 6.** *(done)* Compaction and session resume (above); stuck detection beyond identical calls (below).
   *(done)* Reasoning round-trip: Anthropic models get adaptive thinking on 4.6 and later (a `budget_tokens`
   budget from the effort before that); `thinking` and `redacted_thinking` blocks keep their signatures and go
