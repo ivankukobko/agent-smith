@@ -21,6 +21,7 @@ smith                          # or: smith --model ollama/qwen3-coder --approval
 - [Sessions the agent starts](#sessions-the-agent-starts)
 - [Saved conversations](#saved-conversations)
 - [The side panel](#the-side-panel)
+- [Reading the context page](#reading-the-context-page)
 - [Notifications](#notifications)
 - [First run](#first-run)
 - [Untrusted projects](#untrusted-projects)
@@ -289,6 +290,50 @@ F2 or `/panel` (docked on the right in windows at least 100 columns wide, or as 
    AMD driver on Linux).
 
 It refreshes every 2 seconds, and only while shown. Servers are only asked when they're on a loopback address.
+
+## Reading the context page
+
+`/context` (or a click on the panel's context rows) answers "what is using my window?". A sample:
+
+```text
+7.7k of 10.0k tokens used (77%)
+[██████▓▓▓▓▓▒▒▒▒░░░░░░░░▟▟▟▟▟▟▟▟▟▟▟▟▟▟·|····~~~~~]
+  | compacts automatically here   ~ kept for the answer   · free
+
+█ System prompt                         1.2k   12%
+▓ Project instructions (AGENTS.md)      1.1k   11%
+▒ Tools                                  900    9%
+      shell                              300
+░ MCP tools                             1.5k   15%
+      github                             900
+▟ Tool results                          3.0k   30%
+      read_file                         2.0k
+~ Kept for the answer                   1.0k   10%
+· Free                                  1.3k   13%
+```
+
+- **The bar** is the whole window, left to right, one glyph per category (the same glyph marks its row). Colour
+  isn't used, so it reads the same in any terminal and copies cleanly (`c`).
+- **Used** is what the next request would carry: the system prompt, `AGENTS.md`, the definitions of tools, MCP
+  tools and skills, and the conversation split into your prompts, the model's replies, its tool calls, tool
+  results and images. Tool and MCP lists show the largest few (MCP tools by server); `/context all` lists every
+  item, and tool results name the message they are in.
+- **Kept for the answer** is room held back for the reply and a safety margin, so a request never fills the
+  window. The `|` in the bar is where automatic compaction starts (see [`/compact`](#commands)).
+- **Not loaded yet**: MCP tools that load on demand aren't sent until the model asks for them with
+  `tool_search`, so they aren't counted; the page lists them under the table.
+- **The numbers are estimates.** smith sizes each part and converts bytes to tokens with a figure it learns from
+  the token counts your provider reports, so after the first request they track the real tokenizer. The page says
+  whether a count has been learned yet and shows the provider's last count for comparison. Totals can be off by
+  tens of percent with an unusual tokenizer, but the shares between categories stay meaningful.
+- **Tips** appear only when a category is large:
+  - MCP tools over 10% of the window: set `tool_loading = "lazy"` under `[mcp]` so they load on demand;
+  - tool results over half of what is used: `/compact`, or let old output drop out when the window fills;
+  - `AGENTS.md` over 10%: a shorter file leaves more room;
+  - a nearly full window: `/compact`.
+
+In an editor, `/context [all]` gives the same table as a message ([Editors](editors.md)). Nothing is sent to the
+model to make it.
 
 ## Notifications
 
