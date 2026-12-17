@@ -41,6 +41,8 @@ pub(crate) enum Job {
         cancel: CancellationToken,
     },
     Diff,
+    /// The context breakdown; whether to list every item.
+    Context(bool),
     Sessions,
     /// Deletes a saved conversation, then shows the list again.
     DeleteSession(String),
@@ -115,6 +117,8 @@ pub(crate) enum Report {
     Resumed(Vec<Entry>, String),
     RewindPoints(Vec<smith_core::RewindPoint>),
     Todos(Vec<smith_core::Todo>),
+    /// What fills the context window, for `/context`; whether to list every item.
+    Context(Box<smith_core::ContextBreakdown>, bool),
     Commands(smith_core::Commands),
     Compacted(Result<smith_core::Compacted, String>),
     /// `/reload` is done: the context the model is loaded with and what happened.
@@ -252,6 +256,9 @@ pub(crate) async fn worker(
             }
             Job::Diff => {
                 handle_diff(&session, &models, &out);
+            }
+            Job::Context(all) => {
+                let _ = out.send(Report::Context(Box::new(session.context_breakdown()), all));
             }
             Job::SetMode { mode, previous } => {
                 handle_set_mode(&mut session, &models, mode, previous, &out);

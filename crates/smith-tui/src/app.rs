@@ -214,6 +214,8 @@ pub enum Action {
     SetModeAndSend(Mode, Mode, String),
     /// Show the workspace's changes (`git diff`).
     Diff,
+    /// Show what fills the context window; whether to list every item.
+    Context(bool),
     /// Run a command the user typed after `!`.
     Shell(String),
     /// Load the workspace's file list, for `@` completion.
@@ -489,6 +491,7 @@ pub const HELP: &str = "\
 | `/model [provider/name]` | pick a model, or switch to one by name |
 | `/effort` | set how hard the model thinks |
 | `/diff` | show the workspace's changes |
+| `/context` | what fills the context window, by category |
 | `/copy [code\\|all]` | copy the last reply, last code block, or whole chat to clipboard |
 | `/undo` | revert the files changed by the last prompt |
 | `/rewind` | go back to before an earlier prompt |

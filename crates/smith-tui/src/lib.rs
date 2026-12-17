@@ -7,6 +7,7 @@ mod approvals;
 mod chats;
 pub mod clipboard;
 mod complete;
+mod context_view;
 mod diffview;
 mod draw_overlays;
 mod editor;

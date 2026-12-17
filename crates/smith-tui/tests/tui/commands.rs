@@ -540,3 +540,49 @@ async fn compact_replaces_the_conversation_with_its_summary() {
     assert!(texts[0].ends_with("We talked about the first question."));
     assert_eq!(texts[1], "second question");
 }
+
+/// `/context` opens the breakdown of what fills the window, and `/context all` the same with every item.
+#[tokio::test(flavor = "multi_thread")]
+async fn context_opens_the_breakdown() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let first = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("/context")),
+        first,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    let viewer = app.viewer.as_ref().expect("viewer");
+    assert_eq!(viewer.title, "Context");
+    let page = viewer.plain_text();
+    for wanted in ["tokens used", "System prompt", "Tools", "read_file"] {
+        assert!(page.contains(wanted), "{wanted}: {page}");
+    }
+    assert!(screen(&terminal).contains("Context"));
+
+    // Anything but `all` is a usage error, not a page.
+    let (approver, inbox) = approvals();
+    let second = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("/context nonsense")),
+        second,
+        inbox,
+        None,
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert!(app.viewer.is_none());
+    assert!(
+        app.entries
+            .iter()
+            .any(|e| matches!(e, Entry::Error(m) if m.contains("usage: /context")))
+    );
+}

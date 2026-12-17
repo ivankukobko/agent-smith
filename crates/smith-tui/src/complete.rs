@@ -44,6 +44,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "how hard the model thinks · /effort off|low|medium|high|default",
     ),
     ("diff", "the workspace's changes"),
+    (
+        "context",
+        "what fills the context window · /context all lists every item",
+    ),
     ("undo", "undo the last prompt's file changes"),
     ("resume", "continue a saved conversation"),
     (

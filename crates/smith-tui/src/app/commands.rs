@@ -69,6 +69,15 @@ impl App {
                 }
             },
             "diff" => Action::Diff,
+            "context" => match arg {
+                "" => Action::Context(false),
+                "all" => Action::Context(true),
+                _ => {
+                    self.entries
+                        .push(Entry::Error("usage: /context [all]".into()));
+                    Action::None
+                }
+            },
             "copy" => self.copy_command(arg),
             "panel" => self.panel_command(arg),
             "chat" => self.chat_command(arg),

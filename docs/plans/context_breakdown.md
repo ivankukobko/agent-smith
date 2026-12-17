@@ -1,6 +1,6 @@
 # Plan: a context breakdown (`/context` and the side panel)
 
-Status: phase 1 (core) implemented; phases 2 to 4 not yet.
+Status: phases 1 (core) and 2 (`/context`) implemented; phases 3 and 4 not yet.
 
 ## Goal
 
@@ -84,9 +84,10 @@ the total wrong by tens of percent but keeps the proportions, which is what the 
 
 - `Job::Context` makes the worker call `context_breakdown` and send `Report::Context(ContextBreakdown)`, which
   the app keeps (`app.context`) and, for the command, shows in the viewer.
-- A stacked bar (one cell per ~2% of the window, a colour per category, reserved and free at the end, a `|` at
-  the auto-compact mark), then rows: `label  tokens  percent`. Numbers are always shown, so colour is never the
-  only signal; the palette needs a light and a dark variant (`crates/smith-tui/src/appearance.rs`).
+- A stacked bar (48 cells, a glyph per category, the reserve and free space at the end, a `|` at the
+  auto-compact mark), then rows: `label  tokens  percent`. The viewer shows plain text, so there is no colour on
+  this page; the glyphs and numbers carry it, and the page copies cleanly with `c`. The panel (phase 3) can use
+  colour.
 - Under each of tools, MCP tools, skills and tool results, the top five items, with `/context all` for the
   full list.
 - Hints, only when they apply, one line each:
@@ -94,7 +95,7 @@ the total wrong by tens of percent but keeps the proportions, which is what the 
     load them on demand";
   - tool results over half of what is used: "`/compact` frees this; old tool output is dropped first when the
     window fills";
-  - `AGENTS.md` at the size cap: "cut at 32 KiB";
+  - `AGENTS.md` over 10% of the window (the size cap is not visible from the breakdown, only tokens);
   - over 80% used and auto-compact off or far away: "`/compact` now".
 
 ### The side panel

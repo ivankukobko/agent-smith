@@ -366,6 +366,7 @@ pub(crate) fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::Resume(id) => return Control::Resume(id),
         app::Action::DeleteSession(id) => chat.send(Job::DeleteSession(id)),
         app::Action::Diff => chat.send(Job::Diff),
+        app::Action::Context(all) => chat.send(Job::Context(all)),
         app::Action::Shell(command) => chat.send(Job::Shell(command, CancellationToken::new())),
         app::Action::ListFiles => chat.send(Job::ListFiles),
         app::Action::NewChat(name) => return Control::New(name),
@@ -443,6 +444,9 @@ pub(crate) fn on_report(
         Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
         Report::RewindPoints(points) => app.open_rewind(points),
         Report::Todos(items) => app.todos = items,
+        Report::Context(breakdown, all) => {
+            app.viewer = Some(crate::context_view::page(&breakdown, all));
+        }
         Report::Commands(commands) => app.set_commands(commands),
         Report::Compacted(result) => {
             app.compacted(result);

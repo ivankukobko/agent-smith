@@ -90,6 +90,7 @@ Prompt history is saved as typed, without redaction, so a secret pasted into a p
 | `/reload` | reload an LM Studio model with the configured context; see [models](models.md#local-models-need-a-bigger-context) |
 | `/mode` | list or switch modes (`/mode plan`, `/mode read-only`, …) |
 | `/diff` | the workspace's uncommitted changes (`git diff` against `HEAD`, plus untracked files) |
+| `/context [all]` | what fills the context window: a bar and a table by category (system prompt, `AGENTS.md`, tools, MCP tools, skills, your prompts, replies, tool calls, tool results, images), the largest tools and tool results, and tips where a category is large. `all` lists every item. The numbers are estimated from sizes and calibrated by the token counts the provider reports; the page says so. It runs after a running prompt finishes |
 | `/copy [code\|all]` | copy the last reply, last fenced code block, or whole conversation to clipboard (native OS clipboard locally, OSC 52 over SSH) |
 | `/undo` | revert the files the last prompt changed |
 | `/rewind` | go back to before an earlier prompt (below) |
