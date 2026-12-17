@@ -61,3 +61,7 @@ smith --model lmstudio/google/gemma-4-e4b eval --repeat 3
   starting files in `files/`; see [evals/README.md](../evals/README.md).
 - Tasks run in auto mode unless they set `approval`.
 - They spend tokens like any prompt, so mind the cost on a paid API.
+- Besides pass or fail, each run reports what shows how a model copes with a small window: tool calls that
+  failed, the largest request (`peak`), how often the conversation was trimmed or compacted to fit, and the time
+  spent waiting for the first output of each request (`prefill`, mostly the server reading the prompt). `--json`
+  has them as `failed_calls`, `peak_context`, `context_window`, `trims` and `prefill_secs`.

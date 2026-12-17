@@ -58,8 +58,61 @@ struct Outcome {
     usage: Usage,
     cost_usd: Option<f64>,
     secs: f64,
+    metrics: Metrics,
     /// The end of the check's output, when it failed.
     check_tail: String,
+}
+
+/// What a run's events say about how the model coped with its context window: the numbers the local-model
+/// work in `docs/plans/local-model-harness.md` is measured by.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Metrics {
+    /// Tool calls that came back as errors (a missed edit, a bad argument, a refused command).
+    failed_calls: u64,
+    /// The largest request, in input tokens.
+    peak_context: u64,
+    /// The model's window, when known.
+    window: Option<u64>,
+    /// Requests smaller than the one before. Nothing else shrinks a conversation in an eval, so each one is
+    /// old output trimmed or the conversation compacted to fit the window.
+    trims: u64,
+    /// Time from sending each request to its first output, summed: mostly reading the prompt (prefill) on a
+    /// local model, so it shows what an unstable prompt prefix costs.
+    prefill_secs: f64,
+    /// The previous request's input tokens.
+    last_context: u64,
+}
+
+impl Metrics {
+    fn observe(&mut self, event: &smith_core::AgentEvent) {
+        match event {
+            // A goal task's own `--until` check is reported as a tool call too, but the model didn't make it.
+            smith_core::AgentEvent::ToolResult {
+                is_error: true, id, ..
+            } if !id.contains("goal-check-") => self.failed_calls += 1,
+            smith_core::AgentEvent::Usage {
+                context_tokens,
+                context_window,
+                speed,
+                ..
+            } => {
+                if *context_tokens > 0 {
+                    if *context_tokens < self.last_context {
+                        self.trims += 1;
+                    }
+                    self.last_context = *context_tokens;
+                    self.peak_context = self.peak_context.max(*context_tokens);
+                }
+                self.window = context_window.or(self.window);
+                if let Some(speed) = speed {
+                    #[allow(clippy::cast_precision_loss)]
+                    let secs = speed.first_token_ms as f64 / 1000.0;
+                    self.prefill_secs += secs;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Loads the tasks under `dir`, the ones named in `only` if any, sorted by name.
@@ -203,19 +256,20 @@ fn run_once(
         build_session(&opts, Arc::new(DenyApprovals), None, Vec::new())?;
 
     let started = Instant::now();
+    let mut metrics = Metrics::default();
     let (report, check) = runtime.block_on(async {
-        let mut ignore = |_| {};
+        let mut observe = |event: smith_core::AgentEvent| metrics.observe(&event);
         let report = if task.file.goal {
             let goal = Goal {
                 text: task.file.prompt.trim().to_owned(),
                 check: Some(task.file.check.clone()),
             };
             session
-                .run_goal(&goal, &mut ignore, cancel)
+                .run_goal(&goal, &mut observe, cancel)
                 .await
                 .map(|r| r.last)?
         } else {
-            session.run(&task.file.prompt, &mut ignore, cancel).await?
+            session.run(&task.file.prompt, &mut observe, cancel).await?
         };
         write_answer(&root, &report.text)?;
         let check = session.run_check_command(&task.file.check, cancel).await;
@@ -236,6 +290,7 @@ fn run_once(
         usage: report.usage,
         cost_usd: report.cost_usd,
         secs: started.elapsed().as_secs_f64(),
+        metrics,
         check_tail,
     };
     let kept = keep.then(|| tmp.keep());
@@ -290,6 +345,7 @@ pub(crate) fn run(
     }
     let mut out = std::io::stdout().lock();
     let (mut passed, mut usage, mut cost, mut secs) = (0usize, Usage::default(), None, 0.0);
+    let (mut failed_calls, mut trims, mut prefill_secs) = (0u64, 0u64, 0.0);
     let width = tasks.iter().map(|t| t.name.len()).max().unwrap_or(0);
     for task in &tasks {
         for run in 1..=repeat {
@@ -307,6 +363,7 @@ pub(crate) fn run(
                         usage: Usage::default(),
                         cost_usd: None,
                         secs: 0.0,
+                        metrics: Metrics::default(),
                         check_tail: String::new(),
                     },
                     None,
@@ -318,6 +375,10 @@ pub(crate) fn run(
                 cost = Some(cost.unwrap_or(0.0) + c);
             }
             secs += outcome.secs;
+            let m = outcome.metrics;
+            failed_calls += m.failed_calls;
+            trims += m.trims;
+            prefill_secs += m.prefill_secs;
             if json {
                 let line = json!({
                     "type": "task",
@@ -330,6 +391,11 @@ pub(crate) fn run(
                     "usage": outcome.usage,
                     "cost_usd": outcome.cost_usd,
                     "secs": outcome.secs,
+                    "failed_calls": m.failed_calls,
+                    "peak_context": m.peak_context,
+                    "context_window": m.window,
+                    "trims": m.trims,
+                    "prefill_secs": m.prefill_secs,
                     "check_output": outcome.check_tail,
                     "workspace": kept,
                 });
@@ -345,13 +411,22 @@ pub(crate) fn run(
                     .map_or_else(String::new, |c| format!("  ${c:.3}"));
                 writeln!(
                     out,
-                    "{:width$}{run_label}  {}  {:>2} turns  {:>2} calls  {:>5} tokens{cost}  {:.0}s{}",
+                    "{:width$}{run_label}  {}  {:>2} turns  {:>2} calls ({} failed)  {:>5} tokens{cost}  \
+                     peak {}{}  {:.0}s ({:.0}s prefill){}",
                     task.name,
                     if outcome.passed { "pass" } else { "FAIL" },
                     outcome.turns,
                     outcome.tool_calls,
+                    m.failed_calls,
                     tokens(outcome.usage.total()),
+                    tokens(m.peak_context),
+                    match m.trims {
+                        0 => String::new(),
+                        1 => ", trimmed once".to_owned(),
+                        n => format!(", trimmed {n}×"),
+                    },
                     outcome.secs,
+                    m.prefill_secs,
                     if outcome.stop == "end_turn" {
                         String::new()
                     } else {
@@ -373,15 +448,18 @@ pub(crate) fn run(
             out,
             "{}",
             json!({"type": "summary", "model": model, "passed": passed, "runs": total_runs,
-                   "usage": usage, "cost_usd": cost, "secs": secs})
+                   "usage": usage, "cost_usd": cost, "secs": secs, "failed_calls": failed_calls,
+                   "trims": trims, "prefill_secs": prefill_secs})
         )?;
     } else {
         let cost = cost.map_or_else(String::new, |c| format!(" · ${c:.3}"));
         writeln!(
             out,
-            "passed {passed}/{total_runs} · {} tokens{cost} · {:.0}s",
+            "passed {passed}/{total_runs} · {failed_calls} failed calls · {trims} trims · {} tokens{cost} · \
+             {:.0}s ({:.0}s prefill)",
             tokens(usage.total()),
-            secs
+            secs,
+            prefill_secs
         )?;
     }
     Ok(if passed == total_runs {
@@ -422,6 +500,48 @@ mod tests {
         assert!(load_tasks(dir.path(), &["c".into()]).is_err());
         task("bad", "prompt = \"p\"\ncheck = \"true\"\ntimeout = 3\n");
         assert!(load_tasks(dir.path(), &[]).is_err());
+    }
+
+    #[test]
+    fn metrics_count_failed_calls_trims_and_prefill() {
+        use smith_core::{AgentEvent, Speed};
+        let usage = |context_tokens, first_token_ms| AgentEvent::Usage {
+            usage: Usage::default(),
+            cost_usd: None,
+            context_tokens,
+            context_window: Some(16_384),
+            speed: Some(Speed {
+                first_token_ms,
+                tokens_per_second: None,
+            }),
+        };
+        let result = |id: &str, is_error| AgentEvent::ToolResult {
+            id: id.into(),
+            name: "shell".into(),
+            is_error,
+            output: String::new(),
+        };
+        let mut m = Metrics::default();
+        for event in [
+            usage(4_000, 1_500),
+            result("call_1", true),
+            result("call_2", false),
+            usage(9_000, 500),
+            // Old output elided to fit.
+            usage(7_000, 2_000),
+            usage(8_000, 250),
+            // The goal's own check failing is not the model's failed call.
+            result("goal-check-1", true),
+            // A cancelled request reports no context.
+            usage(0, 0),
+        ] {
+            m.observe(&event);
+        }
+        assert_eq!(m.failed_calls, 1);
+        assert_eq!(m.peak_context, 9_000);
+        assert_eq!(m.trims, 1);
+        assert_eq!(m.window, Some(16_384));
+        assert!((m.prefill_secs - 4.25).abs() < 1e-9, "{}", m.prefill_secs);
     }
 
     #[cfg(unix)]

@@ -1,0 +1,4 @@
+prompt = "One of the service clients under services/ never retries a failed request. Which service is it? Answer with its module name."
+# services/refunds.py has MAX_RETRIES = 0; the other 79 modules retry.
+check = "grep -qi refunds .smith-eval-answer"
+approval = "read-only"

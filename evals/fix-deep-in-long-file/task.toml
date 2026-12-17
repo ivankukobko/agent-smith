@@ -1,0 +1,4 @@
+prompt = "The tests fail. Find the bug and fix it, then run python3 -m unittest to check."
+# The bug (`<` for `<=`) is at line 2146 of the 2711-line stock_rules.py: a whole-file read doesn't
+# fit a small window, so the model has to search or page. The line count guards against rewriting the file.
+check = "python3 -m unittest -q && test $(wc -l < stock_rules.py) -ge 2706"
