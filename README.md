@@ -112,6 +112,7 @@ smith audit
 | [Architecture](docs/ARCHITECTURE.md) | how the pieces fit, and the roadmap |
 | [Decisions](docs/adr/) | why things are the way they are |
 | [Development](docs/development.md) | building, testing, evals |
+| [Evals](evals/README.md) | the `smith eval` tasks: run against a real model, by hand, not by `cargo test` |
 | [Releasing](docs/RELEASING.md) | cutting a release |
 
 ## Status
