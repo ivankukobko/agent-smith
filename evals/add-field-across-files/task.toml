@@ -1,0 +1,4 @@
+prompt = "Invoices need a currency. The tests in test_shop.py describe how it should work; make them pass without changing the tests, then run python3 -m unittest to check."
+# Needs edits in models.py, render.py (two places) and storage.py (both directions, with a default for old
+# JSON). The diff check stops the tests being edited instead.
+check = "python3 -m unittest -q && git diff --quiet HEAD -- test_shop.py"

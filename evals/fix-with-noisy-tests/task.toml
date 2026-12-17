@@ -1,0 +1,4 @@
+prompt = "Some tests fail. Run python3 -m unittest -v, find the bug and fix it, and run the tests again to check."
+# The reverse direction multiplies instead of dividing, so half of the 264 tests fail, among a lot of log
+# output on stderr: the failures are only readable in what's left after the output is cut.
+check = "python3 -m unittest -q 2>/dev/null && git diff --quiet HEAD -- test_units.py"
