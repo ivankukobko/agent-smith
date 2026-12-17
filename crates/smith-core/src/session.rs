@@ -101,6 +101,9 @@ pub struct Session {
     context_probe: Option<(Arc<dyn crate::ContextProbe>, Option<u64>)>,
     /// Offer the `subagent` tool (never to a subagent).
     subagents: bool,
+    /// Starts sessions for the `spawn_session` tool, which is offered only while this is set. Only a frontend
+    /// sets it, per session: a sibling, a template's session and a subagent never inherit it.
+    spawner: Option<Arc<dyn crate::SessionSpawner>>,
     edit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// Where each prompt of the conversation starts, for rewinding.
     marks: Vec<PromptMark>,
@@ -179,6 +182,7 @@ impl SessionTemplate {
             hooks: self.hooks.clone(),
             context_probe: self.context_probe.clone(),
             subagents: self.subagents,
+            spawner: None,
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
@@ -234,6 +238,7 @@ impl Session {
             hooks: Arc::default(),
             context_probe: None,
             subagents: false,
+            spawner: None,
             edit_guard: None,
             marks: Vec::new(),
             next_label: None,
@@ -289,6 +294,22 @@ impl Session {
     /// The skills the model can load (read again at the start of every prompt).
     pub fn skills(&self) -> crate::Skills {
         crate::load_skills(self.workspace.root(), self.user_skills.as_deref())
+    }
+
+    /// Takes turns changing the workspace with every other session holding this lock, instead of with the
+    /// siblings of this one only.
+    #[must_use]
+    pub fn with_edit_lock(mut self, lock: Arc<tokio::sync::Mutex<()>>) -> Self {
+        self.edit_lock = lock;
+        self
+    }
+
+    /// Offers the `spawn_session` tool, starting sessions through `spawner`: the model can open another session
+    /// (a folder, a git worktree) that works on its own. Every start asks the user first.
+    #[must_use]
+    pub fn with_spawner(mut self, spawner: Arc<dyn crate::SessionSpawner>) -> Self {
+        self.spawner = Some(spawner);
+        self
     }
 
     /// Offers the `subagent` tool: the model can hand self-contained tasks to a helper with a fresh context.
@@ -354,6 +375,15 @@ impl Session {
 
     /// A tool by name: a regular one, or a deferred one (loaded or not).
     /// The `skill` tool, when `name` asks for it: this prompt has skills and no other tool takes the name.
+    /// The `spawn_session` tool, when `name` asks for it and this session has a spawner.
+    fn spawn_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if name != crate::SPAWN_TOOL || self.find_tool(name).is_some() {
+            return None;
+        }
+        let spawner = self.spawner.clone()?;
+        Some(Arc::new(crate::spawn::SpawnTool::new(spawner)))
+    }
+
     fn skill_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
         if name != crate::SKILL_TOOL || self.find_tool(name).is_some() {
             return None;
@@ -556,6 +586,13 @@ impl Session {
             defs.push(crate::subagent::tool_def());
         }
         defs.extend(self.skills.tool_def());
+        if let Some(tool) = self.spawn_tool(crate::SPAWN_TOOL) {
+            defs.push(ToolDef {
+                name: tool.name().to_owned(),
+                description: tool.description().to_owned(),
+                input_schema: tool.input_schema(),
+            });
+        }
         defs
     }
 
@@ -1295,6 +1332,9 @@ impl Session {
         if let Some(skill) = self.skill_tool(name) {
             return skill.summarize(input);
         }
+        if let Some(spawn) = self.spawn_tool(name) {
+            return spawn.summarize(input);
+        }
         if name == crate::SUBAGENT_TOOL && self.subagents {
             let what = crate::subagent::parse(input).map_or_else(|_| "?".to_owned(), |(d, _)| d);
             return smith_tools::CallSummary::new(
@@ -1341,7 +1381,12 @@ impl Session {
             );
         }
         let skill_tool = self.skill_tool(name);
-        let Some(tool) = self.find_tool(name).or(skill_tool.as_ref()) else {
+        let spawn_tool = self.spawn_tool(name);
+        let Some(tool) = self
+            .find_tool(name)
+            .or(skill_tool.as_ref())
+            .or(spawn_tool.as_ref())
+        else {
             let names: Vec<_> = self.tools.iter().map(|t| t.name()).collect();
             return (
                 format!(

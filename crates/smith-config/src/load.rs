@@ -336,6 +336,10 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
             ),
             // Turning subagents off only narrows what the agent does.
             "subagents" if !project.subagents => config.subagents = false,
+            // Fewer sessions the agent may start is narrower; more is the user's to allow.
+            "max_child_sessions" if project.max_child_sessions < config.max_child_sessions => {
+                config.max_child_sessions = project.max_child_sessions;
+            }
             other => ignored.push(other.to_owned()),
         }
     }
@@ -745,6 +749,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_untrusted_project_can_lower_the_child_session_limit() {
+        let mut config = Config::default();
+        assert_eq!(config.max_child_sessions, 3);
+        let lower = table("max_child_sessions = 0\n");
+        let project: Config = Value::Table(lower.clone()).try_into().expect("config");
+        let ignored = apply_untrusted(&mut config, &lower, &project);
+        assert_eq!(config.max_child_sessions, 0, "0 turns the tool off");
+        assert!(ignored.is_empty(), "{ignored:?}");
+    }
+
     fn sorted_keys(table: &Table) -> Vec<&str> {
         let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -760,6 +775,7 @@ mod tests {
                 "approval",
                 "compaction",
                 "limits",
+                "max_child_sessions",
                 "mcp",
                 "mcp_servers",
                 "notifications",
@@ -879,6 +895,7 @@ mod tests {
         let mut locked = Config {
             approval: ApprovalMode::ReadOnly,
             subagents: false,
+            max_child_sessions: 1,
             mcp: crate::McpConfig {
                 editor_servers: false,
                 ..Default::default()
@@ -897,6 +914,7 @@ mod tests {
             "default_model = \"openai/gpt-4o\"\n\
              approval = \"auto\"\n\
              subagents = true\n\
+             max_child_sessions = 5\n\
              [server]\n\
              check_every = 1\n\
              [mcp]\n\
@@ -919,6 +937,7 @@ mod tests {
         let ignored = apply_untrusted(&mut locked, &widen, &project);
         assert_eq!(locked.approval, ApprovalMode::ReadOnly);
         assert!(!locked.subagents);
+        assert_eq!(locked.max_child_sessions, 1, "a project can't allow more");
         assert!(!locked.mcp.editor_servers);
         assert!(!locked.sandbox.network);
         assert!(!locked.sandbox.allow_unsandboxed);
@@ -930,6 +949,7 @@ mod tests {
             "default_model",
             "approval = \"auto\" (less strict than \"read-only\")",
             "subagents",
+            "max_child_sessions",
             "server",
             "mcp.editor_servers",
             "sandbox.mode",

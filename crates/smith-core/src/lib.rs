@@ -21,6 +21,7 @@ mod prompt;
 mod rewind;
 mod session;
 mod skills;
+mod spawn;
 mod store;
 mod stuck;
 mod subagent;
@@ -35,6 +36,7 @@ pub use rewind::{PromptMark, RewindPoint, Rewound};
 pub use session::{Price, Session, SessionConfig, SessionTemplate};
 pub use skills::{PROJECT_SKILLS_DIR, SKILL_TOOL, Skill, Skills, load_skills};
 pub use smith_providers::Usage;
+pub use spawn::{SPAWN_TOOL, SessionSpawner, SpawnRequest, resolve_folder};
 pub use store::{
     SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, title_of, unix_now,
 };

@@ -81,6 +81,10 @@ stuck_repeat_threshold = 3
 max_goal_rounds = 20             # prompts one /goal may take
 ```
 
+`max_child_sessions = 3` (a top-level key) is how many sessions the agent may have open at once through its
+`spawn_session` tool in the terminal UI, each started only after you approve it; 0 turns the tool off
+([details](terminal-ui.md#sessions-the-agent-starts)). A project's config can lower it, never raise it.
+
 ## Commands
 
 ```bash

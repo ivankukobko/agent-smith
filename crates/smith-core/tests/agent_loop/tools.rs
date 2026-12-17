@@ -448,3 +448,150 @@ async fn secrets_in_tool_output_are_redacted_everywhere() {
         assert!(text.contains("[redacted: secret value]"), "{text}");
     }
 }
+
+/// Remembers what it was asked to start, and says it did.
+#[derive(Debug, Default)]
+struct Recorder {
+    seen: std::sync::Mutex<Vec<smith_core::SpawnRequest>>,
+}
+
+impl smith_core::SessionSpawner for Recorder {
+    fn spawn(
+        &self,
+        request: smith_core::SpawnRequest,
+    ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+        self.seen.lock().expect("lock").push(request);
+        Box::pin(async { Ok("started session \"w\"".to_owned()) })
+    }
+}
+
+/// Every tool result in the conversation, as (content, is_error).
+fn tool_results(s: &smith_core::Session) -> Vec<(String, bool)> {
+    s.messages()
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn spawn_call() -> Step {
+    Step::tool(
+        "p1",
+        "spawn_session",
+        json!({"prompt": "update the docs", "path": ".", "name": "w", "worktree": true}),
+    )
+}
+
+/// Starting a session asks in every mode but read-only (where it is refused), so a denied call starts nothing
+/// and an approved one hands the spawner the folder as it will open.
+#[tokio::test]
+async fn a_session_the_agent_starts_always_needs_the_users_approval() {
+    for (mode, approve) in [
+        (ApprovalMode::Ask, false),
+        (ApprovalMode::Auto, false),
+        (ApprovalMode::ReadOnly, true),
+    ] {
+        let fx = fixture(mode);
+        let recorder = Arc::new(Recorder::default());
+        let provider = Arc::new(ScriptedProvider::new([spawn_call(), Step::text("done")]));
+        let approver: Arc<dyn smith_core::Approver> = if approve {
+            Arc::new(ApproveAll)
+        } else {
+            Arc::new(smith_core::DenyApprovals)
+        };
+        let mut s = session_with(&fx, provider, Limits::default(), vec![], approver, None)
+            .with_spawner(recorder.clone());
+        run(&mut s, "start one").await;
+        let results = tool_results(&s);
+        assert_eq!(results.len(), 1, "{mode}");
+        assert!(results[0].1, "{mode}: {results:?}");
+        assert!(
+            recorder.seen.lock().expect("lock").is_empty(),
+            "{mode}: nothing started without a yes (read-only refuses even with one)"
+        );
+    }
+
+    let fx = fixture(ApprovalMode::Auto);
+    let recorder = Arc::new(Recorder::default());
+    let provider = Arc::new(ScriptedProvider::new([spawn_call(), Step::text("done")]));
+    let mut s = session_with(
+        &fx,
+        provider,
+        Limits::default(),
+        vec![],
+        Arc::new(ApproveAll),
+        None,
+    )
+    .with_spawner(recorder.clone());
+    run(&mut s, "start one").await;
+    assert_eq!(
+        tool_results(&s),
+        [("started session \"w\"".to_owned(), false)]
+    );
+    let seen = recorder.seen.lock().expect("lock");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].folder,
+        dunce::canonicalize(fx.ws.root()).expect("canonical")
+    );
+    assert!(seen[0].worktree);
+    assert_eq!(seen[0].name.as_deref(), Some("w"));
+    assert_eq!(seen[0].prompt, "update the docs");
+}
+
+/// Only a session a frontend gave a spawner offers the tool; its siblings and subagents don't inherit it, so
+/// sessions the agent starts can't start more.
+#[tokio::test]
+async fn only_a_session_with_a_spawner_offers_the_tool() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new([Step::text("a")]));
+    let mut plain = session(&fx, provider.clone(), Limits::default());
+    run(&mut plain, "hi").await;
+    assert!(
+        provider.requests()[0]
+            .tools
+            .iter()
+            .all(|t| t.name != "spawn_session")
+    );
+
+    let provider = Arc::new(ScriptedProvider::new([Step::text("a"), Step::text("b")]));
+    let s = session(&fx, provider.clone(), Limits::default())
+        .with_spawner(Arc::new(Recorder::default()));
+    let mut sibling = s.sibling(Arc::new(ApproveAll)).expect("sibling");
+    let mut from_template = s
+        .template()
+        .session(Arc::new(ApproveAll))
+        .expect("template session");
+    for child in [&mut sibling, &mut from_template] {
+        let (_, _) = run(child, "hi").await;
+    }
+    assert!(
+        provider
+            .requests()
+            .iter()
+            .all(|r| r.tools.iter().all(|t| t.name != "spawn_session")),
+        "no sibling or template session has it"
+    );
+
+    // And a model that calls it anyway gets an error, not a session.
+    let provider = Arc::new(ScriptedProvider::new([spawn_call(), Step::text("done")]));
+    let mut s = session_with(
+        &fx,
+        provider,
+        Limits::default(),
+        vec![],
+        Arc::new(ApproveAll),
+        None,
+    );
+    run(&mut s, "start one").await;
+    let results = tool_results(&s);
+    assert!(
+        results[0].1 && results[0].0.contains("unknown tool"),
+        "{results:?}"
+    );
+}

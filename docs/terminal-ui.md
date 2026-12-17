@@ -16,7 +16,9 @@ smith                          # or: smith --model ollama/qwen3-coder --approval
 - [Attaching files and running commands](#attaching-files-and-running-commands)
 - [Compacting](#compacting)
 - [Several chats](#several-chats)
+- [Chats in other projects](#chats-in-other-projects)
 - [Chats in their own worktree](#chats-in-their-own-worktree)
+- [Sessions the agent starts](#sessions-the-agent-starts)
 - [Saved conversations](#saved-conversations)
 - [The side panel](#the-side-panel)
 - [Notifications](#notifications)
@@ -95,7 +97,7 @@ Prompt history is saved as typed, without redaction, so a secret pasted into a p
 | `/resume` | pick up a saved conversation |
 | `/goal` | keep the agent working until a goal is met (below) |
 | `/compact` | summarize the conversation to free context (below) |
-| `/chat`, `/worktree` | several chats (below) |
+| `/chat`, `/open`, `/worktree` | several chats, in other projects too (below) |
 | `/panel [width]` | show, hide, or resize the side panel |
 | `/init`, `/review` | built-in prompts; see [customizing](customizing.md#built-in-commands) |
 | `/help` | the keys and commands, as a page you scroll (Esc closes) |
@@ -189,6 +191,20 @@ command holds the workspace until it finishes, and another chat's edit waits for
 - `/chat close` closes this one;
 - `/undo` reverts the latest prompt's changes, from whichever chat made them.
 
+## Chats in other projects
+
+`/open <path>` opens a chat in another folder and switches to it: `~` is your home, a relative path starts from
+this chat's workspace, and a symlink is followed once, so the folder shown is the one that opens. Press Alt+1…9
+or click a tab to move between projects, as with any chats.
+
+The new chat is a session of its own, built from that folder as if you had started `smith` there: its
+configuration, trust, rules, sandbox, audit log and saved conversations are the folder's, and its tab and footer
+show its own model, mode and folder. Nothing carries over from the chat you opened it from, **not even its
+mode**: a chat opened in a project whose config asks for `auto` mode starts in the mode its trusted settings
+give (an untrusted project's config can only narrow what you allow, and says what it ignored). Chats in
+different folders change files independently; chats on the *same* folder still take turns, even when one
+was opened with `/open`.
+
 ## Chats in their own worktree
 
 To have two chats change files at the same time, `/worktree new [name]` opens a chat in a new git worktree: a
@@ -205,8 +221,30 @@ That chat has its own sandbox, checkpoints and audit log, and never waits for th
 - `/worktree remove` deletes the worktree and closes the chat, keeping the branch (`--force` even with
   uncommitted changes).
 
+`/worktree new --repo <path> [name]` makes the worktree from another repository instead (the path in double
+quotes if it has spaces). That chat is a session of that project, like one from `/open`, and starts in its own
+configured mode and model.
+
 Quitting smith leaves worktrees as they are: `cd` into one and run `smith --continue` to carry on there. A
 trusted project config is trusted in its worktrees too, as long as it's the same file.
+
+## Sessions the agent starts
+
+With `max_child_sessions` above 0 (the default is 3), the agent has a `spawn_session` tool for work that should
+run in parallel: another project, or a separate git branch. It takes a `prompt` (the new session sees nothing
+else), a `path` (default: this workspace), `worktree` (a new git worktree of that folder's repository) and a
+`name` for the tab.
+
+- **Every start asks you first, in every mode but read-only (where it's refused), and "always allow" is never
+  offered.** The prompt shows the folder and the new session's first message.
+- The new session opens as a tab next to the chat, without taking the screen, and runs its prompt on its own.
+  It has the folder's own configuration and approvals; they ask in its tab (marked **?**).
+- The agent gets back only where the session is. It isn't told what the session does or finds: you read that in
+  its tab, and the chat that started it notes when it finishes.
+- A session the agent started can't start more, and a chat's agent can have at most `max_child_sessions` of them
+  open at once; close one with `/chat close` to make room. `max_child_sessions = 0` turns the tool off. An
+  untrusted project's config can lower the number, never raise it.
+- Editors (`smith acp`) and `smith exec` don't offer the tool: they have no place to show a new session.
 
 ## Saved conversations
 

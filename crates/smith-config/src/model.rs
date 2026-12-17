@@ -45,6 +45,9 @@ pub struct Config {
     /// Offer the model a `subagent` tool: a helper agent with a fresh context for self-contained tasks (its
     /// calls are approved like the agent's own).
     pub subagents: bool,
+    /// How many sessions the agent may have open at once through its `spawn_session` tool, in the terminal UI;
+    /// each start still asks first. 0 turns the tool off. An untrusted project can only lower it.
+    pub max_child_sessions: usize,
     /// Commands run at points of the agent's work (an untrusted project's are ignored).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
@@ -246,6 +249,7 @@ impl Default for Config {
             compaction: CompactionConfig::default(),
             hooks: Vec::new(),
             subagents: true,
+            max_child_sessions: 3,
         }
     }
 }

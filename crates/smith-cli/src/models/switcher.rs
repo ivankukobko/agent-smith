@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use smith_config::Config;
-use smith_core::{Session, SessionConfig, SessionInfo, SessionStore};
+use smith_core::{Session, SessionConfig, SessionInfo, SessionStore, resolve_folder};
 use smith_tui::{Choice, Mode, Server};
 
 use super::{Found, context_probe, find, reload_model, save_default, server_status};
@@ -237,9 +237,11 @@ impl smith_tui::Host for Switcher {
     fn worktree_chat(
         &self,
         name: Option<String>,
+        repo: Option<String>,
         approver: Arc<dyn smith_core::Approver>,
     ) -> BoxFuture<'static, Result<Box<smith_tui::NewChat>, String>> {
         let load = self.load.clone();
+        let root = self.root.clone();
         // From a worktree chat, another worktree of the same repository.
         let from = match &self.worktree {
             Some(w) => w
@@ -252,7 +254,40 @@ impl smith_tui::Host for Switcher {
         let model = lock(&self.model).clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                open_worktree_chat(&load, &from, name, approver, config, found, &model)
+                // A repository the user named is another project: it gets its own configuration.
+                let (from, foreign) = match repo {
+                    Some(repo) => (resolve_folder(&root, &repo)?, true),
+                    None => (from, false),
+                };
+                let opener = Opener {
+                    config,
+                    found,
+                    model,
+                };
+                open_worktree_chat(&load, &from, foreign, name, approver, opener)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn max_child_sessions(&self) -> usize {
+        lock(&self.config).max_child_sessions
+    }
+
+    fn open_workspace(
+        &self,
+        path: String,
+        approver: Arc<dyn smith_core::Approver>,
+    ) -> BoxFuture<'static, Result<Box<smith_tui::NewChat>, String>> {
+        let load = self.load.clone();
+        let root = self.root.clone();
+        let found = lock(&self.found).clone();
+        let model = lock(&self.model).clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let folder = resolve_folder(&root, &path)?;
+                open_project_chat(&load, &folder, approver, found, &model)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -338,24 +373,38 @@ impl smith_tui::Host for Switcher {
     }
 }
 
+/// What the chat a new one is opened from has: its configuration (providers found on the way included), the
+/// models found, and the one it uses.
+struct Opener {
+    config: Config,
+    found: Vec<Found>,
+    model: String,
+}
+
 /// Makes a worktree of the repository `from` is in and a session there, on the model the opening chat uses
 /// (`config` and `found` are its, with providers it found along the way).
 fn open_worktree_chat(
     load: &smith_config::LoadOptions,
     from: &Path,
+    foreign: bool,
     name: Option<String>,
     approver: Arc<dyn smith_core::Approver>,
-    config: Config,
-    found: Vec<Found>,
-    model: &str,
+    opener: Opener,
 ) -> Result<Box<smith_tui::NewChat>, String> {
+    let Opener {
+        config,
+        found,
+        model,
+    } = opener;
+    let model = model.as_str();
     let state = crate::setup::state_dir()
         .ok_or("no state directory for worktrees (set HOME or AGENT_SMITH_STATE_DIR)")?;
     let worktree = crate::worktree::create(from, &state, name.as_deref())?;
     crate::worktree::carry_trust(load.user_dir.as_deref(), from, &worktree.workspace);
     let mut opts = load.clone();
     opts.cwd = worktree.workspace.clone();
-    let built = match crate::setup::build_session(&opts, approver, None, Vec::new()) {
+    let unset = found.iter().find(|f| f.id == model);
+    let built = match crate::setup::build_session_with(&opts, approver, None, Vec::new(), unset) {
         Ok(built) => built,
         Err(e) => {
             let _ = worktree.remove(true);
@@ -370,7 +419,11 @@ fn open_worktree_chat(
         ..
     } = built;
     let mut host = models.copy();
-    *lock(&host.config) = config;
+    // The same project: the opening chat's settings carry over, providers it found on the way included. Another
+    // repository keeps what its own configuration says.
+    if !foreign {
+        *lock(&host.config) = config;
+    }
     host.found = Arc::new(Mutex::new(found));
     host.sandbox_note = Some(host.sandbox_note.unwrap_or_default() + WORKTREE_NOTE);
     host.worktree = Some(worktree.clone());
@@ -380,16 +433,74 @@ fn open_worktree_chat(
         worktree.branch,
         worktree.path.display()
     )];
-    if *lock(&host.model) != model
+    if !foreign
+        && *lock(&host.model) != model
         && let Err(e) = smith_tui::Host::switch_model(&host, model, &mut session)
     {
         told.push(format!("still on {}: {e}", lock(&host.model)));
     }
     told.extend(notices);
+    let status = foreign.then(|| status_of(&host, &session));
     Ok(Box::new(smith_tui::NewChat {
         session,
         host: Some(Arc::new(host)),
         name: Some(worktree.name),
         notices: told,
+        status,
     }))
+}
+
+/// Makes a session in the project folder `folder` from that folder's own configuration (its trust, rules,
+/// sandbox and model), and not from the chat it is opened from. `found` and `model` are that chat's: they are
+/// used only when the folder's configuration names no model.
+fn open_project_chat(
+    load: &smith_config::LoadOptions,
+    folder: &Path,
+    approver: Arc<dyn smith_core::Approver>,
+    found: Vec<Found>,
+    model: &str,
+) -> Result<Box<smith_tui::NewChat>, String> {
+    let mut opts = load.clone();
+    opts.cwd = folder.to_path_buf();
+    let unset = found.iter().find(|f| f.id == model);
+    let crate::setup::Built {
+        session,
+        models,
+        notices,
+        ..
+    } = crate::setup::build_session_with(&opts, approver, None, Vec::new(), unset)
+        .map_err(|e| format!("can't start a chat in {}: {e:#}", folder.display()))?;
+    let mut host = models.copy();
+    host.found = Arc::new(Mutex::new(found));
+    let status = status_of(&host, &session);
+    let root = session.workspace().root().to_path_buf();
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty());
+    let mut told = vec![format!(
+        "a new chat in {}\nit has its own settings, rules and sandbox: model {}; {}",
+        root.display(),
+        status.model,
+        status.mode.describe(),
+    )];
+    told.extend(notices);
+    Ok(Box::new(smith_tui::NewChat {
+        session,
+        host: Some(Arc::new(host)),
+        name,
+        notices: told,
+        status: Some(status),
+    }))
+}
+
+/// What the footer shows for a chat on `host`'s project.
+fn status_of(host: &Switcher, session: &Session) -> smith_tui::Status {
+    smith_tui::Status {
+        model: lock(&host.model).clone(),
+        mode: *lock(&host.mode),
+        root: crate::tui::shorten_home(&session.workspace().root().display().to_string()),
+        effort: session.config().effort,
+        ..smith_tui::Status::default()
+    }
 }

@@ -211,3 +211,221 @@ async fn a_new_chat_opens_while_a_prompt_runs() {
     assert!(app.entries.contains(&Entry::User("wait".into())));
     assert!(!app.busy);
 }
+
+/// `/open <path>` opens a chat in another project and switches to it; the footer shows that project's own model
+/// and folder, and a folder that can't be opened leaves the chat as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_starts_a_chat_in_another_project() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let first = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let models: Arc<dyn smith_tui::Host> = Arc::new(FakeModels::default());
+    let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("/open other")),
+        first,
+        inbox,
+        Some(models.clone()),
+        App::new(Status {
+            model: "first/model".into(),
+            ..Status::default()
+        }),
+    )
+    .await
+    .expect("run");
+    let names: Vec<&str> = app.tabs.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["chat 1", "other"]);
+    assert!(
+        app.entries
+            .contains(&Entry::Notice("a new chat in other".into()))
+    );
+    assert_eq!(app.status.root, "~/other");
+    assert_eq!(app.status.model, "other/model");
+
+    let (approver, inbox) = approvals();
+    let second = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+    let app = run_app(
+        &mut terminal,
+        stream::iter(keys("/open missing")),
+        second,
+        inbox,
+        Some(models),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    assert_eq!(app.tabs.len(), 1);
+    assert!(
+        app.entries
+            .contains(&Entry::Error("can't open missing: no such folder".into()))
+    );
+}
+
+/// Runs one chat whose agent is scripted with `steps`, in a TUI where `answers` are typed (one key each, after the
+/// agent has had time to ask); `children` sessions may be started.
+async fn run_spawning(
+    steps: Vec<Step>,
+    answers: &str,
+    children: usize,
+) -> (App, Arc<ScriptedProvider>) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (approver, inbox) = approvals();
+    let provider = Arc::new(ScriptedProvider::new(steps));
+    let first = session(tmp.path(), provider.clone(), approver);
+    let host: Arc<dyn smith_tui::Host> = Arc::new(FakeModels {
+        children,
+        ..FakeModels::default()
+    });
+    let mut input: Vec<Box<dyn futures_util::Stream<Item = io::Result<Event>> + Send + Unpin>> =
+        vec![Box::new(stream::iter(keys("start them")))];
+    for answer in answers.chars() {
+        // Lazy: a sleep made up front would start counting now, and all the pauses would end together.
+        let pause = stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        })
+        .filter_map(|()| async { None::<io::Result<Event>> });
+        input.push(Box::new(Box::pin(pause)));
+        input.push(Box::new(stream::iter([Ok(Event::Key(KeyEvent::new(
+            KeyCode::Char(answer),
+            KeyModifiers::NONE,
+        )))])));
+    }
+    // Long enough for the new session to run its prompt.
+    let settle = stream::once(async {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    })
+    .filter_map(|()| async { None::<io::Result<Event>> });
+    input.push(Box::new(Box::pin(settle)));
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+    let app = run_app(
+        &mut terminal,
+        Box::pin(stream::iter(input).flatten()),
+        first,
+        inbox,
+        Some(host),
+        App::new(Status::default()),
+    )
+    .await
+    .expect("run");
+    (app, provider)
+}
+
+fn spawn_step(id: &str, name: &str) -> Step {
+    Step::tool(
+        id,
+        "spawn_session",
+        serde_json::json!({"prompt": "look at it", "path": ".", "name": name}),
+    )
+}
+
+fn tool_result_texts(provider: &ScriptedProvider) -> Vec<String> {
+    provider
+        .requests()
+        .iter()
+        .flat_map(|r| r.messages.iter())
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            smith_providers::ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// After the user approves, the agent's session opens as a tab beside the chat, without taking the screen; it
+/// runs on its own prompt, the agent is told where it is, and the chat gets a note when it finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_agent_starts_opens_as_a_tab_after_approval() {
+    let (app, provider) = run_spawning(
+        vec![spawn_step("p1", "helper"), Step::text("it's running")],
+        "y",
+        2,
+    )
+    .await;
+    let names: Vec<&str> = app.tabs.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["chat 1", "helper"]);
+    assert_eq!(app.active_tab, 0, "the screen stays where it was");
+    let notes: Vec<&str> = app
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Notice(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("the agent started a session: helper (tab 2")),
+        "{notes:#?}"
+    );
+    assert!(
+        notes.contains(&"session helper finished: child says hi"),
+        "{notes:#?}"
+    );
+    let results = tool_result_texts(&provider);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.starts_with("started a session named \"helper\"")),
+        "{results:#?}"
+    );
+}
+
+/// A refusal starts nothing; and a chat's agent can't have more sessions open than `max_child_sessions` says.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_or_over_the_limit_a_session_is_not_started() {
+    let (app, provider) = run_spawning(
+        vec![spawn_step("p1", "helper"), Step::text("understood")],
+        "n",
+        2,
+    )
+    .await;
+    assert_eq!(app.tabs.len(), 1, "{:?}", app.tabs);
+    assert!(
+        tool_result_texts(&provider)
+            .iter()
+            .any(|r| r.starts_with("not approved")),
+        "{:?}",
+        tool_result_texts(&provider)
+    );
+
+    let (app, provider) = run_spawning(
+        vec![
+            spawn_step("p1", "one"),
+            spawn_step("p2", "two"),
+            Step::text("ok"),
+        ],
+        "yy",
+        1,
+    )
+    .await;
+    let names: Vec<&str> = app.tabs.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["chat 1", "one"], "the second is over the limit");
+    assert!(
+        tool_result_texts(&provider)
+            .iter()
+            .any(|r| r.contains("the limit is 1")),
+        "{:?}",
+        tool_result_texts(&provider)
+    );
+}
+
+/// Without a limit above zero the agent isn't offered the tool at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_is_not_offered_when_the_limit_is_zero() {
+    let (_, provider) = run_spawning(vec![Step::text("hi")], "", 0).await;
+    assert!(
+        provider.requests()[0]
+            .tools
+            .iter()
+            .all(|t| t.name != "spawn_session")
+    );
+    let (_, provider) = run_spawning(vec![Step::text("hi")], "", 1).await;
+    assert!(
+        provider.requests()[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "spawn_session")
+    );
+}

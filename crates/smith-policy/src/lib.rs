@@ -31,6 +31,9 @@ pub enum ToolKind {
     External,
     /// Calls a tool of a remote MCP server the user set to `auto_approve`: runs without asking in auto mode.
     RemoteAutoApproved,
+    /// Starts another agent session, with its own folder, configuration and sandbox. Always asks, in every
+    /// mode, and "always allow" is never offered: each session the agent opens is the user's call.
+    Spawn,
 }
 
 /// What one tool call would do, described by the tool before it runs. [`Policy::authorize`] decides on it as a
@@ -336,6 +339,10 @@ impl Policy {
                 .approval_scope(tool, &inside)
                 .map(|scope| format!("outside the sandbox: {scope}"));
         }
+        // Every session the agent starts is asked about on its own.
+        if action.kind == ToolKind::Spawn {
+            return None;
+        }
         if action.kind == ToolKind::Network {
             return match action.hosts.as_slice() {
                 [host] => Some(format!("{tool}:{host}")),
@@ -547,6 +554,9 @@ impl Policy {
                 "no sandbox is active, so this would run with your full permissions",
             ),
             (ToolKind::Network, _) => Verdict::new(Ask, "network access always needs approval"),
+            (ToolKind::Spawn, _) => {
+                Verdict::new(Ask, "starting another session always needs approval")
+            }
             (ToolKind::RemoteAutoApproved, M::Ask | M::AutoEdit) => Verdict::new(
                 Ask,
                 format!("remote MCP tools need approval in {mode} mode"),
@@ -892,10 +902,10 @@ mod tests {
         use ApprovalMode as M;
         use Decision::{Allow, Ask, Deny};
         let table = [
-            (M::ReadOnly, [Allow, Deny, Deny, Deny, Deny]),
-            (M::Ask, [Allow, Ask, Ask, Ask, Ask]),
-            (M::AutoEdit, [Allow, Allow, Ask, Ask, Ask]),
-            (M::Auto, [Allow, Allow, Allow, Ask, Allow]),
+            (M::ReadOnly, [Allow, Deny, Deny, Deny, Deny, Deny]),
+            (M::Ask, [Allow, Ask, Ask, Ask, Ask, Ask]),
+            (M::AutoEdit, [Allow, Allow, Ask, Ask, Ask, Ask]),
+            (M::Auto, [Allow, Allow, Allow, Ask, Allow, Ask]),
         ];
         let kinds = [
             ToolKind::Read,
@@ -903,6 +913,7 @@ mod tests {
             ToolKind::Execute,
             ToolKind::Network,
             ToolKind::RemoteAutoApproved,
+            ToolKind::Spawn,
         ];
         for (mode, expected) in table {
             let p = policy(mode);
@@ -910,6 +921,30 @@ mod tests {
                 assert_eq!(p.authorize_tool(*kind).decision, want, "{mode} {kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_spawned_session_asks_in_every_mode_and_is_never_remembered() {
+        let spawn = Action::new(ToolKind::Spawn).reading(PathBuf::from("/work/other"));
+        for mode in [
+            ApprovalMode::Ask,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::Auto,
+        ] {
+            let p = policy(mode);
+            assert_eq!(p.authorize(&spawn).decision, Decision::Ask, "{mode}");
+            assert_eq!(p.approval_scope("spawn_session", &spawn), None, "{mode}");
+        }
+        assert_eq!(
+            policy(ApprovalMode::ReadOnly).authorize(&spawn).decision,
+            Decision::Deny
+        );
+        // The paths it reads are checked against the read rules like any other call's.
+        let denied = Action::new(ToolKind::Spawn).reading(PathBuf::from("/home/u/.ssh/key"));
+        assert_eq!(
+            policy(ApprovalMode::Auto).authorize(&denied).decision,
+            Decision::Deny
+        );
     }
 
     #[test]

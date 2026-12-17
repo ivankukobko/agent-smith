@@ -180,6 +180,7 @@ pub(crate) fn build_session_with(
     .with_user_commands(opts.user_dir.as_ref().map(|d| d.join("commands")))
     .with_user_skills(opts.user_dir.as_ref().map(|d| d.join("skills")))
     .with_subagents(config.subagents)
+    .with_edit_lock(crate::edit_locks::for_root(&root))
     .with_redactor(if config.policy.redact_secrets {
         smith_tools::Redactor::new().with_secret_env()
     } else {

@@ -399,7 +399,7 @@ fn save_choice(
 }
 
 /// `/Users/me/src/app` → `~/src/app`.
-fn shorten_home(path: &str) -> String {
+pub(crate) fn shorten_home(path: &str) -> String {
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
     match home {
         Ok(home) if !home.is_empty() && path.starts_with(&home) => {

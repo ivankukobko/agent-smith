@@ -41,8 +41,8 @@ use tokio::sync::mpsc;
 
 use approvals::show_next;
 use chats::{
-    Chat, Control, Inbox, chat_name, dispatch, on_report, open_chat, open_worktree_chat,
-    switch_to_open,
+    Chat, Control, Identity, Inbox, begin_spawn, chat_name, dispatch, finish_spawn, on_report,
+    open_chat, open_project_chat, open_worktree_chat, switch_to_open, tell_parent,
 };
 use editor::edit_in_editor;
 use terminal::{
@@ -107,15 +107,31 @@ pub trait Host: Send + Sync {
     fn fork(&self) -> Option<Arc<dyn Host>> {
         None
     }
-    /// A new chat in a new git worktree of the workspace's repository (named after `name`, if given), with
-    /// its own session (asking `approver`) and host.
+    /// A new chat in a new git worktree (named after `name`, if given) of the repository at `repo`, or of the
+    /// workspace's own repository when `None`, with its own session (asking `approver`) and host.
     fn worktree_chat(
         &self,
         name: Option<String>,
+        repo: Option<String>,
         approver: Arc<dyn Approver>,
     ) -> BoxFuture<'static, Result<Box<NewChat>, String>> {
-        let _ = (name, approver);
+        let _ = (name, repo, approver);
         Box::pin(async { Err("worktrees aren't available here".into()) })
+    }
+    /// How many sessions this chat's agent may have open at once through `spawn_session`; 0 keeps the tool from
+    /// being offered.
+    fn max_child_sessions(&self) -> usize {
+        0
+    }
+    /// A new chat in the project folder at `path`, with its own session (asking `approver`), configuration, policy,
+    /// sandbox and host. Nothing of this chat's workspace carries over except the model and mode.
+    fn open_workspace(
+        &self,
+        path: String,
+        approver: Arc<dyn Approver>,
+    ) -> BoxFuture<'static, Result<Box<NewChat>, String>> {
+        let _ = (path, approver);
+        Box::pin(async { Err("opening another project isn't available here".into()) })
     }
     /// `/worktree` in this chat: what to tell the user, and whether the chat's worktree is gone (so the chat
     /// closes).
@@ -541,15 +557,12 @@ where
     let mut notifier = app.notifier.take();
     let clipboard = app.clipboard.take();
     let history_path = app.history_path.take();
-    let mut chats = vec![Chat::start(
-        0,
-        chat_name(0, None),
-        app,
-        session,
-        approvals,
-        models,
-        &inbox,
-    )];
+    let who = Identity {
+        id: 0,
+        name: chat_name(0, None),
+        parent: None,
+    };
+    let mut chats = vec![Chat::start(who, app, session, approvals, models, &inbox)];
     let mut next_id = 1u32;
     let mut active = 0usize;
     if let Some(id) = resume {
@@ -942,6 +955,18 @@ fn handle_worker_report(
     inbox: &Inbox,
     next_id: &mut u32,
 ) {
+    // What the agent asks of the chat list, rather than of one chat.
+    let report = match report {
+        Report::Spawn(request, reply) => {
+            begin_spawn(chats, id, request, reply, inbox);
+            return;
+        }
+        Report::Spawned(result, spawn) => {
+            finish_spawn(chats, id, result, spawn, inbox, next_id);
+            return;
+        }
+        other => other,
+    };
     if matches!(report, Report::Finished(_))
         && let Some(chat) = chats.iter().find(|c| c.id == id)
     {
@@ -955,6 +980,9 @@ fn handle_worker_report(
     // A prompt's end saves its conversation; a resume changes which one a chat has.
     if matches!(report, Report::Finished(_) | Report::Resumed(..)) {
         panel.recent_stale = true;
+    }
+    if let Report::Finished(result) = &report {
+        tell_parent(chats, id, result);
     }
     if let Report::Finished(result) = &report
         && let Some(chat) = chats.iter_mut().find(|c| c.id == id)
@@ -1091,7 +1119,10 @@ where
     match control {
         Control::Stay => {}
         Control::Quit => return Ok(true),
-        Control::NewWorktree(name) => open_worktree_chat(&mut chats[*active], name, inbox),
+        Control::NewWorktree { name, repo } => {
+            open_worktree_chat(&mut chats[*active], name, repo, inbox);
+        }
+        Control::OpenProject(path) => open_project_chat(&mut chats[*active], path, inbox),
         Control::New(name) => {
             if let Some(mut new) = open_chat(&mut chats[*active], name, inbox, next_id) {
                 if let Some(path) = history_path {

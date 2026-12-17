@@ -10,6 +10,7 @@ use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustS
 
 mod acp;
 mod doctor;
+mod edit_locks;
 mod eval;
 mod exec;
 mod git_init;

@@ -672,9 +672,36 @@ fn chat_keys_and_commands() {
     assert_eq!(command("/chat close"), Action::CloseChat);
     assert_eq!(
         command("/worktree new Fix parser"),
-        Action::NewWorktreeChat(Some("Fix parser".into()))
+        Action::NewWorktreeChat {
+            name: Some("Fix parser".into()),
+            repo: None
+        }
     );
-    assert_eq!(command("/worktree new"), Action::NewWorktreeChat(None));
+    assert_eq!(
+        command("/worktree new"),
+        Action::NewWorktreeChat {
+            name: None,
+            repo: None
+        }
+    );
+    assert_eq!(
+        command("/worktree new --repo ../docs fix links"),
+        Action::NewWorktreeChat {
+            name: Some("fix links".into()),
+            repo: Some("../docs".into())
+        }
+    );
+    assert_eq!(
+        command("/worktree new --repo \"~/my projects/app\""),
+        Action::NewWorktreeChat {
+            name: None,
+            repo: Some("~/my projects/app".into())
+        }
+    );
+    assert_eq!(
+        command("/open ../other"),
+        Action::OpenProject("../other".into())
+    );
     assert_eq!(
         command("/worktree"),
         Action::Worktree(WorktreeCommand::Status)
@@ -697,7 +724,42 @@ fn chat_keys_and_commands() {
     app.cursor = app.input.chars().count();
     assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
     assert!(
-        matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("/worktree new [name]"))
+        matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("/worktree new [--repo path] [name]"))
+    );
+    // Without what they need, these say so and open nothing.
+    for (line, hint) in [
+        ("/worktree new --repo", "needs the path"),
+        ("/worktree new --repo \"a b", "no closing one"),
+        ("/open", "/open <path>"),
+    ] {
+        app.input = line.into();
+        app.cursor = app.input.chars().count();
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None, "{line}");
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains(hint)),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn worktree_new_arguments() {
+    use super::commands::worktree_new_args as args;
+    assert_eq!(args(""), Ok((None, None)));
+    assert_eq!(args("fix it"), Ok((Some("fix it".into()), None)));
+    assert_eq!(
+        args("--repo ../x fix it"),
+        Ok((Some("fix it".into()), Some("../x".into())))
+    );
+    assert_eq!(args("--repo ../x"), Ok((None, Some("../x".into()))));
+    assert_eq!(
+        args("--repo \"a b\" name"),
+        Ok((Some("name".into()), Some("a b".into())))
+    );
+    // Only the whole flag is one: this is a name.
+    assert_eq!(
+        args("--repository x"),
+        Ok((Some("--repository x".into()), None))
     );
 }
 

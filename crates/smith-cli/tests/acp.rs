@@ -1019,3 +1019,85 @@ async fn editor_terminal_with_shell_joining_client_runs_sandboxed_command() {
         .expect("timed out")
         .expect("test thread");
 }
+
+/// One `smith acp` process serves sessions for different folders: each reads its own folder, its conversation
+/// holds nothing of the other's, and each is saved under its own workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_serves_sessions_for_several_folders() {
+    let server = FakeServer::start_model_api(vec![
+        Reply::sse(TOOL_CALL),
+        Reply::sse(ANSWER),
+        Reply::sse(TOOL_CALL),
+        Reply::sse(ANSWER),
+    ])
+    .await
+    .expect("server");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "default_model = \"fake/test-model\"\n[providers.fake]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\n",
+            server.url
+        ),
+    )
+    .expect("write");
+    let folders: Vec<(PathBuf, &str)> = [("alpha", "alpha-secret"), ("bravo", "bravo-secret")]
+        .into_iter()
+        .map(|(name, text)| {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(dir.join(".git")).expect("mkdir");
+            fs::write(dir.join("README.md"), format!("{text}\n")).expect("write");
+            (dunce::canonicalize(&dir).expect("canonicalize"), text)
+        })
+        .collect();
+
+    let (tmp_path, user_path, state) = (tmp.path().to_owned(), user.clone(), user.join("state"));
+    let run = tokio::task::spawn_blocking(move || {
+        let mut agent = spawn_acp(&tmp_path, &user_path, &[]);
+        agent.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+        agent.response(1);
+        for (i, (dir, _)) in folders.iter().enumerate() {
+            let (new, prompt) = (10 + 2 * i as i64, 11 + 2 * i as i64);
+            agent.send(json!({"jsonrpc": "2.0", "id": new, "method": "session/new",
+                "params": {"cwd": dir, "mcpServers": []}}));
+            let session = agent.response(new);
+            let id = session["result"]["sessionId"].clone();
+            assert!(id.is_string(), "{session}");
+            agent.send(
+                json!({"jsonrpc": "2.0", "id": prompt, "method": "session/prompt",
+                "params": {"sessionId": id, "prompt": [{"type": "text", "text": "read it"}]}}),
+            );
+            let done = agent.response(prompt);
+            assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        }
+        drop(agent.stdin);
+        agent.child.wait().expect("wait");
+        folders
+    });
+    let folders = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("timed out")
+        .expect("test thread");
+
+    // The request after each tool call carries what it read, and only from its own folder.
+    let chats: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.ends_with("/chat/completions"))
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(chats.len(), 4, "{chats:#?}");
+    for (i, (_, text)) in folders.iter().enumerate() {
+        let other = folders[1 - i].1;
+        let after_read = &chats[2 * i + 1];
+        assert!(after_read.contains(text), "{after_read}");
+        assert!(!after_read.contains(other), "{after_read}");
+    }
+    let saved = fs::read_dir(state.join("sessions"))
+        .expect("sessions dir")
+        .count();
+    assert_eq!(saved, 2, "one saved chat per workspace");
+}

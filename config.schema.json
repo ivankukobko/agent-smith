@@ -159,6 +159,13 @@
       "type": "boolean",
       "default": true
     },
+    "max_child_sessions": {
+      "description": "How many sessions the agent may have open at once through its `spawn_session` tool, in the terminal UI;\neach start still asks first. 0 turns the tool off. An untrusted project can only lower it.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 3
+    },
     "hooks": {
       "description": "Commands run at points of the agent's work (an untrusted project's are ignored).",
       "type": "array",

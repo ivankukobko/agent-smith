@@ -13,6 +13,7 @@ by the policy and the approval mode: see [safety](safety.md).
 | `git_init` | create a git repository |
 | `web_fetch` | read a web page |
 | `subagent` | hand a task to a helper with a fresh context |
+| `spawn_session` | start another session in its own tab, in a folder or git worktree (terminal UI; each start asks) |
 | `todo_write` | keep a to-do list for multi-step work |
 
 MCP servers add more: see [MCP servers](mcp.md).
@@ -22,6 +23,7 @@ MCP servers add more: see [MCP servers](mcp.md).
 - [Running commands](#running-commands)
 - [Web pages](#web-pages)
 - [Subagents](#subagents)
+- [Starting sessions](#starting-sessions)
 
 ## The workspace
 
@@ -96,3 +98,14 @@ conversation stays small.
 - Its tokens and calls count towards the session's limits.
 
 Turn it off with `subagents = false`.
+
+## Starting sessions
+
+`spawn_session` opens another smith session next to the current one, for work that should run in parallel or in
+another project, and lets the agent carry on. Unlike a subagent, the new session is a full chat you can read and
+steer in its own tab, with its own folder, configuration, sandbox and approvals, and **nothing comes back to the
+agent** but where it is.
+
+It is offered only in the terminal UI, only to chats you opened, and only while `max_child_sessions` is above 0.
+Each start asks, in every approval mode, and is never remembered as "always allow". See
+[the terminal UI](terminal-ui.md#sessions-the-agent-starts).

@@ -9,9 +9,10 @@ use serde_json::json;
 use smith_config::{ApprovalMode, Config, Limits};
 use smith_core::{Approver, Session, SessionConfig};
 use smith_policy::Policy;
-use smith_providers::mock::ScriptedProvider;
+use smith_providers::mock::{ScriptedProvider, Step};
 use smith_providers::{ContentBlock, Message, Role};
 use smith_tools::Workspace;
+use smith_tui::Status;
 
 pub(crate) fn session(
     dir: &std::path::Path,
@@ -93,6 +94,8 @@ pub(crate) struct FakeModels {
     pub(crate) conversation: std::sync::Mutex<Option<String>>,
     /// The local server doesn't answer.
     pub(crate) down: bool,
+    /// How many sessions the agent of a chat may start.
+    pub(crate) children: usize,
 }
 
 impl smith_tui::Host for FakeModels {
@@ -191,6 +194,7 @@ impl smith_tui::Host for FakeModels {
     fn worktree_chat(
         &self,
         name: Option<String>,
+        _repo: Option<String>,
         approver: Arc<dyn smith_core::Approver>,
     ) -> futures_util::future::BoxFuture<'static, Result<Box<smith_tui::NewChat>, String>> {
         let dir = tempfile::tempdir().expect("tempdir").keep();
@@ -200,6 +204,37 @@ impl smith_tui::Host for FakeModels {
                 host: Some(Arc::new(FakeModels::default())),
                 name,
                 notices: vec!["a new chat in its own git worktree".into()],
+                status: None,
+            }))
+        })
+    }
+    fn max_child_sessions(&self) -> usize {
+        self.children
+    }
+    fn open_workspace(
+        &self,
+        path: String,
+        approver: Arc<dyn smith_core::Approver>,
+    ) -> futures_util::future::BoxFuture<'static, Result<Box<smith_tui::NewChat>, String>> {
+        let dir = tempfile::tempdir().expect("tempdir").keep();
+        Box::pin(async move {
+            if path == "missing" {
+                return Err("can't open missing: no such folder".into());
+            }
+            Ok(Box::new(smith_tui::NewChat {
+                session: session(
+                    &dir,
+                    Arc::new(ScriptedProvider::new([Step::text("child says hi")])),
+                    approver,
+                ),
+                host: Some(Arc::new(FakeModels::default())),
+                name: Some(path.clone()),
+                notices: vec![format!("a new chat in {path}")],
+                status: Some(Status {
+                    root: format!("~/{path}"),
+                    model: "other/model".into(),
+                    ..Status::default()
+                }),
             }))
         })
     }

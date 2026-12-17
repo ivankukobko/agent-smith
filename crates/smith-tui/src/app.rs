@@ -242,8 +242,14 @@ pub enum Action {
     },
     /// Open a new chat on the same workspace (with this name, if given) and switch to it.
     NewChat(Option<String>),
-    /// Open a new chat in a new git worktree (named after this, if given) and switch to it.
-    NewWorktreeChat(Option<String>),
+    /// Open a new chat in a new git worktree (named `name`, if given) of the repository at `repo` (this chat's
+    /// own repository when `None`) and switch to it.
+    NewWorktreeChat {
+        name: Option<String>,
+        repo: Option<String>,
+    },
+    /// Open a new chat in the project folder at this path and switch to it.
+    OpenProject(String),
     /// `/worktree` in this chat.
     Worktree(WorktreeCommand),
     /// Switch to the chat at this index.
@@ -491,7 +497,8 @@ pub const HELP: &str = "\
 | `/reload [tokens]` | reload the LM Studio model with that context size |
 | `/new` or `/clear` | start a new conversation |
 | `/resume` | pick up a saved conversation |
-| `/worktree new [name]` | open a chat in its own git worktree |
+| `/worktree new [--repo path] [name]` | open a chat in its own git worktree (of another repository with `--repo`) |
+| `/open <path>` | open a chat in another project folder |
 | `/chat` | list the chats; `/chat close` closes one |
 | `/panel [width]` | show, hide, or resize the side panel |
 | `/help` | this page |
@@ -1328,7 +1335,7 @@ impl App {
     }
 
     /// Shows `text` as the user's prompt and marks the app busy; returns it, to send.
-    fn start_prompt(&mut self, text: String) -> String {
+    pub(crate) fn start_prompt(&mut self, text: String) -> String {
         self.entries.push(Entry::User(text.clone()));
         self.set_busy(true);
         self.scroll = 0;

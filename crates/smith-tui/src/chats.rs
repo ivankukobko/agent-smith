@@ -3,12 +3,13 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::future::BoxFuture;
 use smith_core::{ApprovalOutcome, CancellationToken, Session, SessionTemplate};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::approvals::{Ask, Remembered, answer, show_next};
 use crate::toast::ToastKind;
-use crate::worker::{Forking, Job, NewChat, Report, worker};
+use crate::worker::{Forking, Job, NewChat, Report, Spawn, worker};
 use crate::{App, Entry, Host, app};
 
 /// One chat: its screen state, the task that owns its session, and its approvals.
@@ -33,6 +34,10 @@ pub(crate) struct Chat {
     pub(crate) host: Option<Arc<dyn Host>>,
     /// Its session's settings as of the last job, to open new chats from while a prompt runs.
     pub(crate) template: Arc<Mutex<SessionTemplate>>,
+    /// The chat whose agent started this one, when one did.
+    pub(crate) parent: Option<u32>,
+    /// Sessions this chat's agent asked for that are still being opened.
+    pub(crate) spawning: usize,
 }
 
 /// Merged reports and approval requests of all chats, tagged with the chat's id.
@@ -41,16 +46,32 @@ pub(crate) struct Inbox {
     pub(crate) asks: mpsc::UnboundedSender<(u32, Ask)>,
 }
 
+/// Who a chat is: its number, its name, and the chat whose agent started it, if one did.
+pub(crate) struct Identity {
+    pub(crate) id: u32,
+    pub(crate) name: String,
+    pub(crate) parent: Option<u32>,
+}
+
 impl Chat {
     pub(crate) fn start(
-        id: u32,
-        name: String,
+        who: Identity,
         app: App,
         session: Session,
         approvals: crate::Approvals,
         host: Option<Arc<dyn Host>>,
         inbox: &Inbox,
     ) -> Self {
+        let Identity { id, name, parent } = who;
+        // Only a chat the user opened can have the agent start sessions: one the agent started can't.
+        let session = match &host {
+            Some(host) if parent.is_none() && host.max_child_sessions() > 0 => session
+                .with_spawner(Arc::new(ChatSpawner {
+                    chat: id,
+                    reports: inbox.reports.clone(),
+                })),
+            _ => session,
+        };
         let (jobs, job_rx) = mpsc::unbounded_channel();
         let (report_tx, mut report_rx) = mpsc::unbounded_channel();
         let template = Arc::new(Mutex::new(session.template()));
@@ -96,6 +117,8 @@ impl Chat {
             busy_since: None,
             host,
             template,
+            parent,
+            spawning: 0,
         }
     }
 
@@ -153,8 +176,13 @@ pub(crate) enum Control {
     Stay,
     Quit,
     New(Option<String>),
-    /// A new chat in a new git worktree.
-    NewWorktree(Option<String>),
+    /// A new chat in a new git worktree, of the repository at `repo` when given.
+    NewWorktree {
+        name: Option<String>,
+        repo: Option<String>,
+    },
+    /// A new chat in the project folder at this path.
+    OpenProject(String),
     Select(usize),
     Next(bool),
     Close,
@@ -205,6 +233,7 @@ pub(crate) fn open_chat(
                 host: chat.host.as_ref().and_then(|h| h.fork()),
                 name: None,
                 notices: Vec::new(),
+                status: None,
             })
         })
         .map_err(|e| format!("can't open another chat: {e}"));
@@ -212,7 +241,12 @@ pub(crate) fn open_chat(
 }
 
 /// Starts opening a chat in a new git worktree; it arrives as a [`Report::Forked`] to `chat`.
-pub(crate) fn open_worktree_chat(chat: &mut Chat, name: Option<String>, inbox: &Inbox) {
+pub(crate) fn open_worktree_chat(
+    chat: &mut Chat,
+    name: Option<String>,
+    repo: Option<String>,
+    inbox: &Inbox,
+) {
     let Some(host) = chat.host.clone() else {
         chat.app
             .entries
@@ -228,12 +262,43 @@ pub(crate) fn open_worktree_chat(chat: &mut Chat, name: Option<String>, inbox: &
     chat.forking = Some(Forking {
         approvals,
         name: None,
-        sync_mode: true,
+        // A worktree of another repository is another project: it keeps its own mode.
+        sync_mode: repo.is_none(),
     });
     chat.app.entries.push(Entry::Notice(
         "making a git worktree for the new chat…".into(),
     ));
-    let opening = host.worktree_chat(name, approver);
+    let opening = host.worktree_chat(name, repo, approver);
+    let (reports, id) = (inbox.reports.clone(), chat.id);
+    tokio::spawn(async move {
+        let _ = reports.send((id, Report::Forked(opening.await)));
+    });
+}
+
+/// Starts opening a chat in another project folder; it arrives as a [`Report::Forked`] to `chat`.
+pub(crate) fn open_project_chat(chat: &mut Chat, path: String, inbox: &Inbox) {
+    let Some(host) = chat.host.clone() else {
+        chat.app.entries.push(Entry::Error(
+            "opening another project isn't available here".into(),
+        ));
+        return;
+    };
+    if chat.forking.is_some() {
+        chat.app
+            .toast(ToastKind::Info, "still opening the last chat");
+        return;
+    }
+    let (approver, approvals) = crate::approvals();
+    chat.forking = Some(Forking {
+        approvals,
+        name: None,
+        // Another project has its own configuration, mode included: it isn't started in this chat's mode.
+        sync_mode: false,
+    });
+    chat.app
+        .entries
+        .push(Entry::Notice(format!("opening a chat in {path}…")));
+    let opening = host.open_workspace(path, approver);
     let (reports, id) = (inbox.reports.clone(), chat.id);
     tokio::spawn(async move {
         let _ = reports.send((id, Report::Forked(opening.await)));
@@ -304,7 +369,8 @@ pub(crate) fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::Shell(command) => chat.send(Job::Shell(command, CancellationToken::new())),
         app::Action::ListFiles => chat.send(Job::ListFiles),
         app::Action::NewChat(name) => return Control::New(name),
-        app::Action::NewWorktreeChat(name) => return Control::NewWorktree(name),
+        app::Action::NewWorktreeChat { name, repo } => return Control::NewWorktree { name, repo },
+        app::Action::OpenProject(path) => return Control::OpenProject(path),
         app::Action::Worktree(command) => chat.send(Job::Worktree(command)),
         app::Action::SelectChat(i) => return Control::Select(i),
         app::Action::TogglePanel => return Control::TogglePanel,
@@ -393,52 +459,22 @@ pub(crate) fn on_report(
             app.entries.push(Entry::Notice(note));
             app.scroll = 0;
         }
+        // The chat list answers these before a report gets here (`handle_worker_report`).
+        Report::Spawn(_, reply) => {
+            let _ = reply.send(Err("not started: the chat list wasn't ready".into()));
+        }
+        Report::Spawned(_, spawn) => {
+            let _ = spawn
+                .reply
+                .send(Err("not started: the chat list wasn't ready".into()));
+        }
         Report::Forked(result) => {
             let forking = chat.forking.take();
             match (result, forking) {
                 (Ok(forked), Some(forking)) => {
-                    let NewChat {
-                        session,
-                        host,
-                        name: given,
-                        notices,
-                    } = *forked;
-                    let Forking {
-                        approvals,
-                        name,
-                        sync_mode,
-                    } = forking;
-                    let id = *next_id;
-                    *next_id += 1;
-                    let mut new_app = App::new(app::Status {
-                        tokens: 0,
-                        cost_usd: None,
-                        context: None,
-                        speed: None,
-                        ..app.status.clone()
-                    });
-                    new_app.appearance = app.appearance;
-                    if notices.is_empty() {
-                        new_app.entries.push(Entry::Notice(
-                            "a new chat on the same workspace; only one chat changes files or runs commands at a time"
-                                .into(),
-                        ));
-                    } else {
-                        new_app.status.root = session.workspace().root().display().to_string();
-                        new_app
-                            .entries
-                            .extend(notices.into_iter().map(Entry::Notice));
-                    }
-                    let mode = app.status.mode;
-                    let name = chat_name(id, name.or(given));
-                    let mut new = Chat::start(id, name, new_app, session, approvals, host, inbox);
-                    if sync_mode && new.host.is_some() {
-                        new.send(Job::SetMode {
-                            mode,
-                            previous: mode,
-                        });
-                    }
-                    return Some(new);
+                    return Some(start_forked(
+                        *forked, forking, None, &chat.app, inbox, next_id,
+                    ));
                 }
                 (Err(e), _) => app.entries.push(Entry::Error(e)),
                 (Ok(_), None) => {}
@@ -457,6 +493,227 @@ pub(crate) fn on_report(
     None
 }
 
+/// Starts the chat for a session another chat opened (`from`): the screen state it begins with, a notice of what
+/// it is, and, when `forking` says so, the mode of the chat it came from. `parent` is the chat whose agent asked
+/// for it, if one did.
+pub(crate) fn start_forked(
+    forked: NewChat,
+    forking: Forking,
+    parent: Option<u32>,
+    from: &App,
+    inbox: &Inbox,
+    next_id: &mut u32,
+) -> Chat {
+    let NewChat {
+        session,
+        host,
+        name: given,
+        notices,
+        status: given_status,
+    } = forked;
+    let Forking {
+        approvals,
+        name,
+        sync_mode,
+    } = forking;
+    let id = *next_id;
+    *next_id += 1;
+    let has_status = given_status.is_some();
+    let mut new_app = App::new(app::Status {
+        tokens: 0,
+        cost_usd: None,
+        context: None,
+        speed: None,
+        ..given_status.unwrap_or_else(|| from.status.clone())
+    });
+    new_app.appearance = from.appearance;
+    if notices.is_empty() {
+        new_app.entries.push(Entry::Notice(
+            "a new chat on the same workspace; only one chat changes files or runs commands at a time"
+                .into(),
+        ));
+    } else {
+        if !has_status {
+            new_app.status.root = session.workspace().root().display().to_string();
+        }
+        new_app
+            .entries
+            .extend(notices.into_iter().map(Entry::Notice));
+    }
+    let mode = from.status.mode;
+    let name = chat_name(id, name.or(given));
+    let who = Identity { id, name, parent };
+    let mut new = Chat::start(who, new_app, session, approvals, host, inbox);
+    if sync_mode && new.host.is_some() {
+        new.send(Job::SetMode {
+            mode,
+            previous: mode,
+        });
+    }
+    new
+}
+
 pub(crate) fn chat_name(id: u32, name: Option<String>) -> String {
     name.unwrap_or_else(|| format!("chat {}", id + 1))
+}
+
+/// Starts sessions for the agent of one chat: asks the chat list to open them, then waits for the answer.
+#[derive(Debug)]
+struct ChatSpawner {
+    chat: u32,
+    reports: mpsc::UnboundedSender<(u32, Report)>,
+}
+
+impl smith_core::SessionSpawner for ChatSpawner {
+    fn spawn(
+        &self,
+        request: smith_core::SpawnRequest,
+    ) -> BoxFuture<'static, Result<String, String>> {
+        let (reply, answer) = oneshot::channel();
+        let sent = self
+            .reports
+            .send((self.chat, Report::Spawn(request, reply)))
+            .is_ok();
+        Box::pin(async move {
+            if !sent {
+                return Err("the terminal UI is closing".into());
+            }
+            answer
+                .await
+                .unwrap_or_else(|_| Err("the chat was closed before the session started".into()))
+        })
+    }
+}
+
+/// The agent of chat `id` asked for a session (the user has approved it): opens it, unless that chat's agent
+/// already has as many as `max_child_sessions` allows. The answer for the model goes back through `reply`.
+pub(crate) fn begin_spawn(
+    chats: &mut [Chat],
+    id: u32,
+    request: smith_core::SpawnRequest,
+    reply: oneshot::Sender<Result<String, String>>,
+    inbox: &Inbox,
+) {
+    let open = chats.iter().filter(|c| c.parent == Some(id)).count();
+    let Some(parent) = chats.iter_mut().find(|c| c.id == id) else {
+        let _ = reply.send(Err("that chat is closed".into()));
+        return;
+    };
+    let Some(host) = parent.host.clone() else {
+        let _ = reply.send(Err("opening sessions isn't available here".into()));
+        return;
+    };
+    let max = host.max_child_sessions();
+    if open + parent.spawning >= max {
+        let _ = reply.send(Err(format!(
+            "not started: {open} session(s) this chat started are still open, and the limit is {max}; ask \
+             the user to close one (/chat close in its tab)"
+        )));
+        return;
+    }
+    parent.spawning += 1;
+    let (approver, approvals) = crate::approvals();
+    let folder = request.folder.display().to_string();
+    let opening = if request.worktree {
+        host.worktree_chat(request.name.clone(), Some(folder), approver)
+    } else {
+        host.open_workspace(folder, approver)
+    };
+    let reports = inbox.reports.clone();
+    tokio::spawn(async move {
+        let result = opening.await;
+        let spawn = Spawn {
+            approvals,
+            request,
+            reply,
+        };
+        // Nobody left to hear it: the sender in `spawn` drops, and the agent's call ends with that.
+        let _ = reports.send((id, Report::Spawned(result, spawn)));
+    });
+}
+
+/// The session the agent of chat `id` asked for is open (or isn't): shows it as a tab without taking the screen,
+/// starts it on its prompt, and tells the agent.
+pub(crate) fn finish_spawn(
+    chats: &mut Vec<Chat>,
+    id: u32,
+    result: Result<Box<NewChat>, String>,
+    spawn: Spawn,
+    inbox: &Inbox,
+    next_id: &mut u32,
+) {
+    let Spawn {
+        approvals,
+        request,
+        reply,
+    } = spawn;
+    let Some(i) = chats.iter().position(|c| c.id == id) else {
+        let _ = reply.send(Err("that chat was closed before the session started".into()));
+        return;
+    };
+    chats[i].spawning = chats[i].spawning.saturating_sub(1);
+    match result {
+        Ok(forked) => {
+            let forking = Forking {
+                approvals,
+                name: request.name.clone(),
+                // Another project, or a worktree of one: it starts as its own configuration says.
+                sync_mode: false,
+            };
+            let mut new = start_forked(*forked, forking, Some(id), &chats[i].app, inbox, next_id);
+            let prompt = new.app.start_prompt(request.prompt);
+            new.prompt(prompt);
+            let tab = chats.len() + 1;
+            let told = format!(
+                "started a session named \"{}\" in {}, as tab {tab}. It works on its own, with its own \
+                 approvals, and sends nothing back: tell the user it is running.",
+                new.name,
+                request.folder.display(),
+            );
+            chats[i].app.entries.push(Entry::Notice(format!(
+                "the agent started a session: {} (tab {tab}, in {})",
+                new.name,
+                request.folder.display()
+            )));
+            chats.push(new);
+            let _ = reply.send(Ok(told));
+        }
+        Err(e) => {
+            chats[i].app.entries.push(Entry::Error(format!(
+                "couldn't start the session the agent asked for: {e}"
+            )));
+            let _ = reply.send(Err(format!("not started: {e}")));
+        }
+    }
+}
+
+/// A session the agent started has finished a prompt: says so in the chat that started it, as a note for the
+/// user. The agent isn't told; it gets nothing back from a session it started.
+pub(crate) fn tell_parent(
+    chats: &mut [Chat],
+    id: u32,
+    result: &Result<smith_core::TurnReport, String>,
+) {
+    let Some((name, parent)) = chats
+        .iter()
+        .find(|c| c.id == id)
+        .and_then(|c| c.parent.map(|p| (c.name.clone(), p)))
+    else {
+        return;
+    };
+    let outcome = match result {
+        Ok(report) if report.stop == smith_core::StopReason::EndTurn => {
+            let first = report.text.lines().find(|l| !l.trim().is_empty());
+            let first: String = first.unwrap_or("done").chars().take(100).collect();
+            format!("finished: {first}")
+        }
+        Ok(report) => format!("stopped: {}", report.stop),
+        Err(e) => format!("failed: {e}"),
+    };
+    if let Some(parent) = chats.iter_mut().find(|c| c.id == parent) {
+        parent
+            .app
+            .entries
+            .push(Entry::Notice(format!("session {name} {outcome}")));
+    }
 }

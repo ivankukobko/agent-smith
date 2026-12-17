@@ -62,8 +62,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "worktree",
-        "a chat in its own git worktree · /worktree new [name] · /worktree commit [message] · /worktree remove",
+        "a chat in its own git worktree · /worktree new [--repo path] [name] · /worktree commit [message] · /worktree remove",
     ),
+    ("open", "a chat in another project folder · /open <path>"),
     (
         "copy",
         "copy to clipboard · /copy [code|all] (default: last reply)",

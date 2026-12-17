@@ -272,6 +272,21 @@ Rules that hold the shape together:
       with shell and PowerShell installers, checksums signed with minisign and GitHub attestations
       ([RELEASING.md](RELEASING.md)).
       Signing, notarization and a Homebrew tap wait for the maintainer's accounts.
+  18. *(done)* Several projects. `Host::open_workspace` (`/open <path>`) and `Host::worktree_chat` with a
+      repository (`/worktree new --repo`) build a session from that folder's own configuration
+      (`build_session_with` with its `cwd`: its trust, policy, sandbox, audit log; the opening chat's model is used
+      only when the folder names none), and `NewChat::status` gives the footer that project's model, mode and
+      folder. `smith-cli/src/edit_locks.rs` hands every session built for the same folder the same edit lock, so
+      chats on one folder take turns however they were opened, and chats on different folders don't wait.
+      The agent can start sessions with `spawn_session`: a `Tool` made per session by `Session::spawn_tool` when a
+      frontend gave it a `SessionSpawner` (`with_spawner`; siblings, template sessions and subagents never inherit
+      one), so a call goes through `Policy::authorize` like any other. Its `ToolKind::Spawn` always asks (even in
+      auto mode), is refused in read-only, has no "always allow" scope, and carries the folder (and a probe child
+      path) as reads so `read_deny` applies. The TUI's `ChatSpawner` sends `Report::Spawn` to the chat list, which
+      checks `max_child_sessions` against the chat's open children, opens the session through the same host
+      methods, starts it on its prompt as a tab (the screen stays), and answers the call. A child chat has no
+      spawner, so they never chain; the parent gets a note when a child's prompt ends, but the model is never told
+      its result.
   17. *(done)* Loaded context: `smith_core::ContextProbe`, implemented by the CLI for OpenAI-compatible servers
       on loopback (the side panel's `server_status`). Before each prompt the session asks what context the
       model is loaded with and uses it as the window (resizing the budget, keeping the bytes-per-token estimate),

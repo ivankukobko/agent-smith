@@ -64,6 +64,9 @@ pub struct NewChat {
     pub host: Option<Arc<dyn Host>>,
     pub name: Option<String>,
     pub notices: Vec<String>,
+    /// What the footer shows for it, when it isn't what the chat it was opened from shows: a chat in another
+    /// project has its own model, mode and folder. Its token counts start at zero either way.
+    pub status: Option<crate::Status>,
 }
 
 impl std::fmt::Debug for NewChat {
@@ -74,6 +77,13 @@ impl std::fmt::Debug for NewChat {
             .field("notices", &self.notices)
             .finish_non_exhaustive()
     }
+}
+
+/// What a session the agent asked for waits on while it opens.
+pub(crate) struct Spawn {
+    pub(crate) approvals: crate::Approvals,
+    pub(crate) request: smith_core::SpawnRequest,
+    pub(crate) reply: tokio::sync::oneshot::Sender<Result<String, String>>,
 }
 
 /// A chat being opened from another, until its session arrives.
@@ -117,6 +127,13 @@ pub(crate) enum Report {
     Files(Vec<String>),
     /// The new chat, or why there isn't one.
     Forked(Result<Box<NewChat>, String>),
+    /// The agent of this chat asks for a session (`spawn_session`); the answer goes back through the sender.
+    Spawn(
+        smith_core::SpawnRequest,
+        tokio::sync::oneshot::Sender<Result<String, String>>,
+    ),
+    /// The session the agent asked for is opened, or why it isn't.
+    Spawned(Result<Box<NewChat>, String>, Spawn),
     /// The chat's worktree is gone: close the chat.
     Close,
     /// A job other than a prompt is done.

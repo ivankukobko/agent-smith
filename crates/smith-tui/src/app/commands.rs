@@ -73,6 +73,7 @@ impl App {
             "panel" => self.panel_command(arg),
             "chat" => self.chat_command(arg),
             "worktree" => self.worktree_command(arg),
+            "open" => self.open_command(arg),
             "model" if arg.is_empty() => Action::Models,
             "model" => Action::SwitchModel {
                 id: arg.to_owned(),
@@ -292,15 +293,32 @@ impl App {
         }
     }
 
-    /// `/worktree`: where this chat works; `new [name]`; `commit [message]`; `remove [--force]`.
+    /// `/open <path>`: a chat in another project folder.
+    fn open_command(&mut self, arg: &str) -> Action {
+        let path = arg.trim();
+        if path.is_empty() {
+            self.entries.push(Entry::Error(
+                "/open <path> opens a chat in that project folder".into(),
+            ));
+            return Action::None;
+        }
+        Action::OpenProject(path.to_owned())
+    }
+
+    /// `/worktree`: where this chat works; `new [--repo path] [name]`; `commit [message]`;
+    /// `remove [--force]`.
     fn worktree_command(&mut self, arg: &str) -> Action {
         let (word, rest) = arg.split_once(' ').unwrap_or((arg, ""));
         let rest = rest.trim();
         match word {
             "" => Action::Worktree(WorktreeCommand::Status),
-            "new" => {
-                Action::NewWorktreeChat(Some(rest).filter(|r| !r.is_empty()).map(str::to_owned))
-            }
+            "new" => match worktree_new_args(rest) {
+                Ok((name, repo)) => Action::NewWorktreeChat { name, repo },
+                Err(e) => {
+                    self.entries.push(Entry::Error(e));
+                    Action::None
+                }
+            },
             "commit" => Action::Worktree(WorktreeCommand::Commit(rest.to_owned())),
             "remove" if rest.is_empty() || rest == "--force" => {
                 Action::Worktree(WorktreeCommand::Remove {
@@ -309,7 +327,7 @@ impl App {
             }
             _ => {
                 self.entries.push(Entry::Error(
-                    "/worktree · /worktree new [name] · /worktree commit [message] · /worktree remove [--force]"
+                    "/worktree · /worktree new [--repo path] [name] · /worktree commit [message] · /worktree remove [--force]"
                         .into(),
                 ));
                 Action::None
@@ -448,4 +466,33 @@ pub(super) fn context_tokens(arg: &str) -> Result<Option<u64>, String> {
             "/reload takes a context size in tokens, like /reload 16384 or /reload 16k (not {arg:?})"
         )),
     }
+}
+
+/// The arguments of `/worktree new`: `[--repo <path>] [name]`. The path is one word, or in double quotes when it
+/// has spaces; the rest is the worktree's name.
+pub(super) fn worktree_new_args(rest: &str) -> Result<(Option<String>, Option<String>), String> {
+    let rest = rest.trim();
+    let name = |text: &str| {
+        Some(text.trim())
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+    };
+    let Some(after) = rest.strip_prefix("--repo") else {
+        return Ok((name(rest), None));
+    };
+    // `--repository` and the like aren't this flag.
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+        return Ok((name(rest), None));
+    }
+    let after = after.trim_start();
+    let (path, left) = match after.strip_prefix('"') {
+        Some(quoted) => quoted
+            .split_once('"')
+            .ok_or("the path after --repo has an opening quote but no closing one")?,
+        None => after.split_once(char::is_whitespace).unwrap_or((after, "")),
+    };
+    if path.is_empty() {
+        return Err("/worktree new --repo needs the path of a repository".into());
+    }
+    Ok((name(left), Some(path.to_owned())))
 }
