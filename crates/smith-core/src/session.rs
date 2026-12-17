@@ -566,6 +566,57 @@ impl Session {
         &self.messages
     }
 
+    /// What fills the context window, by category, as the next request would carry it (see
+    /// [`ContextBreakdown`]). Reads what the session holds: no request is made and nothing changes.
+    pub fn context_breakdown(&self) -> crate::ContextBreakdown {
+        use crate::breakdown::{Inputs, ToolClass, breakdown};
+        let class = |name: &str| {
+            if name == crate::SKILL_TOOL {
+                return ToolClass::Skill;
+            }
+            let external = self
+                .tools
+                .iter()
+                .chain(&self.deferred)
+                .find(|t| t.name() == name)
+                .is_some_and(|t| {
+                    matches!(t.kind(), ToolKind::External | ToolKind::RemoteAutoApproved)
+                });
+            if external {
+                ToolClass::Mcp
+            } else {
+                ToolClass::Builtin
+            }
+        };
+        let tools: Vec<(ToolDef, ToolClass)> = self
+            .tool_defs()
+            .into_iter()
+            .map(|def| {
+                let class = class(&def.name);
+                (def, class)
+            })
+            .collect();
+        let deferred: Vec<ToolDef> = self
+            .deferred
+            .iter()
+            .filter(|t| !crate::tool_search::is_loaded(&self.loaded, t.name()))
+            .map(|t| ToolDef {
+                name: t.name().to_owned(),
+                description: t.description().to_owned(),
+                input_schema: t.input_schema(),
+            })
+            .collect();
+        breakdown(&Inputs {
+            system: &self.config.system_prompt,
+            tools: &tools,
+            deferred: &deferred,
+            messages: &self.messages,
+            budget: self.budget.as_ref(),
+            reported: self.last_context_tokens,
+            auto_compact_at: self.config.auto_compact_at,
+        })
+    }
+
     /// What the model is offered now: the regular tools and the deferred ones loaded so far.
     pub(super) fn tool_defs(&self) -> Vec<ToolDef> {
         let mut defs: Vec<ToolDef> = self

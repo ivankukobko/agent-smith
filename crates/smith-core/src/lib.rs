@@ -12,6 +12,7 @@ use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
 
+mod breakdown;
 mod commands;
 mod compact;
 mod context;
@@ -27,6 +28,7 @@ mod stuck;
 mod subagent;
 mod tool_search;
 
+pub use breakdown::{ContextBreakdown, ContextItem, ContextPart, PartKind};
 pub use commands::{CommandSource, Commands, CustomCommand, PROJECT_COMMANDS_DIR, load_commands};
 pub use compact::Compacted;
 pub use goal::{BLOCKED_MARK, DONE_MARK, Goal, GoalOutcome, GoalReport, GoalState, STALL_ROUNDS};

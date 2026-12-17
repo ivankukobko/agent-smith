@@ -382,3 +382,42 @@ async fn a_switched_model_brings_its_own_window_and_price() {
     assert!(events.iter().any(|e| matches!(e,
         AgentEvent::Usage { cost_usd: Some(c), .. } if *c == spent)));
 }
+
+#[tokio::test]
+async fn the_breakdown_follows_the_conversation_and_changes_nothing() {
+    use smith_core::PartKind;
+
+    let fx = fixture(ApprovalMode::Ask);
+    write_lines(&fx, "a.txt", 100);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c1", "read_file", json!({"path": "a.txt"})),
+        Step::text("done"),
+    ]));
+    let mut s = windowed(&fx, p.clone());
+
+    let before = s.context_breakdown();
+    let window = before.window.expect("a window");
+    assert!(before.part(PartKind::SystemPrompt).is_some());
+    assert!(
+        before
+            .part(PartKind::Tools)
+            .expect("tools")
+            .items
+            .iter()
+            .any(|i| i.name == "read_file")
+    );
+    assert!(before.part(PartKind::Prompts).is_none(), "nothing said yet");
+    assert!(before.part(PartKind::ToolResults).is_none());
+    assert!(!before.calibrated);
+
+    run(&mut s, "the question").await;
+    let after = s.context_breakdown();
+    assert_eq!(after.window, Some(window));
+    let results = after.part(PartKind::ToolResults).expect("a tool result");
+    assert_eq!(results.items[0].name, "read_file");
+    assert!(after.part(PartKind::ToolCalls).is_some());
+    assert!(after.used > before.used);
+    // Asking changed nothing: the same session reports the same again, and sent nothing.
+    assert_eq!(s.context_breakdown(), after);
+    assert_eq!(p.requests().len(), 2);
+}

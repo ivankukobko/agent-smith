@@ -54,11 +54,30 @@ pub fn system_prompt(
         s.push_str(SHELL);
     }
     if let Some(agents) = agents_md(workspace) {
-        s.push_str("\nProject instructions from AGENTS.md (written by the project's maintainers):\n<agents_md>\n");
+        s.push_str(AGENTS_OPEN);
         s.push_str(&agents);
-        s.push_str("\n</agents_md>\n");
+        s.push_str(AGENTS_CLOSE);
     }
     s
+}
+
+/// What goes before and after the project's `AGENTS.md` in the system prompt.
+const AGENTS_OPEN: &str =
+    "\nProject instructions from AGENTS.md (written by the project's maintainers):\n<agents_md>\n";
+const AGENTS_CLOSE: &str = "\n</agents_md>\n";
+
+/// How many bytes of a system prompt the project's `AGENTS.md` takes (its wrapper included), and how many
+/// everything else does. The file's own text is the project's, so it can contain the closing tag: the last one
+/// is the real one, because what the session appends after it (the sandbox and plan-mode notes) is smith's.
+pub(crate) fn split_agents_md(system: &str) -> (usize, usize) {
+    let Some(start) = system.find(AGENTS_OPEN) else {
+        return (system.len(), 0);
+    };
+    let end = match system.rfind(AGENTS_CLOSE) {
+        Some(close) if close >= start + AGENTS_OPEN.len() => close + AGENTS_CLOSE.len(),
+        _ => system.len(),
+    };
+    (system.len() - (end - start), end - start)
 }
 
 /// `YYYY-MM-DD` in UTC.
@@ -92,6 +111,25 @@ fn agents_md(workspace: &Workspace) -> Option<String> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn agents_md_is_told_apart_from_the_rest_of_the_prompt() {
+        let wrap = |body: &str| format!("head{AGENTS_OPEN}{body}{AGENTS_CLOSE}tail");
+        let plain = wrap("rules");
+        let (rest, agents) = split_agents_md(&plain);
+        assert_eq!(
+            agents,
+            AGENTS_OPEN.len() + "rules".len() + AGENTS_CLOSE.len()
+        );
+        assert_eq!(rest, "headtail".len());
+        // A file that carries the closing tag itself can't end its own span early.
+        let hostile = wrap(&format!("a{AGENTS_CLOSE}b"));
+        let (rest, agents) = split_agents_md(&hostile);
+        assert_eq!(rest, "headtail".len());
+        assert_eq!(hostile.len(), rest + agents);
+        // Without one, it is all the rest.
+        assert_eq!(split_agents_md("just a prompt"), (13, 0));
+    }
 
     #[test]
     fn prompt_files_are_plain_lines() {

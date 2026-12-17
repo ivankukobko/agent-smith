@@ -12,7 +12,7 @@
 use smith_providers::{ContentBlock, Message, ToolDef};
 
 /// Bytes per token assumed before the provider has reported a count (code tokenizes at ~3.5–4.5 bytes a token).
-const INITIAL_BYTES_PER_TOKEN: f64 = 3.5;
+pub(crate) const INITIAL_BYTES_PER_TOKEN: f64 = 3.5;
 /// Calibration never assumes more bytes per token than this, so a server that under-reports can't make the
 /// estimate optimistic.
 const MAX_BYTES_PER_TOKEN: f64 = 5.0;
@@ -35,6 +35,8 @@ pub(crate) struct ContextBudget {
     window: u64,
     input_budget: u64,
     bytes_per_token: f64,
+    /// Whether the provider has reported a count yet, so `bytes_per_token` is learned and not the first guess.
+    calibrated: bool,
 }
 
 /// What [`ContextBudget::make_room`] did.
@@ -57,6 +59,7 @@ impl ContextBudget {
             window,
             input_budget: window.saturating_sub(reserve),
             bytes_per_token: INITIAL_BYTES_PER_TOKEN,
+            calibrated: false,
         }
     }
 
@@ -68,6 +71,7 @@ impl ContextBudget {
     pub fn resized(&self, window: u64, max_output_tokens: u32) -> Self {
         Self {
             bytes_per_token: self.bytes_per_token,
+            calibrated: self.calibrated,
             ..Self::new(window, max_output_tokens)
         }
     }
@@ -75,6 +79,14 @@ impl ContextBudget {
     /// Most input tokens a request may have.
     pub fn input_budget(&self) -> u64 {
         self.input_budget
+    }
+
+    pub fn bytes_per_token(&self) -> f64 {
+        self.bytes_per_token
+    }
+
+    pub fn calibrated(&self) -> bool {
+        self.calibrated
     }
 
     pub fn tokens(&self, bytes: usize) -> u64 {
@@ -93,6 +105,7 @@ impl ContextBudget {
         }
         self.bytes_per_token =
             (bytes as f64 / input_tokens as f64).clamp(MIN_BYTES_PER_TOKEN, MAX_BYTES_PER_TOKEN);
+        self.calibrated = true;
     }
 
     /// Largest tool result to keep when a turn produced `calls` results: together they may take half the budget.
@@ -188,36 +201,44 @@ impl ContextBudget {
 
 /// Approximate size of a request in bytes: what the tokenizer will see, give or take framing.
 pub(crate) fn request_bytes(system: &str, tools: &[ToolDef], messages: &[Message]) -> usize {
-    let tools: usize = tools
-        .iter()
-        .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
-        .sum();
+    let tools: usize = tools.iter().map(tool_bytes).sum();
     system.len() + tools + messages.iter().map(message_bytes).sum::<usize>()
 }
 
+/// Approximate size of one tool definition in bytes.
+pub(crate) fn tool_bytes(t: &ToolDef) -> usize {
+    t.name.len() + t.description.len() + t.input_schema.to_string().len()
+}
+
 fn message_bytes(m: &Message) -> usize {
+    MESSAGE_OVERHEAD_BYTES + m.content.iter().map(block_bytes).sum::<usize>()
+}
+
+/// Approximate size of one content block in bytes (without the message's own framing).
+pub(crate) fn block_bytes(b: &ContentBlock) -> usize {
+    match b {
+        ContentBlock::Text { text } => text.len(),
+        ContentBlock::ToolUse { id, name, input } => {
+            id.len() + name.len() + input.to_string().len()
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            ..
+        } => tool_use_id.len() + content.len(),
+        ContentBlock::Image { .. } => IMAGE_BYTES,
+        ContentBlock::Thinking {
+            thinking,
+            signature,
+        } => thinking.len() + signature.len(),
+        ContentBlock::RedactedThinking { data } => data.len(),
+        ContentBlock::Reasoning { item } => item.to_string().len(),
+    }
+}
+
+/// Bytes a message adds on top of its blocks (roles and framing).
+pub(crate) const fn message_overhead() -> usize {
     MESSAGE_OVERHEAD_BYTES
-        + m.content
-            .iter()
-            .map(|b| match b {
-                ContentBlock::Text { text } => text.len(),
-                ContentBlock::ToolUse { id, name, input } => {
-                    id.len() + name.len() + input.to_string().len()
-                }
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                    ..
-                } => tool_use_id.len() + content.len(),
-                ContentBlock::Image { .. } => IMAGE_BYTES,
-                ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                } => thinking.len() + signature.len(),
-                ContentBlock::RedactedThinking { data } => data.len(),
-                ContentBlock::Reasoning { item } => item.to_string().len(),
-            })
-            .sum::<usize>()
 }
 
 #[cfg(test)]
