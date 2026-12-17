@@ -15,7 +15,8 @@ This plan outlines how `agent-smith` can help small local models (roughly 4B–1
 - [Workstream 4: harness-driven fresh contexts per step](#workstream-4-harness-driven-fresh-contexts-per-step)
 - [Configuration: per-model and per-project](#configuration-per-model-and-per-project)
 - [Phased roadmap and evaluation](#phased-roadmap-and-evaluation)
-- [Open questions](#open-questions)
+- [Decisions and how other agents do it](#decisions-and-how-other-agents-do-it)
+- [Still open](#still-open)
 
 ## Problem and constraints
 
@@ -27,7 +28,7 @@ Running local models with limited RAM creates two coupled bottlenecks:
 All changes must preserve `agent-smith`'s core invariants:
 
 - **One choke point.** Every tool call still goes through `Session::execute` → `Policy::authorize` → the sandbox ([architecture](../ARCHITECTURE.md)).
-- **Untrusted project configs only narrow.** Any new per-project option must enforce narrowing rules in [`apply_untrusted`](../../crates/smith-config/src/load.rs) until `smith trust` ([ADR 0005](../adr/0005-project-rules-only-narrow.md)).
+- **Untrusted project configs only narrow.** Any new per-project option must only narrow, or be ignored, in [`apply_untrusted`](../../crates/smith-config/src/load.rs) until `smith trust` ([ADR 0005](../adr/0005-project-rules-only-narrow.md)).
 - **One resident local model.** Do not require loading a second helper or summarizer model in RAM ([ADR 0006](../adr/0006-connect-only-local-models.md)).
 
 ## What the code does today
@@ -55,11 +56,14 @@ Separating storage from presentation fixes the loss of history and of `/rewind`,
   ChatRequest.messages
 ```
 
-- **Non-destructive pruning.** `fit_context` trims the view, not `self.messages`, so `self.messages` and `self.marks` stay untouched. `/rewind` truncates canonical history and invalidates the view. Switching with `/model` from a 16k local model to a larger hosted one drops the aggressive view and exposes the intact history.
+- **Non-destructive pruning.** `fit_context` trims the view, not `self.messages`, so `self.messages` and `self.marks` stay untouched. `/rewind` truncates canonical history, and drops the view only when it goes back past `cut`. Switching with `/model` from a 16k local model to a larger hosted one drops the aggressive view and exposes the intact history.
 - **Keep the prefix stable, as today.** Local servers reuse the KV cache only while the prompt prefix stays byte-for-byte identical across turns. `make_room` already gets this right by trimming in one jump and leaving the prefix alone until the next overflow. The view must not lose that: rebuilding a sliding window or rewriting a summary at message 0 on every turn would force a full re-prefill each turn. `ContextView` freezes `(cut, folded_prefix)` across turns as new messages are appended to `messages[cut..]`. `cut` advances in one jump only when:
-  1. estimated tokens cross the packing or trimming threshold, jumping back down to a target fraction, as `TARGET_FRACTION` does in [context.rs](../../crates/smith-core/src/context.rs);
+  1. estimated tokens cross `compaction.at_percent` (automatic compaction, by packing or by a summary) or the window itself (`make_room`), jumping back down to a target fraction, as `TARGET_FRACTION` does in [context.rs](../../crates/smith-core/src/context.rs);
   2. a step boundary completes (in step mode);
-  3. `/rewind`, `/compact`, `/model`, or a [`ContextProbe`](../../crates/smith-core/src/lib.rs) window change (`set_context_window`) invalidates the projection.
+  3. `/compact` runs (it advances `cut` instead of replacing history);
+  4. `/rewind` to before `cut`, `/model`, or a [`ContextProbe`](../../crates/smith-core/src/lib.rs) window change (`set_context_window`) invalidates the view, which is rebuilt from canonical history.
+- **Compaction keeps history and `/rewind`.** `/compact` and automatic compaction no longer replace `self.messages` or clear `marks`. They set `cut` and write the summary (or the packed prefix) into `folded_prefix`. `/rewind` to a prompt after `cut` keeps the view; to a prompt before it, the view is dropped and the full history is sent again (and packed again if it doesn't fit).
+- **The view is saved with the session.** `SavedSession` gets an optional `view` (`cut` and the `folded_prefix` text), and `SESSION_FILE_VERSION` goes up. Saving the exact text means a resumed session sends the same prefix, so a server that still holds the cache (llama.cpp's `--cache-ram`, LM Studio) can reuse it. Older files load without a view. Saved session files keep the whole history and so grow larger than today; `sessions.keep` still limits how many are kept.
 - **Reasoning blocks.** `strip_thinking` runs on the projected view when `cut` advances, leaving canonical reasoning intact. The existing checks stay on canonical history: a change of model, system prompt or tools (`thinking_prefix`), and a provider refusing earlier reasoning (`is_thinking_rejection`).
 
 ### What reads `self.messages` today
@@ -71,8 +75,8 @@ Each of these has to choose between canonical history and the view. Most keep ca
 | Request building, `fit_context` | [session.rs](../../crates/smith-core/src/session.rs), [session/compaction.rs](../../crates/smith-core/src/session/compaction.rs) | the view |
 | `context_breakdown` (`/context` in the TUI, the side panel, ACP) | [session.rs](../../crates/smith-core/src/session.rs), [breakdown.rs](../../crates/smith-core/src/breakdown.rs) | the view, plus the packed part as its own category (how many messages it replaced, its size), so `/context` keeps showing what is sent |
 | `compact_if_full` threshold | [session/compaction.rs](../../crates/smith-core/src/session/compaction.rs) | the view, or compaction fires on history that is no longer sent |
-| `compact_now` transcript | [session/compaction.rs](../../crates/smith-core/src/session/compaction.rs) | canonical history; whether it still clears `marks` once the view exists is a decision for Phase A |
-| Saving and resuming (`SessionStore::save`, `Session::restore`, `title_of`) | [store.rs](../../crates/smith-core/src/store.rs), [session/rewind.rs](../../crates/smith-core/src/session/rewind.rs), ACP `save` in [smith-acp](../../crates/smith-acp/src/lib.rs), [models/switcher.rs](../../crates/smith-cli/src/models/switcher.rs) | canonical history (see [open questions](#open-questions) for the view) |
+| `compact_now` transcript | [session/compaction.rs](../../crates/smith-core/src/session/compaction.rs) | the view (what the model currently knows), and it writes the result into the view; `marks` stay |
+| Saving and resuming (`SessionStore::save`, `Session::restore`, `title_of`) | [store.rs](../../crates/smith-core/src/store.rs), [session/rewind.rs](../../crates/smith-core/src/session/rewind.rs), ACP `save` in [smith-acp](../../crates/smith-acp/src/lib.rs), [models/switcher.rs](../../crates/smith-cli/src/models/switcher.rs) | canonical history, plus the saved view |
 | `/rewind`, `todos`, `rewind_points` | [session/rewind.rs](../../crates/smith-core/src/session/rewind.rs), [session.rs](../../crates/smith-core/src/session.rs) | canonical history |
 | Subagents | [session/subagents.rs](../../crates/smith-core/src/session/subagents.rs) | their own `Session`, so their own view |
 | ACP history replay | [smith-acp](../../crates/smith-acp/src/lib.rs) | canonical history |
@@ -83,9 +87,9 @@ Each of these has to choose between canonical history and the view. Most keep ca
 
 The cheapest tokens to save are tokens never placed in the conversation:
 
-- **Window-scaled `read_file` defaults ([read.rs](../../crates/smith-tools/src/read.rs)).** `DEFAULT_LIMIT` is fixed at `2000` lines. Afterwards the output is bounded only by `Session::result_cap` (see [today](#what-the-code-does-today)), which cuts it in the middle. When `limit` is omitted, scale the default line limit with the loaded `context_window`, for example ~200 lines at ≤16k, ~400 at ≤32k, and `2000` at ≥128k. `limit` stays optional and can be set explicitly up to `MAX_LIMIT` (`4000`). Small models then get whole line-numbered pages ending in `(lines X-Y of Z; continue with offset ...)` instead of a file with its middle cut out, and large models keep large reads.
-- **Window-scaled `glob` and `grep` ([search.rs](../../crates/smith-tools/src/search.rs)).** Scale `MAX_GLOB_RESULTS` (`500`) and `DEFAULT_GREP_RESULTS` (`200`, up to `MAX_GREP_RESULTS` `1000` when asked) down on small windows. `grep` stops at the first match past its limit, so it doesn't know the total. When `grep` matches exceed the cap, auto-collapse the output to per-file match counts (for example `crates/smith-core/src/session.rs (48 matches)`) so the model can target a path instead of reading truncated match lines. Consider an optional `files_only` flag.
-- **Smart `shell` output folding ([shell.rs](../../crates/smith-tools/src/shell.rs)).** Today large build or test output is cut by `truncate_middle` to the first two thirds and the last third of `result_cap`, whatever the content. Instead, keep the exit status, compiler and test error lines, and the tail, and drop progress and passing-test lines first.
+- **Window-scaled `read_file` defaults ([read.rs](../../crates/smith-tools/src/read.rs)).** `DEFAULT_LIMIT` is fixed at `2000` lines. Afterwards the output is bounded only by `Session::result_cap` (see [today](#what-the-code-does-today)), which cuts it in the middle. When `limit` is omitted, a page ends at whichever comes first: `DEFAULT_LIMIT` lines, or a byte budget that is a share of the input budget (proposed ⅛, tuned by evals), always on a line boundary and with at least 100 lines. At a 16k window that is roughly 150–200 lines; at 128k and up the 2000-line limit applies as today. This is a share of the budget rather than fixed window breakpoints, so it needs no table to maintain. `limit` stays optional and can be set explicitly up to `MAX_LIMIT` (`4000`), still bounded by `result_cap`. Small models then get whole line-numbered pages ending in `(lines X-Y of Z; continue with offset ...)` instead of a file with its middle cut out, and large models keep large reads.
+- **Window-scaled `glob` and `grep` ([search.rs](../../crates/smith-tools/src/search.rs)).** Bound `glob` and `grep` output by the same share of the input budget, under the existing `MAX_GLOB_RESULTS` (`500`) and `DEFAULT_GREP_RESULTS` (`200`, up to `MAX_GREP_RESULTS` `1000` when asked). `grep` stops at the first match past its limit, so it doesn't know the total. When `grep` matches exceed the cap, auto-collapse the output to per-file match counts (for example `crates/smith-core/src/session.rs (48 matches)`) so the model can target a path instead of reading truncated match lines. Consider an optional `files_only` flag.
+- **Tail-weighted `shell` output ([shell.rs](../../crates/smith-tools/src/shell.rs)).** Today large build or test output is cut by `truncate_middle` to the first two thirds and the last third of `result_cap`, whatever the content. Build and test tools print their errors and summaries last, so for `shell` keep the exit status, a short head and mostly the tail (proposed ⅓ head, ⅔ tail). Don't extract error lines by pattern: no other agent found does, and the patterns differ for every tool. Reconsider only if evals show failures lost in the cut.
 - **Fixed prompt overhead ([prompt.rs](../../crates/smith-core/src/prompt.rs), [tool_search.rs](../../crates/smith-core/src/tool_search.rs)).** `AGENTS.md` currently allows up to `AGENTS_MD_MAX_BYTES` (`32 KiB`), which can occupy half of a 16k window. Scale that cap proportionally on small windows (with a truncation notice) and optionally defer rarely used built-in tools (`web_fetch`, `git_init`, `subagent`) via `tool_search` when the window is small.
 - **How tools learn the window.** `Tool::call` gets only `(workspace, input)` ([lib.rs](../../crates/smith-tools/src/lib.rs)), and `default_tools` / `read_only_tools` build `ReadFile`, `GlobTool` and `GrepTool` as unit structs. Window-scaled defaults need a small shared `ToolDefaults` handle (for example `Arc` of an atomic or a lock) passed to those constructors. The session updates it whenever the budget changes (`set_context_window`, `/model`). That keeps `smith-tools` free of a `smith-config` dependency.
 
@@ -100,7 +104,7 @@ Every failed tool call on a local model wastes both context and a slow inference
 ## Workstream 3: stale-read elision and deterministic packing
 
 - **Stale-read elision priority ([context.rs](../../crates/smith-core/src/context.rs)).** Before eliding live context, collapse older `read_file` results for files that were subsequently edited (`edit_file`/`write_file`) or re-read over overlapping lines. This saves tokens and stops small models from copying outdated code from earlier turns. Elision rewrites bytes earlier in the prompt, so it applies only when `cut` advances (see [the core architecture](#core-architecture-canonical-history-vs-sticky-model-view)), never between turns, or it invalidates the KV-cache prefix.
-- **Deterministic zero-LLM `pack` mode ([compact.rs](../../crates/smith-core/src/compact.rs)).** Auto-compaction defaults to hosted providers only (`compaction.auto = "remote"` in [`CompactionConfig`](../../crates/smith-config/src/model.rs); [`setup.rs`](../../crates/smith-cli/src/setup.rs) turns it off for local servers), because asking a local model to summarize a full window takes minutes and can lose exact paths or errors. So local models today fall back to `make_room` elision only. Add a deterministic `pack` mode that rebuilds `folded_prefix` in under a millisecond from facts the harness already owns:
+- **Deterministic zero-LLM `pack` mode ([compact.rs](../../crates/smith-core/src/compact.rs)).** Auto-compaction defaults to hosted providers only (`compaction.auto = "remote"` in [`CompactionConfig`](../../crates/smith-config/src/model.rs); [`setup.rs`](../../crates/smith-cli/src/setup.rs) turns it off for local servers), because asking a local model to summarize a full window takes minutes and can lose exact paths or errors. So local models today fall back to `make_room` elision only. Add packing as a second way to compact, chosen by `compaction.auto` (see [configuration](#configuration-per-model-and-per-project)): by default hosted models keep the model-written summary and local models pack. Packing builds `folded_prefix` in under a millisecond from facts the harness already owns:
   - the user's original prompt(s) and constraints verbatim;
   - the latest `todo_write` checklist;
   - files changed so far (paths and short diff stats from `Workspace` / checkpoints);
@@ -113,7 +117,7 @@ Every failed tool call on a local model wastes both context and a slow inference
 
 Deterministic packing is a pure-Rust pass over canonical `self.messages` (no model call, sub-millisecond runtime):
 
-1. **Trigger and safe `cut` selection.** Packing runs only when projected tokens cross `pack_at_percent` (keeping the prompt prefix frozen between packs so the local server reuses its KV cache). Walk backward from the end of `self.messages` to retain a verbatim recent tail (`messages[cut..]`) targeting ~25–35% of `input_budget`. Land `cut` on a clean turn boundary—never splitting an `Assistant(ToolUse)` from its matching `User(ToolResult)`—and always keep at least the latest user prompt and current tool turn intact.
+1. **Trigger and safe `cut` selection.** Packing runs only when the view crosses `compaction.at_percent`, the same threshold model-written compaction uses (keeping the prompt prefix frozen between packs so the local server reuses its KV cache). Walk backward from the end of `self.messages` to retain a verbatim recent tail (`messages[cut..]`) targeting ~25–35% of `input_budget`. Land `cut` on a clean turn boundary—never splitting an `Assistant(ToolUse)` from its matching `User(ToolResult)`—and always keep at least the latest user prompt and current tool turn intact.
 2. **Single linear scan over `messages[0..cut]`.** Pair each `ToolUse` by `id` with its matching `ToolResult` (`is_error`) to populate five bounded buckets:
    1. **User prompts:** all genuine `Role::User` text messages verbatim (excluding `ToolResult`-only messages), preserving task requirements and constraints.
    2. **Latest `todo_write` list:** the latest `todo_write` call and its result, found the way `compact_now` keeps them ([session/compaction.rs](../../crates/smith-core/src/session/compaction.rs)), and parsed as [`Session::todos`](../../crates/smith-core/src/session.rs) does.
@@ -156,81 +160,73 @@ Small models are noticeably sharper in a fresh 4k–10k token context doing one 
   1. Round 0 inspects the workspace and produces a `todo_write` checklist.
   2. Each pending item runs sequentially with a fresh `ContextView` (reusing the single loaded model, keeping KV cache small) seeded deterministically by the harness with: the overall goal, the checklist (including short reports from completed steps), files modified so far, and the single active step to complete. Each reset costs one full re-prefill of the seed and tool schemas, so the evaluation (see below) should count prefill per step, not just per run.
   3. Edits, checkpoints, intermediate reads, and failed edits all stay in canonical `self.messages` and per-round `PromptMark`s, so `/undo`, the audit log, and per-step `/rewind` still see them, while earlier steps' noisy reads are excluded from the next step's projection.
+This is opt-in (`step_mode = "goal"`, default `"off"`; see [configuration](#harness)). Cline's `new_task` hand-off and Roo's orchestrator subtasks are likewise started by the model or the user, never by the harness alone.
+
 - **Lean search subagent mode.** Optionally restrict exploratory `subagent` calls to read-only search tools (`glob`, `grep`, `read_file`) to shrink schema prefill overhead when local models do use `subagent` directly.
 
 ## Configuration: per-model and per-project
 
-Context size and model capability vary **per model**, while codebase size and workflow rules vary **per project**. Both layers should be configurable without breaking [ADR 0005](../adr/0005-project-rules-only-narrow.md).
+Context size and model capability vary **per model**, while codebase size and workflow rules vary **per project**. The design keeps new keys to a minimum: most of the behaviour follows from the loaded `context_window` and whether the server is local, so it needs no setting.
 
-### Proposed schema
+### Compaction: one threshold, two ways
 
-Add a top-level `[harness]` table in `crates/smith-config/src/model.rs` and an optional `harness` override on `ModelInfo` (supporting either a full table or a shorthand profile such as `"standard"` or `"aggressive"`):
+Packing extends the existing [`CompactionConfig`](../../crates/smith-config/src/model.rs) instead of adding a second threshold next to `compaction.at_percent`:
+
+| `compaction.auto` | Hosted model | Local model | Today |
+| --- | --- | --- | --- |
+| `"remote"` (default) | model-written summary | **pack** | local models only elide |
+| `"always"` | summary | summary | unchanged |
+| `"pack"` (new) | pack | pack | — |
+| `"never"` | no automatic compaction; `make_room` elision only | same | unchanged |
+
+`compaction.at_percent` (default `80`) stays the one threshold for both, so `/context` keeps a single "compacts at" mark (`auto_compact_at` in [breakdown.rs](../../crates/smith-core/src/breakdown.rs)). `/compact` by hand keeps asking the model for a summary (its argument is already the focus text, so packing by hand, if wanted, needs a separate command). The default changes behaviour only for local models, which get packing where they had only elision: say so in the release notes.
+
+### `[harness]`
+
+Three keys, in a new top-level `[harness]` table in `crates/smith-config/src/model.rs`, with the same table allowed on a model entry (`ModelInfo.harness`) to override it for that model:
 
 ```toml
 # User config (~/.config/agent-smith/config.toml)
 
 [harness]
-pruning = "auto"           # "auto" (pack on local/small, elide on large) | "elide" | "pack" | "compact"
-pack_at_percent = 70       # advance ContextView cut when projected usage crosses this %
-scale_tool_limits = true   # scale default read_file / glob / grep limits with context_window
-step_mode = "off"          # "off" | "goal" (fresh context per todo_write step in /goal) | "auto"
-defer_rare_tools = false   # defer web_fetch / git_init via tool_search on small windows
+scale_tool_limits = true   # size read_file / glob / grep pages by the input budget (default true)
+defer_rare_tools = false   # offer web_fetch / git_init / subagent through tool_search on small windows
+step_mode = "off"          # "off" | "goal": a fresh context for each to-do item in /goal
 
 [providers.ollama.models."qwen3:8b"]
 context_window = 16384
 effort = "off"
-harness = "aggressive"     # shorthand, or [providers.ollama.models."qwen3:8b".harness]
+harness = { step_mode = "goal" }
 ```
 
-Project config (`.agent-smith/config.toml`):
-
-```toml
-[harness]
-scale_tool_limits = true
-pruning = "pack"
-step_mode = "goal"         # applied only after `smith trust`
-defer_rare_tools = true
-```
+`step_mode` defaults to `"off"` and has no automatic setting: no other agent found starts fresh contexts per step on its own, and it should earn a default through evals first. Named profiles (`"aggressive"` and the like) are left out until there is something to name.
 
 ### Precedence
 
 From lowest to highest precedence (consistent with [configuration layers](../configuration.md#layers)):
 
-1. Built-in defaults derived from the loaded `context_window` (via [`ContextProbe`](../../crates/smith-core/src/lib.rs)) and whether the provider is loopback.
-2. System `[harness]`.
-3. User `[harness]`.
-4. Project `[harness]` (filtered through `apply_untrusted` unless the project is trusted).
-5. Per-model `harness` (user model entry, then trusted project model entry).
-6. Mid-session `/model` switch recomputes `ContextView` from canonical history using the new model's effective harness settings.
+1. Built-in defaults, and what follows from the loaded `context_window` (via [`ContextProbe`](../../crates/smith-core/src/lib.rs)) and whether the server is local.
+2. System `[harness]` and `[compaction]`.
+3. User `[harness]` and `[compaction]`.
+4. Trusted project `[harness]` and `[compaction]`. Untrusted projects: see below.
+5. The active model's `harness` (user model entry, then a trusted project's).
+6. A mid-session `/model` switch rebuilds the `ContextView` from canonical history with the new model's settings.
 
-### Untrusted project rules (ADR 0005)
+### Untrusted projects (ADR 0005)
 
-Until `smith trust` is run, [`apply_untrusted`](../../crates/smith-config/src/load.rs) must treat `.agent-smith/config.toml` as attacker-controlled:
+Until `smith trust` is run, an untrusted project's `[harness]` is ignored as a whole and reported in `ignored_project_keys`, as `[compaction]` already is. These settings trade cost against quality; they grant no permissions, so per-key narrowing rules would add code and tests without protecting anything, and ignoring a key is the strictest narrowing ADR 0005 allows. Codex does the same with a whole untrusted `.codex/` layer.
 
-How `apply_untrusted` works today: it walks the project's top-level keys. Each known key has its own rule (`approval`, `limits` via `Limits::tighten_from`, `mcp`, `sandbox`, `sessions`, `policy`, `subagents`, `max_child_sessions`). Every other key, `compaction` included, is ignored and reported in `ignored_project_keys`. The test `config_keys_are_accounted_for_in_untrusted_policy` lists every top-level key, so adding `harness` fails it until the key gets a rule (or is deliberately left to the ignore branch). Write the rule as an `apply_untrusted_harness` function, like the `mcp` and `sandbox` ones.
-
-Proposed rules, key by key:
-
-| Key | Allowed from an untrusted project | Ignored and reported |
-| --- | --- | --- |
-| `pack_at_percent` | lowering it, down to a fixed floor in code (proposed `50`) | any value above the effective system/user value (packing later loosens limits), or below the floor (frequent cut advances force KV-cache re-prefills) |
-| `scale_tool_limits` | `true`, and only in the direction that makes defaults smaller on small windows | `false`, and anything that makes defaults larger on large windows |
-| `step_mode` | `"off"` | `"goal"`, `"auto"` |
-| `defer_rare_tools` | `true` | `false` |
-| `pruning` | open: see `"pack"` in [open questions](#open-questions) | `"compact"` (forces model calls for summaries: spend, and stalls on local servers); `"elide"` and `"auto"` (their effect depends on the window, which the project doesn't control) |
-| per-model `harness` | nothing: `providers` is ignored as a whole for untrusted projects | all of it |
-
-Output size stays bounded by `limits.max_tool_output_bytes`, which already only tightens for untrusted configs. `subagents` keeps its existing rule (turning it off is allowed).
+How `apply_untrusted` ([load.rs](../../crates/smith-config/src/load.rs)) works today: it walks the project's top-level keys, applies a rule to each known one (`approval`, `limits` via `Limits::tighten_from`, `mcp`, `sandbox`, `sessions`, `policy`, `subagents`, `max_child_sessions`), and ignores every other key. Add `harness` as an explicit arm that ignores it, with a comment saying why, rather than leaving it to the catch-all. The test `config_keys_are_accounted_for_in_untrusted_policy` lists every top-level key and fails until `harness` is added to it. A per-model `harness` comes from `providers`, which untrusted projects can't set at all. Output size stays bounded by `limits.max_tool_output_bytes`, which only tightens for untrusted configs.
 
 When configuration changes land in code, update `config.schema.json` (`cargo run -q -p smith-cli -- config schema > config.schema.json`), `config.example.toml`, [configuration.md](../configuration.md), [models.md](../models.md), and [THREAT_MODEL.md](../THREAT_MODEL.md) if any trust or prompt-injection surface changes.
 
 ## Phased roadmap and evaluation
 
 0. **Before any phase: baselines.** [`evals/`](../../evals/) has four tasks (`answer-from-code`, `edit-config`, `fix-subtraction`, `rename-function`), too few and too small to show a change in turns or failed tool calls. Add tasks that need long files, several edits and a failing build, then record baselines on the local models below.
-1. **Phase A — Canonical history vs. sticky `ContextView`.** Decouple canonical `Session::messages` from the projected `ChatRequest` payload, keep the prefix stable between cut advances as `make_room` does today, and elide stale reads first. Move `fit_context`, `compact_if_full` and `context_breakdown` onto the view (see [what reads `self.messages`](#what-reads-selfmessages-today)). Verify that `/rewind`, `/model` upgrades and saved sessions keep the intact history, and that `/context` matches the request sent.
-2. **Phase B — Low-risk tool ergonomics.** It doesn't depend on Phase A and can land first. Window-scaled `read_file`/`glob`/`grep` defaults, `grep` file-summary collapse on overflow, `edit_file` closest-match hints + line-prefix detection, and core tool parameter aliases.
-3. **Phase C — Deterministic `pack` and `[harness]` config.** Implement zero-LLM packing in `compact.rs`, add `[harness]` and `ModelInfo.harness` in `smith-config` with `apply_untrusted` tests, and regenerate `config.schema.json`.
-4. **Phase D — Fresh-context step execution and extras.** Add `step_mode = "goal"` fresh-context execution, optional lean read-only `subagent` mode, smart `shell` error folding, and evaluate whether an `outline` tool earns its schema tokens.
+1. **Phase A — Canonical history vs. sticky `ContextView`.** Decouple canonical `Session::messages` from the projected `ChatRequest` payload, keep the prefix stable between cut advances as `make_room` does today, and elide stale reads first. Move `fit_context`, `compact_if_full`, `compact_now` and `context_breakdown` onto the view (see [what reads `self.messages`](#what-reads-selfmessages-today)); compaction stops clearing `marks`; save the view in `SavedSession`. Verify that `/rewind` (including across a compaction), `/model` upgrades and resumed sessions keep the intact history, and that `/context` matches the request sent.
+2. **Phase B — Low-risk tool ergonomics.** It doesn't depend on Phase A and can land first. Budget-sized `read_file`/`glob`/`grep` pages, `grep` file-summary collapse on overflow, tail-weighted `shell` output, `edit_file` closest-match hints and line-prefix detection, and core tool parameter aliases.
+3. **Phase C — Packing and config.** Implement packing in `compact.rs`, add `"pack"` to `compaction.auto` and make `"remote"` pack on local servers, add `[harness]` and `ModelInfo.harness` in `smith-config` with the `apply_untrusted` arm and test, and regenerate `config.schema.json`.
+4. **Phase D — Fresh-context steps and extras.** Add `step_mode = "goal"`, the optional lean read-only `subagent` mode, and evaluate whether an `outline` tool earns its schema tokens.
 
 **Evaluation:** Benchmark each phase using `smith eval` (`evals/`, see [development.md](../development.md)) against representative local models (4B–14B at 16k and 32k context windows), tracking pass rate, turns per task, failed tool calls, peak context tokens, and wall-clock time (prefill vs. decode).
 
@@ -238,17 +234,48 @@ When configuration changes land in code, update `config.schema.json` (`cargo run
 
 Implement inside existing crates rather than creating a new `smith-harness` crate:
 
-- **`smith-core`:** `view.rs` (next to `context.rs`) for `ContextView` and stale-read elision priority. The packing pass goes in `compact.rs`, as Workstream 3 and Phase C say (split it into `pack.rs` only if it grows). Projection wiring goes in `session.rs` (request building, `context_breakdown`) and `session/compaction.rs` (`fit_context`, `compact_if_full`, `compact_now`). Per-step `ContextView` resets go in `session/goal.rs` (`run_goal`), with any step-scheduling logic in `goal.rs`. The window-scaled `AGENTS.md` cap goes in `prompt.rs`, and `breakdown.rs` reports the packed prefix.
-- **`smith-tools`:** window-scaled defaults, `grep` collapse, `edit_file` mismatch hints, parameter aliases, and `shell` folding—keeping `smith-tools` free of a `smith-config` dependency via a lightweight shared `ToolDefaults` handle updated when the window changes.
-- **`smith-config`:** `HarnessConfig`, `ModelInfo.harness`, precedence merging, and `apply_untrusted` narrowing rules in `model.rs` and `load.rs`.
-- **`smith-cli`:** resolve the effective harness settings from config, the active `ModelInfo`, and loopback/`ContextProbe` in `setup.rs` (next to where `compaction.auto` is resolved today). Mid-session `/model` switches go in `models/` (`switcher.rs`).
+- **`smith-core`:** `view.rs` (next to `context.rs`) for `ContextView` and stale-read elision priority. The packing pass goes in `compact.rs`, as Workstream 3 and Phase C say (split it into `pack.rs` only if it grows). Projection wiring goes in `session.rs` (request building, `context_breakdown`) and `session/compaction.rs` (`fit_context`, `compact_if_full`, `compact_now`). The saved view goes in `store.rs` (`SavedSession`) and `session/rewind.rs` (`restore`). Per-step `ContextView` resets go in `session/goal.rs` (`run_goal`), with any step-scheduling logic in `goal.rs`. The window-scaled `AGENTS.md` cap goes in `prompt.rs`, and `breakdown.rs` reports the packed prefix.
+- **`smith-tools`:** budget-sized pages, `grep` collapse, tail-weighted `shell` output, `edit_file` mismatch hints and parameter aliases, keeping `smith-tools` free of a `smith-config` dependency through the shared `ToolDefaults` handle.
+- **`smith-config`:** the `"pack"` value of `AutoCompact`, `HarnessConfig`, `ModelInfo.harness`, and the `apply_untrusted` arm in `model.rs` and `load.rs`.
+- **`smith-cli`:** resolve the effective compaction mode and harness settings from config, the active `ModelInfo`, and whether the server is local in `setup.rs` (where `compaction.auto` is resolved today). Mid-session `/model` switches go in `models/` (`switcher.rs`).
 
-## Open questions
+## Decisions and how other agents do it
 
-- **Window breakpoints:** What exact `context_window` thresholds and default line limits give the fewest wasted round-trips on `read_file` without blowing up 16k/32k windows?
-- **Persistence of `ContextView`:** Should the `cut` epoch and `folded_prefix` be saved with the session, so a resume reuses the same prefix, or rebuilt from canonical `messages` on load? Saving them means a new field in `SavedSession` and a `SESSION_FILE_VERSION` bump. Rebuilding is simpler, and a resume re-prefills anyway once the server has dropped its cache. Decide before Phase A, because it sets what `SessionStore::save` and `Session::restore` take.
-- **`/compact` and `/rewind` with a view:** `compact_now` clears `marks` because it replaces history. With a view, it could fold into `folded_prefix` and keep canonical history and marks. That makes `/rewind` work across compactions, but saved sessions keep growing. Decide in Phase A.
-- **`pruning = "pack"` for untrusted projects:** packing narrows what is sent and costs no model calls, but it drops content the user's `"elide"` would have kept. Allow it, or leave it to the user's config?
-- **Default `step_mode` for small local models:** Should `step_mode = "goal"` be opt-in (`"off"` by default) or enabled automatically in `/goal` when `context_window <= 32768` on a loopback server?
-- **Relation to existing `compaction.at_percent`:** [`CompactionConfig`](../../crates/smith-config/src/model.rs) already has `at_percent` (default `80`) for compaction. Should `pack_at_percent` be a separate key, an alias, or a mode of the same threshold? It also shows up in `/context` (`auto_compact_at` in [breakdown.rs](../../crates/smith-core/src/breakdown.rs) marks where compaction fires), so the breakdown needs to know which threshold applies. The whole `compaction` table is ignored for untrusted projects (it has no rule in `apply_untrusted`). If the two thresholds merge, an untrusted project can't set either; if they stay separate, `pack_at_percent` gets the rule above.
-- **Shell folding heuristics:** What lightweight failure-extraction rules work reliably across `cargo`, `pytest`, `npm`/`vitest`, and `go test` without hiding needed context?
+Questions an earlier draft left open, decided by what other coding agents do. Several sources are third-party descriptions of those agents, not their official docs.
+
+| Question | Decision | Precedent |
+| --- | --- | --- |
+| Save the view, or rebuild it on resume? | Save `cut` and the `folded_prefix` text in `SavedSession` ([core architecture](#core-architecture-canonical-history-vs-sticky-model-view)). | The compaction point goes in the saved log as a marker. Claude Code is reported to append a `compact_boundary` record to its transcript and rebuild from the latest one on resume ([1], [2]); Codex keeps compacted history in its rollout file ([3]); OpenHands records a `Condensation` event in its event stream and derives the model's `View` from it ([4]). |
+| Does `/compact` still break `/rewind`? | No: compaction advances `cut` and keeps history and `marks`. Saved sessions grow. | Nobody found deletes history on compaction ([2], [3], [4]). |
+| `pack_at_percent` or `compaction.at_percent`? | One threshold, `compaction.at_percent`; packing is a way to compact, chosen by `compaction.auto` ([compaction](#compaction-one-threshold-two-ways)). | Codex has a single threshold, `model_auto_compact_token_limit`, which a user can only lower ([5]); Cline summarizes on models that support it and falls back to rule-based truncation ([16]). opencode does have a separate model-free pruning pass, with fixed token counts rather than a second percentage ([7]). |
+| `"pack"` in untrusted projects? | Ignore `[harness]` (and `[compaction]`, as today) until trusted. | Codex loads a project's `.codex/` layer only for trusted projects, and some keys not even then ([8]). |
+| `step_mode` on by default for small windows? | No: `"off"`, opt-in `"goal"`, no `"auto"`. | Cline's `new_task` and Roo's orchestrator subtasks are started by the model or the user; Cline doesn't hand off on its own when the context fills ([9], [10]). |
+| `read_file` breakpoints by window? | No table: a page ends at 2000 lines or a share of the input budget, whichever comes first ([Workstream 1](#workstream-1-window-aware-tool-sizing-and-cleaner-ingestion)). | Claude Code and most agents modelled on it use a fixed 2000-line default and an error that names `offset`/`limit` ([11]); Aider sizes its chat-history budget as a share of the window (reportedly `max_input_tokens / 16`, clamped) ([12]). |
+| Error extraction for `shell` output? | No: tail-weighted cut; revisit if evals show lost failures. | No agent found extracts errors by pattern. SWE-agent replaces old outputs with "Old output omitted (N lines)" ([13]), and a NeurIPS 2025 study found such masking as effective as LLM summaries at about half the cost ([14]). |
+
+The same sources support decisions the plan already made: Cline drops older reads of a file and keeps the latest ([6]), as stale-read elision does; [14] supports packing without a model; and llama.cpp reuses its cache only up to the first changed token ([15]), which is why the view freezes its prefix between cut advances.
+
+[1]: https://blog.fsck.com/agent-blog/2026/02/22/claude-code-session-continuation/
+[2]: https://dev.to/rigby_/what-actually-happens-when-you-run-compact-in-claude-code-3kl9
+[3]: https://codex.danielvaughan.com/2026/03/31/codex-cli-context-compaction-architecture/
+[4]: https://docs.openhands.dev/sdk/arch/condenser
+[5]: https://github.com/openai/codex/issues/4106
+[6]: https://cline.bot/blog/inside-clines-framework-for-optimizing-context-maintaining-narrative-integrity-and-enabling-smarter-ai
+[7]: https://lin-guanguo.github.io/llm-memory-research/opencode.research/
+[8]: https://developers.openai.com/codex/config-advanced
+[9]: https://docs.cline.bot/exploring-clines-tools/new-task-tool
+[10]: https://docs.roocode.com/features/boomerang-tasks
+[11]: https://claudeissues.com/issue/6910-bug-read-tool-does-not-limit-itself-to-2000-lines-by-default
+[12]: https://openoxide.pages.dev/features/context/token-budgeting/
+[13]: https://arxiv.org/pdf/2405.15793
+[14]: https://arxiv.org/html/2508.21433v3
+[15]: https://github.com/ggml-org/llama.cpp/discussions/13606
+[16]: https://docs.cline.bot/features/auto-compact
+
+## Still open
+
+Numbers for the evals to settle, not design questions:
+
+- **Budget shares:** the share of the input budget for a `read_file`/`glob`/`grep` page (proposed ⅛), the verbatim tail kept when packing (~25–35%), and the packed prefix cap (~15–20%).
+- **`shell` split:** head and tail proportions for large output (proposed ⅓ and ⅔).
+- **`defer_rare_tools`:** whether it should turn on by itself below some window size, once evals show what deferring saves.
