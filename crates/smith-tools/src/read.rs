@@ -68,6 +68,10 @@ impl Tool for ReadFile {
         )
         .path(path)
     }
+
+    fn arg_aliases(&self) -> &'static [(&'static str, &'static str)] {
+        &crate::PATH_ALIASES
+    }
 }
 
 fn read_file(ws: &Workspace, args: Args) -> ToolResult {

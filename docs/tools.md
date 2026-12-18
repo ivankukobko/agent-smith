@@ -46,6 +46,13 @@ The agent changes files with `edit_file` (replace exact text) and `write_file` (
 - **Protected paths.** `.git`, `.agent-smith` and every `read_deny` path are protected, including through
   symlinks.
 - **Undo.** Every change can be undone: see [checkpoints](safety.md#checkpoints-and-undo).
+- **Exact text, with help for small models.** `edit_file` replaces text only where it matches exactly. If the
+  model copied the line numbers that `read_file` shows into its edit and the text matches once they're
+  removed, they are removed (and the model is told). When nothing matches, the error quotes the file's nearest
+  lines as they are, so the model can try again without reading the file again.
+- **Other argument names.** Models trained on other agents often call arguments by those agents' names
+  (`file_path`, `old_str`, `cmd`). The common ones are renamed to smith's before the call is checked, so the
+  same rules apply.
 
 ## Running commands
 

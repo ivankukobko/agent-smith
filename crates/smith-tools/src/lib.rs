@@ -215,7 +215,36 @@ pub trait Tool: Send + Sync + Debug {
         let _ = input;
         CallSummary::new(self.name(), Activity::Other)
     }
+
+    /// Other names models give this tool's arguments, as `(alias, name)`. Small models often use the names of
+    /// another agent's tools (`file_path`, `old_str`, `cmd`). The session renames them with [`canonical_args`]
+    /// once, as the call arrives, so the policy, previews, history and the call itself all see one input.
+    fn arg_aliases(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
 }
+
+/// `input` with each alias in `aliases` renamed to the argument it stands for. When the input already has that
+/// argument, the alias is left as it is (and ignored by the tool). Anything but an object is returned as it is.
+pub fn canonical_args(aliases: &[(&str, &str)], mut input: Value) -> Value {
+    if let Some(args) = input.as_object_mut() {
+        for (alias, name) in aliases {
+            if !args.contains_key(*name)
+                && let Some(value) = args.remove(*alias)
+            {
+                args.insert((*name).to_owned(), value);
+            }
+        }
+    }
+    input
+}
+
+/// Other names for a file path argument.
+const PATH_ALIASES: [(&str, &str); 3] = [
+    ("file_path", "path"),
+    ("filepath", "path"),
+    ("file", "path"),
+];
 
 /// A string argument of a tool call, if present.
 pub(crate) fn str_arg<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
@@ -325,5 +354,26 @@ mod live_output_tests {
         let out = drive_live(call, &mut rx, |text| got.push(text)).await;
         assert_eq!(out, 7);
         assert_eq!(got, ["first ", "second"]);
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use serde_json::json;
+
+    use super::canonical_args;
+
+    #[test]
+    fn aliases_are_renamed_unless_the_real_name_is_there() {
+        let aliases = [("file_path", "path"), ("cmd", "command")];
+        assert_eq!(
+            canonical_args(&aliases, json!({"file_path": "a", "x": 1})),
+            json!({"path": "a", "x": 1})
+        );
+        assert_eq!(
+            canonical_args(&aliases, json!({"file_path": "a", "path": "b"})),
+            json!({"file_path": "a", "path": "b"})
+        );
+        assert_eq!(canonical_args(&aliases, json!("x")), json!("x"));
     }
 }
