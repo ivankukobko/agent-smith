@@ -368,3 +368,101 @@ async fn previews_are_unified_diffs_of_the_change() {
         "fn main() {\n    println!(\"hi\");\n}\n"
     );
 }
+
+/// Small models copy read_file's line-number prefixes into their edits, mostly from the second line on, and
+/// keep doing it however the error is worded (Gemma 4 E4B did in 45 of 64 edits in one eval).
+#[tokio::test]
+async fn read_file_line_numbers_copied_into_an_edit_are_removed() {
+    let fx = Fx::new();
+    put(
+        &fx.root,
+        "src/lib.rs",
+        "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\npub fn sub(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
+    );
+    fx.read("src/lib.rs").await;
+    let out = fx
+        .edit(json!({
+            "path": "src/lib.rs",
+            "old_string": "pub fn sub(a: i64, b: i64) -> i64 {\n     6\t    a + b",
+            "new_string": "pub fn sub(a: i64, b: i64) -> i64 {\n     6\t    a - b",
+        }))
+        .await
+        .expect("edit");
+    assert!(out.contains("line-number prefixes"), "{out}");
+    assert_eq!(
+        fx.text("src/lib.rs"),
+        "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\npub fn sub(a: i64, b: i64) -> i64 {\n    a - b\n}\n"
+    );
+
+    // A clean old_string with a numbered new_string would otherwise write the numbers into the file.
+    fx.edit(json!({
+        "path": "src/lib.rs",
+        "old_string": "    a - b\n",
+        "new_string": "     6\t    a - b + 0\n",
+    }))
+    .await
+    .expect("edit");
+    assert!(fx.text("src/lib.rs").contains("\n    a - b + 0\n}"));
+}
+
+#[tokio::test]
+async fn text_that_really_starts_with_numbers_and_tabs_is_matched_as_it_is() {
+    let fx = Fx::new();
+    put(&fx.root, "data.tsv", "     1\tone\n     2\ttwo\n");
+    fx.read("data.tsv").await;
+    fx.edit(json!({"path": "data.tsv", "old_string": "     2\ttwo", "new_string": "     2\tTWO"}))
+        .await
+        .expect("edit");
+    assert_eq!(fx.text("data.tsv"), "     1\tone\n     2\tTWO\n");
+}
+
+#[tokio::test]
+async fn a_missed_edit_shows_the_closest_text_in_the_file() {
+    let fx = Fx::new();
+    fx.read("src/main.rs").await;
+    // Wrong indentation: the same text once whitespace is ignored.
+    let err = fx
+        .edit(
+            json!({"path": "src/main.rs", "old_string": "\tprintln!(\"hi\");", "new_string": "x"}),
+        )
+        .await
+        .expect_err("indentation");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("matches line 2 if spacing is ignored"),
+        "{msg}"
+    );
+    assert!(msg.contains("\n    println!(\"hi\");\n"), "{msg}");
+
+    // A typo: the nearest line, exactly as it is in the file.
+    let err = fx
+        .edit(json!({"path": "src/main.rs", "old_string": "fn main() {\n    printn!(\"hi\");", "new_string": "x"}))
+        .await
+        .expect_err("typo");
+    let msg = err.to_string();
+    assert!(msg.contains("The closest text is at lines 1-2"), "{msg}");
+    assert!(
+        msg.contains("\nfn main() {\n    println!(\"hi\");\n"),
+        "{msg}"
+    );
+
+    // Prefixes that don't explain the miss are still pointed out.
+    let err = fx
+        .edit(json!({"path": "src/main.rs", "old_string": "     2\t    nothing like it", "new_string": "x"}))
+        .await
+        .expect_err("prefix");
+    assert!(err.to_string().contains("line-number prefixes"), "{err}");
+}
+
+#[tokio::test]
+async fn an_ambiguous_edit_shows_the_line_before_each_occurrence() {
+    let fx = Fx::new();
+    fx.read("dup.txt").await;
+    let err = fx
+        .edit(json!({"path": "dup.txt", "old_string": "x", "new_string": "y"}))
+        .await
+        .expect_err("ambiguous");
+    let msg = err.to_string();
+    assert!(msg.contains("\nline 2:\na\nx\n"), "{msg}");
+    assert!(msg.contains("\nline 4:\nb\nx\n"), "{msg}");
+}
