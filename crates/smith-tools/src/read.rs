@@ -21,7 +21,7 @@ struct Args {
     path: String,
     /// 1-based line to start from. Default 1.
     offset: Option<usize>,
-    /// Maximum number of lines. Default 2000.
+    /// Maximum number of lines. Default: 2000, or fewer when the model's context is small.
     limit: Option<usize>,
 }
 
@@ -90,15 +90,23 @@ fn read_file(ws: &Workspace, args: Args) -> ToolResult {
     }
     ws.note_seen(&rel, &text);
     let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    // Without a limit from the model, a page also ends before it outgrows the workspace's page size, so a small
+    // model gets whole pages to continue from rather than a file cut in the middle.
+    let page_bytes = if args.limit.is_none() {
+        ws.page_bytes()
+    } else {
+        None
+    };
     let mut out = String::new();
+    let mut end = start - 1;
     for (i, line) in text.lines().enumerate().skip(start - 1).take(limit) {
-        out.push_str(&format!(
-            "{:>6}\t{}\n",
-            i + 1,
-            clip_line(line, MAX_LINE_CHARS)
-        ));
+        let numbered = format!("{:>6}\t{}\n", i + 1, clip_line(line, MAX_LINE_CHARS));
+        if page_bytes.is_some_and(|max| !out.is_empty() && out.len() + numbered.len() > max) {
+            break;
+        }
+        out.push_str(&numbered);
+        end = i + 1;
     }
-    let end = (start - 1).saturating_add(limit).min(total);
     if start > 1 || end < total {
         out.push_str(&format!("(lines {start}-{end} of {total}"));
         if end < total {

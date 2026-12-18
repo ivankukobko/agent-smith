@@ -14,7 +14,9 @@ async fn old_tool_output_is_elided_to_fit_the_window() {
     for name in ["a.txt", "b.txt", "c.txt"] {
         write_lines(&fx, name, 100);
     }
-    let read = |id: &str, path: &str| Step::tool(id, "read_file", json!({"path": path}));
+    // Whole files, past the page size a read would otherwise stop at.
+    let read =
+        |id: &str, path: &str| Step::tool(id, "read_file", json!({"path": path, "limit": 100}));
     let p = Arc::new(ScriptedProvider::new([
         read("c1", "a.txt"),
         read("c2", "b.txt"),
@@ -76,9 +78,9 @@ async fn a_prompt_that_cannot_fit_stops_before_sending_and_is_taken_back() {
 #[tokio::test]
 async fn tool_output_is_capped_to_the_window() {
     let fx = fixture(ApprovalMode::Ask);
-    write_lines(&fx, "long.txt", 400); // ~25 KB as numbered lines; the cap is about 8 KB
+    write_lines(&fx, "long.txt", 400); // ~25 KB as numbered lines; the cap is about 8 KB, a page about 2 KB
     let p = Arc::new(ScriptedProvider::new([
-        Step::tool("c1", "read_file", json!({"path": "long.txt"})),
+        Step::tool("c1", "read_file", json!({"path": "long.txt", "limit": 400})),
         Step::text("ok"),
     ]));
     let mut s = windowed(&fx, p.clone());
@@ -92,6 +94,40 @@ async fn tool_output_is_capped_to_the_window() {
     assert!(result.len() < 9000, "{}", result.len());
     assert!(result.contains("bytes omitted"), "{result}");
     assert!(result.contains("long.txt line 0001") && result.contains("line 0400"));
+}
+
+/// Without a limit, a read on a small window is a page of whole lines that says where to continue, not a file
+/// with its middle cut out, which hid the bug a small model was looking for in the evals.
+#[tokio::test]
+async fn reads_are_paged_to_the_window() {
+    let fx = fixture(ApprovalMode::Ask);
+    write_lines(&fx, "long.txt", 400);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("c1", "read_file", json!({"path": "long.txt"})),
+        Step::text("ok"),
+    ]));
+    let mut s = windowed(&fx, p.clone());
+    run(&mut s, "read it").await;
+    let sent = &p.requests()[1].messages;
+    let result = sent
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(result_text)
+        .expect("result");
+    assert!(result.len() < 3000, "{}", result.len());
+    assert!(!result.contains("omitted"), "{result}");
+    let lines: Vec<&str> = result.lines().collect();
+    assert!(lines[0].ends_with("long.txt line 0001 ----------------------------------------"));
+    let footer = lines.last().expect("footer");
+    let shown = lines.len() - 1;
+    assert!(shown > 10, "{result}");
+    assert_eq!(
+        *footer,
+        format!(
+            "(lines 1-{shown} of 400; continue with offset {})",
+            shown + 1
+        )
+    );
 }
 
 /// `/compact` replaces the conversation with the model's summary, keeping the to-do list; earlier prompts can't

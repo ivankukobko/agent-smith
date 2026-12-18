@@ -37,6 +37,12 @@ The agent works in one folder, the *workspace*, and can't reach outside it. It i
 Started outside any project, that can be your whole home directory: `smith` warns when the workspace is your
 home directory, a folder above it, or a filesystem root.
 
+On a model with a small context window, reads come in pages sized to it: when the model doesn't ask for an
+amount, `read_file` returns about an eighth of what the model can take in whole lines and says which `offset`
+to continue from, `glob` lists that much, and `grep` lists that much of the matching lines, or, when many files
+match, how many matches each file has. A model that asks for more (`limit`, `max_results`) gets it, cut to fit
+if it has to be. With a known window that's large, the usual limits apply (2,000 lines, 200 matches).
+
 ## Changing files
 
 The agent changes files with `edit_file` (replace exact text) and `write_file` (create or replace a file).

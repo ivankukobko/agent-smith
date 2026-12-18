@@ -340,3 +340,99 @@ fn schemas_are_plain_objects() {
         assert!(s["properties"].is_object());
     }
 }
+
+/// With a page size (set by the session from the model's window), calls that don't ask for an amount get
+/// whole lines up to about that size; calls that do get what they asked for.
+#[tokio::test]
+async fn small_pages_end_on_whole_lines() {
+    let f = fixture();
+    f.ws.set_page_bytes(Some(100));
+    let out = run(&ReadFile, &f.ws, json!({"path": "long.txt"}))
+        .await
+        .expect("read");
+    let (page, footer) = out.rsplit_once("(lines").expect("footer");
+    assert!(page.len() <= 100, "{out}");
+    assert!(page.ends_with("\n"), "{out}");
+    let shown = page.lines().count();
+    assert_eq!(
+        format!("(lines{footer}"),
+        format!(
+            "(lines 1-{shown} of 50; continue with offset {})\n",
+            shown + 1
+        )
+    );
+    let out = run(&ReadFile, &f.ws, json!({"path": "long.txt", "limit": 30}))
+        .await
+        .expect("read");
+    assert!(out.contains("(lines 1-30 of 50"), "{out}");
+
+    // One line longer than the page is still shown.
+    f.ws.set_page_bytes(Some(5));
+    let out = run(&ReadFile, &f.ws, json!({"path": "long.txt"}))
+        .await
+        .expect("read");
+    assert!(out.starts_with("     1\tline 1\n(lines 1-1 of 50"), "{out}");
+
+    let out = run(&GlobTool, &f.ws, json!({"pattern": "*"}))
+        .await
+        .expect("glob");
+    assert!(out.contains("more files not shown"), "{out}");
+}
+
+#[tokio::test]
+async fn grep_over_a_page_counts_matches_per_file() {
+    let f = fixture();
+    for i in 0..5 {
+        let text: String = (0..20).map(|j| format!("needle {i} {j}\n")).collect();
+        write(f.ws.root(), &format!("hay/f{i}.txt"), &text);
+    }
+    f.ws.set_page_bytes(Some(300));
+    let out = run(
+        &GrepTool,
+        &f.ws,
+        json!({"pattern": "needle", "path": "hay"}),
+    )
+    .await
+    .expect("grep");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("100 matches in 5 files, too many to list here"),
+        "{out}"
+    );
+    assert_eq!(lines[1], "hay/f0.txt (20 matches)", "{out}");
+
+    // One file: its first matches, and a note that there are more.
+    let out = run(
+        &GrepTool,
+        &f.ws,
+        json!({"pattern": "needle", "path": "hay/f1.txt"}),
+    )
+    .await
+    .expect("grep");
+    assert!(out.starts_with("hay/f1.txt:1: needle 1 0\n"), "{out}");
+    assert!(
+        out.ends_with("there are more. Narrow the pattern, path or glob)"),
+        "{out}"
+    );
+
+    // Asking for an amount gets the lines.
+    let out = run(
+        &GrepTool,
+        &f.ws,
+        json!({"pattern": "needle", "path": "hay", "max_results": 50}),
+    )
+    .await
+    .expect("grep");
+    assert_eq!(out.lines().count(), 51, "{out}");
+
+    // Without a page size, the lines up to the default limit, as before.
+    f.ws.set_page_bytes(None);
+    let out = run(
+        &GrepTool,
+        &f.ws,
+        json!({"pattern": "needle", "path": "hay"}),
+    )
+    .await
+    .expect("grep");
+    assert_eq!(out.lines().count(), 100, "{out}");
+}

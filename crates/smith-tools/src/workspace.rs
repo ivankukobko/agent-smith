@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cap_std::fs::Dir;
@@ -35,6 +35,8 @@ pub struct Workspace {
     file_cache: Arc<Mutex<Option<FileCache>>>,
     /// The editor doing file and terminal I/O for the agent, and the runtime its requests run on.
     editor: Option<(Arc<dyn Editor>, tokio::runtime::Handle)>,
+    /// See [`Workspace::page_bytes`]; 0 for none.
+    page_bytes: AtomicUsize,
 }
 
 impl Workspace {
@@ -50,6 +52,7 @@ impl Workspace {
             recorder: Mutex::new(None),
             file_cache: Arc::default(),
             editor: None,
+            page_bytes: AtomicUsize::new(0),
         })
     }
 
@@ -65,7 +68,23 @@ impl Workspace {
             recorder: Mutex::new(None),
             file_cache: self.file_cache.clone(),
             editor: self.editor.clone(),
+            page_bytes: AtomicUsize::new(0),
         })
+    }
+
+    /// About how many bytes `read_file`, `glob` and `grep` return when the call doesn't ask for an amount, so that
+    /// one read can't fill a small model's context. The session sets it from the model's context window; `None`
+    /// leaves the tools' own limits.
+    pub fn page_bytes(&self) -> Option<usize> {
+        match self.page_bytes.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+
+    /// See [`Workspace::page_bytes`].
+    pub fn set_page_bytes(&self, bytes: Option<usize>) {
+        self.page_bytes.store(bytes.unwrap_or(0), Ordering::Relaxed);
     }
 
     /// Reads and writes files through `editor` where it can (see [`Editor`]). Must be called inside a Tokio
