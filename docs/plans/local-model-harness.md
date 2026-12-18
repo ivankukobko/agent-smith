@@ -256,7 +256,16 @@ What it shows:
 - **Long files and noisy output fill the window.** `fix-deep-in-long-file` and `fix-with-noisy-tests` peak at 15.3k of 16k with 2–3 trims, and one run hit `limit: context_window`. These are the tasks that budget-sized pages and tail-weighted `shell` output (Phase B) should move.
 - **The goal task fails before step mode would matter.** Two runs stopped on repeated identical failures, so Workstream 4 needs Workstream 2 first.
 - **Small models search narrowly.** One `answer-from-many-files` run grepped for `retry|max_retries` case-sensitively and missed `MAX_RETRIES`.
-- **`answer-from-code` is not a fair baseline yet.** Gemma answers at once without a tool call, and the answer is only in `config/production.toml`. Whether the prompt or the model is at fault is not yet known.
+- **Small models don't assume "this service" means the workspace.** In `answer-from-code` Gemma usually replies at once, asking the user to share the code, so the answer in `config/production.toml` is never read. Ten runs each on the same setup:
+
+  | Variant | Passed | Runs with no tool call |
+  |---|---|---|
+  | unchanged | 0/10 | 10 |
+  | a line in [`base.md`](../../crates/smith-core/prompts/base.md): questions about "this service", "the app" or "this code" are about the workspace; search it before asking for files | 3/10 | 4 |
+  | the task asking about "the service in this repository" | 7/10 | 2 |
+  | both | 9/10 | 0 |
+
+  The `base.md` line is now in smith, so later phases include it; the task keeps its wording so the eval still measures how a user phrases the question.
 
 ### Crate placement
 
