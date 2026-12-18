@@ -108,6 +108,12 @@ impl ContextBudget {
         self.calibrated = true;
     }
 
+    /// How much of the budget a page of `read_file`, `glob` or `grep` output takes when the call doesn't say:
+    /// an eighth, so a few reads fit beside the conversation.
+    pub fn page_bytes(&self) -> usize {
+        self.bytes(self.input_budget) / 8
+    }
+
     /// Largest tool result to keep when a turn produced `calls` results: together they may take half the budget.
     pub fn result_cap(&self, calls: usize) -> usize {
         (self.bytes(self.input_budget) / (2 * calls.max(1))).max(MIN_RESULT_CAP_BYTES)

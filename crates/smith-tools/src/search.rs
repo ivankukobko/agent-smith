@@ -110,15 +110,21 @@ impl Tool for GlobTool {
             if files.is_empty() {
                 return Ok("No files matched.".to_owned());
             }
-            let mut out: Vec<String> = files
-                .iter()
-                .take(MAX_GLOB_RESULTS)
-                .map(|p| Workspace::display(p))
-                .collect();
-            if files.len() > MAX_GLOB_RESULTS {
+            let page = ws.page_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut bytes = 0;
+            for path in files.iter().take(MAX_GLOB_RESULTS) {
+                let shown = Workspace::display(path);
+                if page.is_some_and(|max| !out.is_empty() && bytes + shown.len() + 1 > max) {
+                    break;
+                }
+                bytes += shown.len() + 1;
+                out.push(shown);
+            }
+            if files.len() > out.len() {
                 out.push(format!(
                     "({} more files not shown; narrow the pattern)",
-                    files.len() - MAX_GLOB_RESULTS
+                    files.len() - out.len()
                 ));
             }
             Ok(out.join("\n"))
@@ -153,7 +159,7 @@ struct GrepArgs {
     glob: Option<String>,
     /// Case-insensitive match. Default false.
     case_insensitive: Option<bool>,
-    /// Maximum matching lines to return. Default 200, at most 1000.
+    /// Maximum matching lines to return. Default 200 (fewer when the model's context is small), at most 1000.
     max_results: Option<usize>,
 }
 
@@ -233,9 +239,20 @@ fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
         _ => candidate_files(ws, args.path.as_deref(), filter.as_ref())?,
     };
 
-    // Stops at the first match past `max`: counting every match would mean reading the whole tree.
+    // Without max_results from the model, the lines also stop at the workspace's page size. Past it, matches
+    // are only counted per file, and when several files match the counts are returned instead of the lines: a
+    // small model can then pick a file rather than read a list cut off partway.
+    let page = if args.max_results.is_none() {
+        ws.page_bytes()
+    } else {
+        None
+    };
     let mut out = Vec::new();
+    let mut out_bytes = 0;
     let mut more = false;
+    let mut over_page = false;
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut counted = 0;
     'files: for rel in &files {
         // Unreadable, binary and oversized files are skipped silently over a tree, but explicit single-file
         // `read_deny` errors (including symlinks pointing at denied files) must be reported.
@@ -245,27 +262,87 @@ fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
             Err(_) => continue,
         };
         let shown = Workspace::display(rel);
+        let mut in_file = 0;
         for (i, line) in text.lines().enumerate() {
-            if regex.is_match(line) {
-                if out.len() == max {
-                    more = true;
-                    break 'files;
-                }
-                out.push(format!(
-                    "{shown}:{}: {}",
-                    i + 1,
-                    clip_line(line.trim_end(), MAX_MATCH_LINE_CHARS)
-                ));
+            if !regex.is_match(line) {
+                continue;
             }
+            in_file += 1;
+            counted += 1;
+            if over_page {
+                if counted >= MAX_COUNTED_MATCHES {
+                    break;
+                }
+                continue;
+            }
+            // Stops at the first match past `max`: counting every match would mean reading the whole tree.
+            if out.len() == max {
+                more = true;
+                break 'files;
+            }
+            let entry = format!(
+                "{shown}:{}: {}",
+                i + 1,
+                clip_line(line.trim_end(), MAX_MATCH_LINE_CHARS)
+            );
+            if page.is_some_and(|p| !out.is_empty() && out_bytes + entry.len() + 1 > p) {
+                over_page = true;
+                more = true;
+                continue;
+            }
+            out_bytes += entry.len() + 1;
+            out.push(entry);
+        }
+        if in_file > 0 {
+            counts.push((shown, in_file));
+        }
+        if counted >= MAX_COUNTED_MATCHES {
+            break;
         }
     }
     if out.is_empty() {
         return Ok(format!("No matches in {} files.", files.len()));
     }
+    if over_page && counts.len() > 1 {
+        return Ok(per_file_counts(
+            &counts,
+            counted,
+            page.unwrap_or(usize::MAX),
+        ));
+    }
     if more {
         out.push(format!(
-            "(stopped after {max} matches; there are more. Narrow the pattern, path or glob)"
+            "(stopped after {} matches; there are more. Narrow the pattern, path or glob)",
+            out.len()
         ));
     }
     Ok(out.join("\n"))
+}
+
+/// Matches counted past the page before grep stops reading files.
+const MAX_COUNTED_MATCHES: usize = 100_000;
+
+/// grep's answer when the matching lines don't fit a page: how many matches each file has.
+fn per_file_counts(counts: &[(String, usize)], counted: usize, page: usize) -> String {
+    let at_least = if counted >= MAX_COUNTED_MATCHES {
+        "at least "
+    } else {
+        ""
+    };
+    let mut out = vec![format!(
+        "{at_least}{counted} matches in {} files, too many to list here. Matches per file (grep one of them, or \
+         narrow the pattern or glob):",
+        counts.len()
+    )];
+    let mut bytes = out[0].len();
+    for (i, (path, n)) in counts.iter().enumerate() {
+        let entry = format!("{path} ({n} match{})", if *n == 1 { "" } else { "es" });
+        if bytes + entry.len() + 1 > page {
+            out.push(format!("({} more files)", counts.len() - i));
+            break;
+        }
+        bytes += entry.len() + 1;
+        out.push(entry);
+    }
+    out.join("\n")
 }

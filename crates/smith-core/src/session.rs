@@ -194,6 +194,10 @@ impl SessionTemplate {
     }
 }
 
+/// Room left under the result cap for what a paged tool adds after its page ("lines 1-140 of 2711; continue
+/// with offset 141").
+const PAGE_FOOTER_BYTES: usize = 200;
+
 /// Whether calls of this kind can change the workspace (and so take the edit lock).
 fn changes_workspace(kind: ToolKind) -> bool {
     matches!(
@@ -888,6 +892,12 @@ impl Session {
                 timeout: Duration::from_secs(limits.tool_timeout_secs),
                 output_cap: self.result_cap(calls.len(), &limits),
             };
+            // A page that fits the cap (with its footer) is read whole instead of being cut in the middle.
+            self.workspace.set_page_bytes(self.budget.as_ref().map(|b| {
+                b.page_bytes()
+                    .min(bounds.output_cap.saturating_sub(PAGE_FOOTER_BYTES))
+                    .max(1)
+            }));
             if let Some(stop) = self
                 .dispatch_tool_calls(
                     calls,
