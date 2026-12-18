@@ -978,7 +978,16 @@ impl Session {
                             reasoning_chars += delta.chars().count();
                             on_event(AgentEvent::ReasoningDelta { text: delta });
                         }
-                        StreamEvent::ToolCall { id, name, input } => calls.push((id, name, input)),
+                        StreamEvent::ToolCall { id, name, input } => {
+                            // Renamed once here, so everything after (policy, history) sees the same input.
+                            let input = match self.find_tool(&name) {
+                                Some(tool) => {
+                                    smith_tools::canonical_args(tool.arg_aliases(), input)
+                                }
+                                None => input,
+                            };
+                            calls.push((id, name, input));
+                        }
                         StreamEvent::Thinking(block) => thinking.push(block),
                         StreamEvent::Usage(u) => step_usage.add(u),
                         StreamEvent::Finish(reason) => finish = Some(reason),

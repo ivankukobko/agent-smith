@@ -68,7 +68,30 @@ impl Tool for WriteFile {
         let path = str_arg(input, "path");
         CallSummary::new(format!("Write {}", path.unwrap_or("file")), Activity::Edit).path(path)
     }
+
+    fn arg_aliases(&self) -> &'static [(&'static str, &'static str)] {
+        &WRITE_ALIASES
+    }
 }
+
+const WRITE_ALIASES: [(&str, &str); 4] = [
+    crate::PATH_ALIASES[0],
+    crate::PATH_ALIASES[1],
+    crate::PATH_ALIASES[2],
+    ("text", "content"),
+];
+
+const EDIT_ALIASES: [(&str, &str); 9] = [
+    crate::PATH_ALIASES[0],
+    crate::PATH_ALIASES[1],
+    crate::PATH_ALIASES[2],
+    ("old_str", "old_string"),
+    ("new_str", "new_string"),
+    ("old_text", "old_string"),
+    ("new_text", "new_string"),
+    ("search", "old_string"),
+    ("replace", "new_string"),
+];
 
 fn write_preview(ws: &Workspace, input: Value) -> Option<Preview> {
     let args: WriteArgs = parse_args(input).ok()?;
@@ -160,6 +183,10 @@ impl Tool for EditFile {
     fn summarize(&self, input: &Value) -> CallSummary {
         let path = str_arg(input, "path");
         CallSummary::new(format!("Edit {}", path.unwrap_or("file")), Activity::Edit).path(path)
+    }
+
+    fn arg_aliases(&self) -> &'static [(&'static str, &'static str)] {
+        &EDIT_ALIASES
     }
 }
 

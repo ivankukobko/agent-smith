@@ -195,6 +195,15 @@ impl Tool for GrepTool {
         )
         .path(path)
     }
+
+    fn arg_aliases(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("regex", "pattern"),
+            ("query", "pattern"),
+            ("include", "glob"),
+            ("ignore_case", "case_insensitive"),
+        ]
+    }
 }
 
 fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
