@@ -168,6 +168,23 @@ fn system_prompt_includes_agents_md() {
     assert!(prompt.contains("<agents_md>\nRun `make check` before finishing.\n</agents_md>"));
 }
 
+/// Small local models asked about "this service" tend to ask the user for the code instead of reading it,
+/// even in a read-only session whose prompt has nothing but the base guidelines.
+#[test]
+fn read_only_prompt_says_questions_are_about_the_workspace() {
+    let fx = fixture(ApprovalMode::ReadOnly);
+    let prompt = smith_core::system_prompt(
+        &fx.ws,
+        ApprovalMode::ReadOnly,
+        &["read_file", "grep", "glob"],
+        "lmstudio/google/gemma-4-e4b",
+    );
+    assert!(prompt.contains(
+        "\n- Questions are about the project in the workspace: \"this service\", \"the app\" or \"this code\" \
+         means it. Search the workspace before asking the user for files.\n"
+    ));
+}
+
 #[test]
 fn workspace_root_prefers_project_then_git() {
     let tmp = tempfile::tempdir().expect("tempdir");
