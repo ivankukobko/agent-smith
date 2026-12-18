@@ -222,13 +222,41 @@ When configuration changes land in code, update `config.schema.json` (`cargo run
 
 ## Phased roadmap and evaluation
 
-0. **Before any phase: baselines.** [`evals/`](../../evals/) has four tasks (`answer-from-code`, `edit-config`, `fix-subtraction`, `rename-function`), too few and too small to show a change in turns or failed tool calls. Add tasks that need long files, several edits and a failing build, then record baselines on the local models below.
+0. **Before any phase: baselines.** Done for one model: [`evals/`](../../evals/) now has nine tasks, five of them added for this plan (long files, several edits, noisy test output, a goal), and `smith eval` reports failed calls, peak context, trims and prefill time. See [Baselines](#baselines). Repeat on more of the local models below when there is time.
 1. **Phase A — Canonical history vs. sticky `ContextView`.** Decouple canonical `Session::messages` from the projected `ChatRequest` payload, keep the prefix stable between cut advances as `make_room` does today, and elide stale reads first. Move `fit_context`, `compact_if_full`, `compact_now` and `context_breakdown` onto the view (see [what reads `self.messages`](#what-reads-selfmessages-today)); compaction stops clearing `marks`; save the view in `SavedSession`. Verify that `/rewind` (including across a compaction), `/model` upgrades and resumed sessions keep the intact history, and that `/context` matches the request sent.
 2. **Phase B — Low-risk tool ergonomics.** It doesn't depend on Phase A and can land first. Budget-sized `read_file`/`glob`/`grep` pages, `grep` file-summary collapse on overflow, tail-weighted `shell` output, `edit_file` closest-match hints and line-prefix detection, and core tool parameter aliases.
 3. **Phase C — Packing and config.** Implement packing in `compact.rs`, add `"pack"` to `compaction.auto` and make `"remote"` pack on local servers, add `[harness]` and `ModelInfo.harness` in `smith-config` with the `apply_untrusted` arm and test, and regenerate `config.schema.json`.
 4. **Phase D — Fresh-context steps and extras.** Add `step_mode = "goal"`, the optional lean read-only `subagent` mode, and evaluate whether an `outline` tool earns its schema tokens.
 
 **Evaluation:** Benchmark each phase using `smith eval` (`evals/`, see [development.md](../development.md)) against representative local models (4B–14B at 16k and 32k context windows), tracking pass rate, turns per task, failed tool calls, peak context tokens, and wall-clock time (prefill vs. decode).
+
+### Baselines
+
+Recorded on 2026-12-18, before any phase: Gemma 4 E4B in LM Studio on an M1 Pro (about 25 tokens/s), a 16k window with 4,096 output tokens, reasoning off (`effort = "off"`), `[limits] max_duration_secs = 900` and `max_goal_rounds = 5`, `smith eval --repeat 3`. Later phases must use the same model, settings and caps to compare.
+
+**13 of 27 runs passed** in 2 h 6 min, with 122 failed tool calls and 32 trims; prefill took about 30% of the time.
+
+| Task | Passed | Calls | Failed calls | Peak context | Trims | Time | How runs that failed ended |
+|---|---|---|---|---|---|---|---|
+| `edit-config` | 3/3 | 4 | 1.3 | 3.2k | 0 | 0.6 min | |
+| `answer-from-many-files` | 2/3 | 13 | 0 | 6.2k | 0 | 3.7 min | answer did not name `refunds` |
+| `fix-subtraction` | 2/3 | 41 | 9.3 | 11.4k | 1 | 6.2 min | 15-minute cap after 95 turns |
+| `fix-with-noisy-tests` | 2/3 | 11 | 0.7 | 15.3k | 2.3 | 5.2 min | check failed (tests failing or test file changed) |
+| `rename-function` | 2/3 | 19 | 4.7 | 11.3k | 0 | 2.6 min | one import left with the old name |
+| `add-field-across-files` | 1/3 | 46 | 13 | 11.5k | 2.3 | 10.7 min | broken edit (argument added twice); 15-minute cap |
+| `fix-deep-in-long-file` | 1/3 | 14 | 1.7 | 15.3k | 3 | 5.7 min | stopped after 5 turns with the bug unfixed; `limit: context_window` |
+| `implement-todos-goal` | 0/3 | 24 | 10 | 11.9k | 2 | 7.2 min | 15-minute cap; twice stopped after 6 calls failed the same way |
+| `answer-from-code` | 0/3 | 0 | 0 | 2.7k | 0 | 7 s | answered without reading a file |
+
+Calls, failed calls, trims and time are means over three runs; peak context is the highest of the three.
+
+What it shows:
+
+- **Failed edits cost the most.** The tasks that edit several places average 5–13 failed calls a run, nearly all `edit_file` mismatches and retries. They cause the 15-minute caps, the stuck stops and the broken edits, so Workstream 2 matters as much as the context work.
+- **Long files and noisy output fill the window.** `fix-deep-in-long-file` and `fix-with-noisy-tests` peak at 15.3k of 16k with 2–3 trims, and one run hit `limit: context_window`. These are the tasks that budget-sized pages and tail-weighted `shell` output (Phase B) should move.
+- **The goal task fails before step mode would matter.** Two runs stopped on repeated identical failures, so Workstream 4 needs Workstream 2 first.
+- **Small models search narrowly.** One `answer-from-many-files` run grepped for `retry|max_retries` case-sensitively and missed `MAX_RETRIES`.
+- **`answer-from-code` is not a fair baseline yet.** Gemma answers at once without a tool call, and the answer is only in `config/production.toml`. Whether the prompt or the model is at fault is not yet known.
 
 ### Crate placement
 
