@@ -63,6 +63,10 @@ The agent runs commands with `shell` (bash, or `sh`; `cmd` on Windows). Commands
 - a timeout (120 s by default);
 - when they finish, time out or are cancelled, everything they started is stopped.
 
+Output too long for the model's context (or `limits.max_tool_output_bytes`) is cut in the middle at line
+breaks, keeping a third from the start and two thirds from the end, where builds and tests print their failures,
+their summary and the exit code. Other tools' results keep two thirds from the start.
+
 Which commands run, and inside what, is in [safety](safety.md#commands-and-the-policy).
 
 New repositories don't need a command: the `git_init` tool creates one itself (no hooks, no template), approved
