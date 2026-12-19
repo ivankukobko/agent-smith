@@ -37,6 +37,12 @@ The agent works in one folder, the *workspace*, and can't reach outside it. It i
 Started outside any project, that can be your whole home directory: `smith` warns when the workspace is your
 home directory, a folder above it, or a filesystem root.
 
+On a model with a small context window, reads come in pages sized to it: when the model doesn't ask for an
+amount, `read_file` returns about an eighth of what the model can take in whole lines and says which `offset`
+to continue from, `glob` lists that much, and `grep` lists that much of the matching lines, or, when many files
+match, how many matches each file has. A model that asks for more (`limit`, `max_results`) gets it, cut to fit
+if it has to be. With a known window that's large, the usual limits apply (2,000 lines, 200 matches).
+
 ## Changing files
 
 The agent changes files with `edit_file` (replace exact text) and `write_file` (create or replace a file).
@@ -46,6 +52,13 @@ The agent changes files with `edit_file` (replace exact text) and `write_file` (
 - **Protected paths.** `.git`, `.agent-smith` and every `read_deny` path are protected, including through
   symlinks.
 - **Undo.** Every change can be undone: see [checkpoints](safety.md#checkpoints-and-undo).
+- **Exact text, with help for small models.** `edit_file` replaces text only where it matches exactly. If the
+  model copied the line numbers that `read_file` shows into its edit and the text matches once they're
+  removed, they are removed (and the model is told). When nothing matches, the error quotes the file's nearest
+  lines as they are, so the model can try again without reading the file again.
+- **Other argument names.** Models trained on other agents often call arguments by those agents' names
+  (`file_path`, `old_str`, `cmd`). The common ones are renamed to smith's before the call is checked, so the
+  same rules apply.
 
 ## Running commands
 
@@ -55,6 +68,10 @@ The agent runs commands with `shell` (bash, or `sh`; `cmd` on Windows). Commands
 - no stdin, and `CI=1`, `PAGER=cat` and `GIT_EDITOR=true`;
 - a timeout (120 s by default);
 - when they finish, time out or are cancelled, everything they started is stopped.
+
+Output too long for the model's context (or `limits.max_tool_output_bytes`) is cut in the middle at line
+breaks, keeping a third from the start and two thirds from the end, where builds and tests print their failures,
+their summary and the exit code. Other tools' results keep two thirds from the start.
 
 Which commands run, and inside what, is in [safety](safety.md#commands-and-the-policy).
 

@@ -12,7 +12,7 @@ use smith_policy::{Action, ToolKind};
 
 use crate::{
     Activity, CallSummary, FileChange, Preview, Tool, ToolError, ToolResult, Workspace, blocking,
-    blocking_preview, parse_args, schema_of, str_arg, unified_diff,
+    blocking_preview, clip_line, parse_args, schema_of, str_arg, unified_diff,
 };
 
 /// The action of a tool that changes the file at `input.path`.
@@ -68,7 +68,30 @@ impl Tool for WriteFile {
         let path = str_arg(input, "path");
         CallSummary::new(format!("Write {}", path.unwrap_or("file")), Activity::Edit).path(path)
     }
+
+    fn arg_aliases(&self) -> &'static [(&'static str, &'static str)] {
+        &WRITE_ALIASES
+    }
 }
+
+const WRITE_ALIASES: [(&str, &str); 4] = [
+    crate::PATH_ALIASES[0],
+    crate::PATH_ALIASES[1],
+    crate::PATH_ALIASES[2],
+    ("text", "content"),
+];
+
+const EDIT_ALIASES: [(&str, &str); 9] = [
+    crate::PATH_ALIASES[0],
+    crate::PATH_ALIASES[1],
+    crate::PATH_ALIASES[2],
+    ("old_str", "old_string"),
+    ("new_str", "new_string"),
+    ("old_text", "old_string"),
+    ("new_text", "new_string"),
+    ("search", "old_string"),
+    ("replace", "new_string"),
+];
 
 fn write_preview(ws: &Workspace, input: Value) -> Option<Preview> {
     let args: WriteArgs = parse_args(input).ok()?;
@@ -161,6 +184,10 @@ impl Tool for EditFile {
         let path = str_arg(input, "path");
         CallSummary::new(format!("Edit {}", path.unwrap_or("file")), Activity::Edit).path(path)
     }
+
+    fn arg_aliases(&self) -> &'static [(&'static str, &'static str)] {
+        &EDIT_ALIASES
+    }
 }
 
 fn edit_preview(ws: &Workspace, input: Value) -> Option<Preview> {
@@ -168,14 +195,14 @@ fn edit_preview(ws: &Workspace, input: Value) -> Option<Preview> {
     let resolved = ws.resolve_for_write(&ws.relative(&args.path).ok()?).ok()?;
     let shown = Workspace::display(&resolved);
     let current = ws.read_existing(&resolved).ok()??;
-    let (updated, _) = replaced(&current, args, &shown).ok()?;
-    let diff = unified_diff(&shown, &current, &updated);
+    let edit = replaced(&current, args, &shown).ok()?;
+    let diff = unified_diff(&shown, &current, &edit.text);
     (!diff.is_empty()).then(|| Preview {
         diff,
         change: Some(FileChange {
             path: ws.absolute(&resolved),
             old: Some(current),
-            new: updated,
+            new: edit.text,
         }),
     })
 }
@@ -189,62 +216,284 @@ fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {
         ))
     })?;
     ws.check_fresh(&resolved, &current)?;
-    let (updated, starts) = replaced(&current, args, &shown)?;
-    ws.write_text(&resolved, &updated)?;
-    Ok(format!(
-        "Edited {shown}: replaced {} occurrence{} (line{} {}).",
-        starts.len(),
-        if starts.len() == 1 { "" } else { "s" },
-        if starts.len() == 1 { "" } else { "s" },
-        line_list(&current, &starts)
-    ))
+    let edit = replaced(&current, args, &shown)?;
+    ws.write_text(&resolved, &edit.text)?;
+    let n = edit.starts.len();
+    let plural = if n == 1 { "" } else { "s" };
+    let mut out = format!(
+        "Edited {shown}: replaced {n} occurrence{plural} (line{plural} {}).",
+        line_list(&current, &edit.starts)
+    );
+    if edit.stripped_prefixes {
+        out.push_str(
+            " The line-number prefixes that read_file shows were removed from old_string and new_string; \
+             leave them out next time.",
+        );
+    }
+    Ok(out)
 }
 
-/// `current` with the edit applied, and where the replaced text started.
-fn replaced(current: &str, args: EditArgs, shown: &str) -> Result<(String, Vec<usize>), ToolError> {
+/// An edit applied to a file's text.
+struct Replaced {
+    /// The file's new text.
+    text: String,
+    /// Where the replaced text started in the old text.
+    starts: Vec<usize>,
+    /// Whether read_file's line-number prefixes had to be removed from the arguments.
+    stripped_prefixes: bool,
+}
+
+/// `current` with the edit applied.
+///
+/// Matching is exact, with one exception. Small models often copy the `   123\t` prefixes that read_file puts
+/// before each line into old_string and new_string, and keep doing it however the error is worded. When
+/// old_string only matches without them, they are removed from both strings, which can't change which text is
+/// replaced: what remains must still match exactly.
+fn replaced(current: &str, args: EditArgs, shown: &str) -> Result<Replaced, ToolError> {
     if args.old_string.is_empty() {
         return Err(ToolError::InvalidInput(
             "old_string is empty; to create a file use write_file".into(),
         ));
     }
-    if args.old_string == args.new_string {
+    // read_file shows lines without their `\r`; match CRLF files the way the model saw them,
+    // normalizing `\r\n` first so we never produce `\r\r\n` or mixed LF/CRLF endings.
+    let crlf = current.contains("\r\n");
+    let to_crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+    let as_in_file = |s: String| {
+        if crlf && !current.contains(&s) {
+            to_crlf(&s)
+        } else {
+            s
+        }
+    };
+    let (mut old, mut new) = (args.old_string, args.new_string);
+    let mut stripped_prefixes = false;
+    if !current.contains(&as_in_file(old.clone())) {
+        if let Some(bare) = without_line_prefixes(&old, Prefix::Any)
+            && !bare.trim().is_empty()
+            && current.contains(&as_in_file(bare.clone()))
+        {
+            old = bare;
+            new = without_line_prefixes(&new, Prefix::Any).unwrap_or(new);
+            stripped_prefixes = true;
+        }
+    } else if without_line_prefixes(&old, Prefix::ReadFile).is_none()
+        && let Some(bare) = without_line_prefixes(&new, Prefix::ReadFile)
+    {
+        // old_string was copied without the prefixes but new_string kept them: writing it as it is would put
+        // line numbers into the file.
+        new = bare;
+        stripped_prefixes = true;
+    }
+    if old == new {
         return Err(ToolError::InvalidInput(
             "old_string and new_string are the same; nothing to change".into(),
         ));
     }
-    // read_file shows lines without their `\r`; match CRLF files the way the model saw them,
-    // normalizing `\r\n` first so we never produce `\r\r\n` or mixed LF/CRLF endings.
-    let to_crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
-    let (old, new) = if current.contains("\r\n") {
-        let old = if current.contains(&args.old_string) {
-            args.old_string
-        } else {
-            to_crlf(&args.old_string)
-        };
-        let new = to_crlf(&args.new_string);
-        (old, new)
-    } else {
-        (args.old_string, args.new_string)
-    };
+    let old = as_in_file(old);
+    let new = if crlf { to_crlf(&new) } else { new };
     let starts: Vec<usize> = current.match_indices(&old).map(|(i, _)| i).collect();
     let replace_all = args.replace_all.unwrap_or(false);
     match starts.len() {
-        0 => {
-            return Err(ToolError::InvalidInput(format!(
-                "old_string was not found in {shown}. Copy it exactly from the file, including whitespace, \
-                 without read_file's line numbers"
-            )));
-        }
+        0 => return Err(ToolError::InvalidInput(not_found(current, &old, shown))),
         n if n > 1 && !replace_all => {
-            return Err(ToolError::InvalidInput(format!(
-                "old_string occurs {n} times in {shown} (lines {}); include more surrounding text to make it \
-                 unique, or set replace_all",
-                line_list(current, &starts)
+            return Err(ToolError::InvalidInput(ambiguous(
+                current, &old, &starts, shown,
             )));
         }
         _ => {}
     }
-    Ok((current.replace(&old, &new), starts))
+    Ok(Replaced {
+        text: current.replace(&old, &new),
+        starts,
+        stripped_prefixes,
+    })
+}
+
+/// Which line-number prefixes [`without_line_prefixes`] removes.
+#[derive(Clone, Copy)]
+enum Prefix {
+    /// Exactly read_file's: the number right-aligned in six columns, then a tab. Used where nothing checks
+    /// the result against the file.
+    ReadFile,
+    /// Any number of spaces, digits and a tab, as models also send them; the result must then match the file.
+    Any,
+}
+
+/// `text` with read_file's line-number prefixes removed, or `None` if no line has one.
+fn without_line_prefixes(text: &str, kind: Prefix) -> Option<String> {
+    let mut found = false;
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| match line_prefix_end(line, kind) {
+            Some(end) => {
+                found = true;
+                &line[end..]
+            }
+            None => line,
+        })
+        .collect();
+    found.then(|| lines.join("\n"))
+}
+
+/// Where the line-number prefix of `line` ends, if it has one.
+fn line_prefix_end(line: &str, kind: Prefix) -> Option<usize> {
+    let tab = line.find('\t')?;
+    let head = &line[..tab];
+    let digits = head.trim_start_matches(' ');
+    let wide_enough = match kind {
+        Prefix::ReadFile => head.len() >= 6,
+        Prefix::Any => true,
+    };
+    (wide_enough && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(tab + 1)
+}
+
+/// The error for an old_string that isn't in the file: what went wrong, and the file's own text nearest to it,
+/// so the model can copy that instead of reading the file again.
+fn not_found(current: &str, old: &str, shown: &str) -> String {
+    let mut msg = format!("old_string was not found in {shown}.");
+    if without_line_prefixes(old, Prefix::Any).is_some() {
+        msg.push_str(
+            " It contains line-number prefixes like the `     7\\t` that read_file shows; leave them out.",
+        );
+    }
+    match closest_lines(current, old) {
+        Some(near) => {
+            let (first, last) = (near.start + 1, near.start + near.lines.len());
+            let range = if first == last {
+                format!("line {first}")
+            } else {
+                format!("lines {first}-{last}")
+            };
+            if near.same_but_whitespace {
+                msg.push_str(&format!(
+                    " It matches {range} if spacing is ignored, but the whitespace differs. The exact text there \
+                     is:\n"
+                ));
+            } else {
+                msg.push_str(&format!(
+                    " The closest text is at {range}, exactly as it is in the file:\n"
+                ));
+            }
+            for line in &near.lines {
+                msg.push_str(&clip_line(line, 200));
+                msg.push('\n');
+            }
+            msg.push_str("Copy old_string from that text, including its indentation.");
+        }
+        None => msg.push_str(
+            " Copy it exactly from the file, including whitespace, or read the part of the file you want to \
+             change again.",
+        ),
+    }
+    msg
+}
+
+/// The error for an old_string found more than once, with the line before each occurrence so the model can
+/// add it to make old_string unique.
+fn ambiguous(current: &str, old: &str, starts: &[usize], shown: &str) -> String {
+    let mut msg = format!(
+        "old_string occurs {} times in {shown} (lines {}); include more surrounding text to make it unique, or \
+         set replace_all.",
+        starts.len(),
+        line_list(current, starts)
+    );
+    if old.lines().count() > 5 {
+        return msg;
+    }
+    let lines: Vec<&str> = current.lines().collect();
+    msg.push_str(" Each one with the line before it, exactly as in the file:");
+    for &start in starts.iter().take(3) {
+        let line = current[..start].matches('\n').count();
+        let from = line.saturating_sub(1);
+        let to = (line + old.lines().count().max(1)).min(lines.len());
+        msg.push_str(&format!("\nline {}:\n", line + 1));
+        for text in &lines[from..to] {
+            msg.push_str(&clip_line(text, 200));
+            msg.push('\n');
+        }
+    }
+    msg
+}
+
+/// Lines of a file that come closest to an old_string that wasn't found.
+struct Near<'a> {
+    /// 0-based index of the first line.
+    start: usize,
+    lines: Vec<&'a str>,
+    /// Whether they match old_string once runs of whitespace are ignored.
+    same_but_whitespace: bool,
+}
+
+/// The run of lines in `current` most like `old`, if any is close enough to help. Compares lines with their
+/// whitespace collapsed, scoring each pair by how much of it is shared at the start and the end, so that
+/// indentation, a typo or a changed word still find their place. Long strings and files are skipped: the
+/// search is quadratic.
+fn closest_lines<'a>(current: &'a str, old: &str) -> Option<Near<'a>> {
+    const MAX_OLD_LINES: usize = 40;
+    const MAX_FILE_LINES: usize = 20_000;
+    const MIN_SCORE: f64 = 0.6;
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let wanted: Vec<String> = old.lines().map(squash).collect();
+    let file: Vec<&str> = current.lines().collect();
+    if wanted.is_empty()
+        || wanted.len() > MAX_OLD_LINES
+        || file.len() < wanted.len()
+        || file.len() > MAX_FILE_LINES
+    {
+        return None;
+    }
+    let squashed: Vec<String> = file.iter().map(|l| squash(l)).collect();
+    let mut best: Option<(f64, usize)> = None;
+    for start in 0..=file.len() - wanted.len() {
+        let total: f64 = wanted
+            .iter()
+            .zip(&squashed[start..])
+            .map(|(w, f)| similarity(w, f))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        let score = total / wanted.len() as f64;
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, start));
+        }
+    }
+    let (score, start) = best?;
+    if score < MIN_SCORE {
+        return None;
+    }
+    let lines = file[start..start + wanted.len()].to_vec();
+    let same_but_whitespace = wanted.iter().zip(&squashed[start..]).all(|(w, f)| w == f);
+    Some(Near {
+        start,
+        lines,
+        same_but_whitespace,
+    })
+}
+
+/// How alike two lines are, from 0 to 1: the share of the longer one covered by what they have in common at
+/// the start and at the end.
+fn similarity(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let longest = a.len().max(b.len());
+    if longest == 0 {
+        return 1.0;
+    }
+    let shortest = a.len().min(b.len());
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take(shortest - prefix)
+        .take_while(|(x, y)| x == y)
+        .count();
+    #[allow(clippy::cast_precision_loss)]
+    let share = (prefix + suffix) as f64 / longest as f64;
+    share
 }
 
 /// 1-based line numbers of byte offsets, as "3, 17, 40".
@@ -255,4 +504,34 @@ fn line_list(text: &str, offsets: &[usize]) -> String {
         .map(|&i| (text[..i].matches('\n').count() + 1).to_string())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_file_prefixes_are_recognised() {
+        assert_eq!(
+            without_line_prefixes("     7\tfn a() {\n     8\t    1\n}", Prefix::ReadFile)
+                .as_deref(),
+            Some("fn a() {\n    1\n}")
+        );
+        // Only read_file's own width counts where nothing checks the result.
+        assert_eq!(without_line_prefixes("7\tx", Prefix::ReadFile), None);
+        assert_eq!(
+            without_line_prefixes("7\tx", Prefix::Any).as_deref(),
+            Some("x")
+        );
+        assert_eq!(without_line_prefixes("a\tb\n  x1\ty", Prefix::Any), None);
+    }
+
+    #[test]
+    fn similarity_rewards_shared_ends() {
+        assert!((similarity("let x = 1;", "let x = 1;") - 1.0).abs() < f64::EPSILON);
+        assert!(similarity("return a + b", "return a - b") > 0.8);
+        assert!(similarity("abc", "xyz") < 0.1);
+        // Overlapping prefix and suffix are not counted twice.
+        assert!(similarity("aa", "aaa") <= 1.0);
+    }
 }

@@ -344,3 +344,51 @@ async fn refused_reasoning_is_dropped_and_the_request_sent_again() {
             .any(|m| m.content.iter().any(ContentBlock::is_thinking))
     );
 }
+
+/// Small models name arguments the way other agents' tools do. The aliases are renamed as the call arrives,
+/// so the policy and the file rules apply to them as to the real names, and the history shows the real names.
+#[tokio::test]
+async fn argument_aliases_are_renamed_before_anything_sees_the_call() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tools(&[
+            ("c1", "read_file", json!({"file_path": "README.md"})),
+            ("c2", "read_file", json!({"file_path": ".env"})),
+        ]),
+        Step::text("ok"),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (report, _) = run(&mut s, "go").await;
+    assert_eq!(report.stop, StopReason::EndTurn);
+    let messages = &p.requests()[1].messages;
+    let inputs: Vec<_> = messages[1]
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolUse { input, .. } => Some(input.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        inputs,
+        [json!({"path": "README.md"}), json!({"path": ".env"})]
+    );
+    match &messages[2].content[..] {
+        [
+            ContentBlock::ToolResult {
+                content: a,
+                is_error: false,
+                ..
+            },
+            ContentBlock::ToolResult {
+                content: b,
+                is_error: true,
+                ..
+            },
+        ] => {
+            assert!(a.contains("The answer is 42."), "{a}");
+            assert!(b.contains("read_deny") && !b.contains("hunter2"), "{b}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}

@@ -6,7 +6,7 @@ use smith_tools::AuditEvent;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{EVENT_OUTPUT_CHARS, Session, redact_and_cut};
+use super::{EVENT_OUTPUT_CHARS, Keep, Session, redact_and_cut};
 use crate::goal::{Claim, Goal, GoalOutcome, GoalReport, GoalState, check_passed, claim, tail};
 use crate::{AgentEvent, CoreError, StopReason, TurnReport};
 
@@ -296,7 +296,10 @@ impl Session {
             Err(_) => (format!("timed out after {}s", timeout.as_secs()), false),
             Ok(Ok(output)) => {
                 let passed = check_passed(&output);
-                (redact_and_cut(&self.redactor, output, cap), passed)
+                (
+                    redact_and_cut(&self.redactor, output, cap, Keep::MostlyTail),
+                    passed,
+                )
             }
             Ok(Err(e)) => (e.to_string(), false),
         };

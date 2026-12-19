@@ -389,6 +389,11 @@ impl Tool for Shell {
             Activity::Execute,
         )
     }
+
+    // Not `timeout`: other agents take it in milliseconds.
+    fn arg_aliases(&self) -> &'static [(&'static str, &'static str)] {
+        &[("cmd", "command"), ("workdir", "cwd")]
+    }
 }
 
 /// What a command line does, as far as the policy can tell: each simple command's argv, files written by

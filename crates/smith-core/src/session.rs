@@ -194,6 +194,10 @@ impl SessionTemplate {
     }
 }
 
+/// Room left under the result cap for what a paged tool adds after its page ("lines 1-140 of 2711; continue
+/// with offset 141").
+const PAGE_FOOTER_BYTES: usize = 200;
+
 /// Whether calls of this kind can change the workspace (and so take the edit lock).
 fn changes_workspace(kind: ToolKind) -> bool {
     matches!(
@@ -888,6 +892,12 @@ impl Session {
                 timeout: Duration::from_secs(limits.tool_timeout_secs),
                 output_cap: self.result_cap(calls.len(), &limits),
             };
+            // A page that fits the cap (with its footer) is read whole instead of being cut in the middle.
+            self.workspace.set_page_bytes(self.budget.as_ref().map(|b| {
+                b.page_bytes()
+                    .min(bounds.output_cap.saturating_sub(PAGE_FOOTER_BYTES))
+                    .max(1)
+            }));
             if let Some(stop) = self
                 .dispatch_tool_calls(
                     calls,
@@ -978,7 +988,16 @@ impl Session {
                             reasoning_chars += delta.chars().count();
                             on_event(AgentEvent::ReasoningDelta { text: delta });
                         }
-                        StreamEvent::ToolCall { id, name, input } => calls.push((id, name, input)),
+                        StreamEvent::ToolCall { id, name, input } => {
+                            // Renamed once here, so everything after (policy, history) sees the same input.
+                            let input = match self.find_tool(&name) {
+                                Some(tool) => {
+                                    smith_tools::canonical_args(tool.arg_aliases(), input)
+                                }
+                                None => input,
+                            };
+                            calls.push((id, name, input));
+                        }
                         StreamEvent::Thinking(block) => thinking.push(block),
                         StreamEvent::Usage(u) => step_usage.add(u),
                         StreamEvent::Finish(reason) => finish = Some(reason),
@@ -1557,10 +1576,17 @@ impl Session {
                 format!("timed out after {:.1}s", budget.as_secs_f64()),
                 true,
             ),
-            Ok(Ok(output)) => (
-                redact_and_cut(&self.redactor, output, bounds.output_cap),
-                false,
-            ),
+            Ok(Ok(output)) => {
+                let keep = if tool.kind() == ToolKind::Execute {
+                    Keep::MostlyTail
+                } else {
+                    Keep::MostlyHead
+                };
+                (
+                    redact_and_cut(&self.redactor, output, bounds.output_cap, keep),
+                    false,
+                )
+            }
             Ok(Err(e)) => (e.to_string(), true),
         };
         let output = self.redactor.redact_owned(output);
@@ -1660,26 +1686,60 @@ fn is_thinking_rejection(e: &smith_providers::ProviderError) -> bool {
         if body.contains("thinking") && body.contains("signature"))
 }
 
+/// Which end of a long tool result to keep more of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// Two thirds from the start: files and search results, read from the top.
+    MostlyHead,
+    /// Two thirds from the end: command output, where builds and tests print their errors, their summary and
+    /// the exit code last.
+    MostlyTail,
+}
+
 /// Tool output as the model may see it: secrets hidden, then cut to `cap`. In that order, because a cut through a
 /// secret (a PEM block's header, say) leaves the rest of it unrecognizable to the redactor.
 pub(super) fn redact_and_cut(
     redactor: &smith_tools::Redactor,
     output: String,
     cap: usize,
+    keep: Keep,
 ) -> String {
-    truncate_middle(redactor.redact_owned(output), cap)
+    cut_output(redactor.redact_owned(output), cap, keep)
 }
 
-pub(crate) fn truncate_middle(s: String, max: usize) -> String {
+/// `s` cut to about `max` bytes: its start and end, with a note in between. The cuts move to line breaks when
+/// one is near, so the model doesn't see half lines.
+pub(crate) fn cut_output(s: String, max: usize, keep: Keep) -> String {
     if s.len() <= max {
         return s;
     }
-    let head_end = smith_util::floor_char_boundary(&s, max * 2 / 3);
-    let tail_start = smith_util::floor_char_boundary(&s, s.len() - (max - max * 2 / 3));
-    let tail_start = tail_start.max(head_end);
+    let head = match keep {
+        Keep::MostlyHead => max * 2 / 3,
+        Keep::MostlyTail => max / 3,
+    };
+    let mut head_end = smith_util::floor_char_boundary(&s, head);
+    if let Some(nl) = s[..head_end].rfind('\n')
+        && nl >= head_end / 2
+    {
+        head_end = nl + 1;
+    }
+    let mut tail_start = smith_util::floor_char_boundary(&s, s.len() - (max - head)).max(head_end);
+    let tail_len = s.len() - tail_start;
+    if let Some(nl) = s[tail_start..].find('\n')
+        && nl < tail_len / 2
+    {
+        tail_start += nl + 1;
+    }
+    let advice = match keep {
+        Keep::MostlyHead => "ask for less, e.g. a line range",
+        Keep::MostlyTail => {
+            "to see it, run the command again with its output filtered, e.g. through grep"
+        }
+    };
+    let head = &s[..head_end];
+    let gap = if head.ends_with('\n') { "" } else { "\n" };
     format!(
-        "{}\n[... {} bytes omitted: output is limited to {max} bytes; ask for less, e.g. a line range ...]\n{}",
-        &s[..head_end],
+        "{head}{gap}[... {} bytes omitted: output is limited to {max} bytes; {advice} ...]\n{}",
         tail_start - head_end,
         &s[tail_start..]
     )
@@ -1696,23 +1756,54 @@ mod tests {
             format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n");
         // Long enough that a cut to 200 bytes drops the PEM header from the kept head.
         let output = format!("{}{pem}", "x".repeat(150));
-        let out = redact_and_cut(&smith_tools::Redactor::default(), output, 200);
+        let out = redact_and_cut(
+            &smith_tools::Redactor::default(),
+            output,
+            200,
+            Keep::MostlyHead,
+        );
         assert!(!out.contains("secretsecret"), "{out}");
     }
 
     #[test]
-    fn truncate_middle_keeps_head_and_tail() {
-        assert_eq!(truncate_middle("short".into(), 10), "short");
+    fn cut_output_keeps_head_and_tail() {
+        assert_eq!(cut_output("short".into(), 10, Keep::MostlyHead), "short");
         let s: String = (0..100)
             .map(|i| char::from(b'a' + (i % 26) as u8))
             .collect();
-        let t = truncate_middle(s.clone(), 30);
+        let t = cut_output(s.clone(), 30, Keep::MostlyHead);
         assert!(t.starts_with(&s[..20]), "{t}");
         assert!(t.ends_with(&s[90..]), "{t}");
         assert!(t.contains("[... 70 bytes omitted"), "{t}");
+        let t = cut_output(s.clone(), 30, Keep::MostlyTail);
+        assert!(t.starts_with(&format!("{}\n[...", &s[..10])), "{t}");
+        assert!(t.ends_with(&s[80..]), "{t}");
         let multibyte = "é".repeat(50);
-        let t = truncate_middle(multibyte, 31);
+        let t = cut_output(multibyte, 31, Keep::MostlyTail);
         assert!(t.contains("omitted"));
+    }
+
+    /// Builds and tests print their failures, their summary and the exit code last: a long run's output keeps
+    /// mostly its end, cut at line breaks.
+    #[test]
+    fn command_output_keeps_mostly_its_end_in_whole_lines() {
+        let lines: Vec<String> = (1..=200).map(|i| format!("line {i:03} ........")).collect();
+        let output = format!("{}\nFAILED (failures=1)\n[exit code 1]", lines.join("\n"));
+        let t = cut_output(output, 600, Keep::MostlyTail);
+        let kept: Vec<&str> = t.lines().collect();
+        assert_eq!(kept[0], "line 001 ........");
+        assert!(
+            kept.ends_with(&["FAILED (failures=1)", "[exit code 1]"]),
+            "{t}"
+        );
+        let (before, after) = t.split_once("omitted").expect("a note");
+        assert!(after.len() > 2 * before.len(), "{t}");
+        assert!(
+            kept.iter()
+                .filter(|l| l.starts_with("line "))
+                .all(|l| l.len() == "line 001 ........".len()),
+            "{t}"
+        );
     }
 
     #[test]
