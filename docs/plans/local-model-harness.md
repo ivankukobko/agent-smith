@@ -224,7 +224,11 @@ When configuration changes land in code, update `config.schema.json` (`cargo run
 
 0. **Before any phase: baselines.** Done for one model: [`evals/`](../../evals/) now has nine tasks, five of them added for this plan (long files, several edits, noisy test output, a goal), and `smith eval` reports failed calls, peak context, trims and prefill time. See [Baselines](#baselines). Repeat on more of the local models below when there is time.
 1. **Phase A — Canonical history vs. sticky `ContextView`.** Decouple canonical `Session::messages` from the projected `ChatRequest` payload, keep the prefix stable between cut advances as `make_room` does today, and elide stale reads first. Move `fit_context`, `compact_if_full`, `compact_now` and `context_breakdown` onto the view (see [what reads `self.messages`](#what-reads-selfmessages-today)); compaction stops clearing `marks`; save the view in `SavedSession`. Verify that `/rewind` (including across a compaction), `/model` upgrades and resumed sessions keep the intact history, and that `/context` matches the request sent.
-2. **Phase B — Low-risk tool ergonomics.** It doesn't depend on Phase A and can land first. Budget-sized `read_file`/`glob`/`grep` pages, `grep` file-summary collapse on overflow, tail-weighted `shell` output, `edit_file` closest-match hints and line-prefix detection, and core tool parameter aliases.
+2. **Phase B — Low-risk tool ergonomics.** It doesn't depend on Phase A and can land first. Budget-sized `read_file`/`glob`/`grep` pages, `grep` file-summary collapse on overflow, tail-weighted `shell` output, `edit_file` closest-match hints and line-prefix detection, and core tool parameter aliases. Done; see [After Phase B](#after-phase-b). It differs from this plan in four ways:
+   - `edit_file` doesn't only hint at copied `read_file` line numbers: when `old_string` matches exactly once after they are removed, it removes them from both strings and says so. The logs showed Gemma ignores the hint.
+   - The page size is held on `Workspace`, not on a `ToolDefaults` handle.
+   - A page is at least one line, not 100, so it never ends inside a line.
+   - Invalid-input errors don't show a JSON example yet, because the baseline had only one failure of that kind.
 3. **Phase C — Packing and config.** Implement packing in `compact.rs`, add `"pack"` to `compaction.auto` and make `"remote"` pack on local servers, add `[harness]` and `ModelInfo.harness` in `smith-config` with the `apply_untrusted` arm and test, and regenerate `config.schema.json`.
 4. **Phase D — Fresh-context steps and extras.** Add `step_mode = "goal"`, the optional lean read-only `subagent` mode, and evaluate whether an `outline` tool earns its schema tokens.
 
@@ -266,6 +270,33 @@ What it shows:
   | both | 9/10 | 0 |
 
   The `base.md` line is now in smith, so later phases include it; the task keeps its wording so the eval still measures how a user phrases the question.
+
+### After Phase B
+
+Recorded on 2026-12-19 with the same model, settings and caps, on the Phase B build (which also has the `base.md` line above).
+
+**11 of 27 runs passed**, against 13, in 2 h 15 min, with 147 failed tool calls and 42 trims; prefill took about 36% of the time.
+
+| Task | Passed | Calls | Failed calls | Peak context | Trims | Time |
+|---|---|---|---|---|---|---|
+| `edit-config` | 3/3 (3/3) | 2 | 0 (1.3) | 3.0k | 0 | 0.2 min |
+| `answer-from-code` | 2/3 (0/3) | 2 | 0 | 3.2k | 0 | 0.2 min |
+| `rename-function` | 2/3 (2/3) | 9 | 0.3 (4.7) | 5.0k (11.3k) | 0 | 2.3 min |
+| `answer-from-many-files` | 1/3 (2/3) | 6 | 0 | 4.8k | 0 | 1.7 min |
+| `fix-deep-in-long-file` | 1/3 (1/3) | 10 | 0 (1.7) | 11.6k (15.3k) | 1 (3) | 3.3 min |
+| `fix-subtraction` | 1/3 (2/3) | 39 | 14 (9.3) | 10.9k | 1.7 | 7.1 min |
+| `fix-with-noisy-tests` | 1/3 (2/3) | 5 | 0 (0.7) | 13.2k (15.3k) | 1.7 (2.3) | 3.5 min |
+| `add-field-across-files` | 0/3 (1/3) | 58 | 13 (13) | 12.0k | 5.3 (2.3) | 11.8 min |
+| `implement-todos-goal` | 0/3 (0/3) | 41 | 21.7 (10) | 12.0k | 4.3 (2) | 15 min (7.2) |
+
+Baseline values are in brackets where they differ. With three runs a task, a change of one run is within noise, so the totals don't show whether Phase B helped or hurt.
+
+What it shows:
+
+- **Where Phase B aimed, it worked.** The tasks that read long files or noisy output no longer come near the window (peaks of 11.6k and 13.2k instead of 15.3k), and neither hit `limit: context_window`. Two runs of the multi-edit tasks did, after 40–70 calls. `edit-config`, `rename-function` and `fix-deep-in-long-file` had almost no failed calls instead of 1–5 a run. Copied line numbers, 45 of the baseline's 64 failed edits, now fail 16 times, all where the stripped text still didn't match.
+- **Ambiguous edits are now the main failure.** 73 of the 147 failed calls were `edit_file` calls whose `old_string` occurs more than once. Gemma sends a single repeated line, such as `    raise NotImplementedError  # TODO` (six times in `textkit.py`) or `    a + b` (twice in `lib.rs`), and sends it again after the error shows the line before each occurrence. They make up most of `implement-todos-goal` and `fix-subtraction`. The next step for edits is a way to pick an occurrence, for example a line number from the error, rather than more text in the error. That belongs with Workstream 2.
+- **The goal task now runs out of time instead of getting stuck.** Its three runs hit the 15-minute cap. In the baseline, two stopped after six identical failures. With the closest-text and line-before messages, the errors no longer repeat exactly, so the stuck check doesn't fire. Workstream 2 should count failures of the same kind, not identical text.
+- **Some runs now stop early.** `fix-with-noisy-tests` and `answer-from-many-files` used about half the calls and lost a run each by ending with the tests still failing or the answer incomplete. It isn't clear yet whether the shorter pages or tails are the cause; look at those transcripts before Phase C.
 
 ### Crate placement
 
