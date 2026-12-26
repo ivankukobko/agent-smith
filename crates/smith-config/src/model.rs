@@ -85,7 +85,8 @@ pub enum HookEvent {
 #[serde(default, deny_unknown_fields)]
 pub struct CompactionConfig {
     /// `remote`: automatically for models not on this machine (a local model can take minutes to summarize a
-    /// full window, so for those old tool output is elided instead); `always`; `never`.
+    /// full window, so for those old tool output is elided instead); `always`; `never`. Unless `never`, a prompt
+    /// whose conversation no longer fits even after eliding is compacted mid-prompt instead of stopping.
     pub auto: AutoCompact,
     /// Compact before a prompt when the conversation fills this much of the context window, in percent.
     #[schemars(range(min = 10, max = 95))]

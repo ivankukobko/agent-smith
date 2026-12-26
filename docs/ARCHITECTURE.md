@@ -95,7 +95,9 @@ Rules that hold the shape together:
   message, with the instructions as the system prompt and no tools (small models otherwise summarize the
   instructions), its oldest part cut if it won't fit; the summary replaces the history, the latest `todo_write`
   call and result are kept, and prompt marks are dropped. `[compaction] auto` runs it before a prompt that would
-  fill `at_percent` of the window: by default for models not on a loopback address. The window a local server
+  fill `at_percent` of the window: by default for models not on a loopback address. Mid-prompt, when `make_room`
+  can't fit the request any more, the loop compacts and retries (up to three times a prompt) unless `auto` is
+  `never` (`SessionConfig::compact_when_full`), instead of stopping on `limit: context_window`. The window a local server
   actually runs the model with (LM Studio's API, Ollama's `/api/ps`) is read before each prompt (Phase 5.17).
   *(done)* Images: `ContentBlock::Image` (base64, PNG/JPEG/GIF/WebP sniffed from the bytes, ≤ 3.75 MB) goes to
   Anthropic as a base64 source and to OpenAI-compatible servers as a `data:` URL content part;

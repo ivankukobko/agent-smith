@@ -22,7 +22,7 @@ impl Session {
         self.compact_now(focus, false, on_event, cancel).await
     }
 
-    async fn compact_now(
+    pub(super) async fn compact_now(
         &mut self,
         focus: &str,
         automatic: bool,
@@ -246,16 +246,30 @@ impl Session {
         if after <= available {
             return Ok(bytes);
         }
-        on_event(AgentEvent::Notice {
-            message: format!(
-                "the conversation no longer fits the model's context window (~{after} tokens, {available} available \
-                 of {}); start a new session, or ask for less at once",
-                budget.window()
-            ),
-        });
         Err(StopReason::LimitReached {
             limit: "context_window".into(),
         })
+    }
+
+    /// Tells the user that the conversation doesn't fit, once nothing more can be done about it.
+    pub(super) fn report_overflow(&self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+        let Some(budget) = &self.budget else {
+            return;
+        };
+        let tools = self.tool_defs();
+        let used = budget.tokens(request_bytes(
+            &self.config.system_prompt,
+            &tools,
+            &self.messages,
+        ));
+        on_event(AgentEvent::Notice {
+            message: format!(
+                "the conversation no longer fits the model's context window (~{used} tokens, {} available of {}); \
+                 start a new session, or ask for less at once",
+                budget.input_budget(),
+                budget.window()
+            ),
+        });
     }
 
     /// Largest tool result to keep when a turn made `calls` calls.

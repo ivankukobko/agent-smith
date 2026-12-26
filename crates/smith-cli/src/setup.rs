@@ -80,6 +80,7 @@ pub(crate) fn build_session_with(
         price,
         effort,
         auto_compact_at,
+        compact_when_full,
     } = model_setup(&config, &model_ref, discovered_context)?;
     let context_probe = crate::models::context_probe(&config, &model_ref, configured_context);
 
@@ -174,6 +175,7 @@ pub(crate) fn build_session_with(
             price,
             effort,
             auto_compact_at,
+            compact_when_full,
         },
     )
     .with_deferred_tools(deferred)
@@ -524,6 +526,8 @@ pub(crate) struct ModelSetup {
     pub effort: Option<smith_config::Effort>,
     /// When to compact the conversation on its own, in percent of the context window.
     pub auto_compact_at: Option<u8>,
+    /// Whether a conversation that no longer fits is compacted rather than stopped: unless compaction is `never`.
+    pub compact_when_full: bool,
 }
 
 /// Builds the provider for `model_ref`. `discovered_context` is what a local server reported, used when the
@@ -586,6 +590,7 @@ pub(crate) fn model_setup(
         price,
         effort: model_info.and_then(|m| m.effort),
         auto_compact_at: auto_compact_at(&config.compaction, provider_cfg),
+        compact_when_full: config.compaction.auto != smith_config::AutoCompact::Never,
     })
 }
 

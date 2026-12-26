@@ -896,7 +896,7 @@
       "type": "object",
       "properties": {
         "auto": {
-          "description": "`remote`: automatically for models not on this machine (a local model can take minutes to summarize a\nfull window, so for those old tool output is elided instead); `always`; `never`.",
+          "description": "`remote`: automatically for models not on this machine (a local model can take minutes to summarize a\nfull window, so for those old tool output is elided instead); `always`; `never`. Unless `never`, a prompt\nwhose conversation no longer fits even after eliding is compacted mid-prompt instead of stopping.",
           "$ref": "#/$defs/AutoCompact",
           "default": "remote"
         },

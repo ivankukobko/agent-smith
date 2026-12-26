@@ -457,3 +457,103 @@ async fn the_breakdown_follows_the_conversation_and_changes_nothing() {
     assert_eq!(s.context_breakdown(), after);
     assert_eq!(p.requests().len(), 2);
 }
+
+/// Makes ten tool calls with new arguments each turn, for `calls` turns, then answers; asked for a summary (a request
+/// without tools), gives one.
+#[derive(Debug)]
+struct Busy {
+    calls: usize,
+    sent: std::sync::Mutex<Vec<smith_providers::ChatRequest>>,
+}
+
+impl smith_providers::LlmProvider for Busy {
+    fn name(&self) -> &str {
+        "busy"
+    }
+
+    fn stream(&self, request: smith_providers::ChatRequest) -> smith_providers::EventStream {
+        use futures_util::StreamExt;
+        let summary = request.tools.is_empty();
+        let mut sent = self.sent.lock().expect("lock");
+        sent.push(request);
+        let made = sent.iter().filter(|r| !r.tools.is_empty()).count();
+        let step = if summary {
+            Step::text("summary: the files were looked for")
+        } else if made <= self.calls {
+            let calls: Vec<(String, serde_json::Value)> = (0..10)
+                .map(|i| {
+                    (
+                        format!("c{made}-{i}"),
+                        json!({"pattern": format!("missing-{made}-{i}-*.txt")}),
+                    )
+                })
+                .collect();
+            let calls: Vec<(&str, &str, serde_json::Value)> = calls
+                .iter()
+                .map(|(id, input)| (id.as_str(), "glob", input.clone()))
+                .collect();
+            Step::tools(&calls)
+        } else {
+            Step::text("done")
+        };
+        let Step::Events(events) = step else {
+            unreachable!("text and tool steps are events")
+        };
+        futures_util::stream::iter(events.into_iter().map(Ok)).boxed()
+    }
+}
+
+/// With `compact_when_full`, a prompt whose conversation stops fitting midway (here: the stubs left by many
+/// small calls, next to a long prompt that can't be elided) is compacted and goes on, instead of stopping.
+#[tokio::test]
+async fn a_conversation_that_stops_fitting_midway_is_compacted_and_goes_on() {
+    let fx = fixture(ApprovalMode::Ask);
+    let prompt = format!("find the files {}", "q".repeat(12_000));
+    let session = |compact_when_full: bool| {
+        let busy = Arc::new(Busy {
+            calls: 40,
+            sent: std::sync::Mutex::default(),
+        });
+        let mut s = windowed(&fx, Arc::new(ScriptedProvider::new([])));
+        s.switch_model(
+            busy.clone(),
+            SessionConfig {
+                compact_when_full,
+                ..s.config().clone()
+            },
+        );
+        (s, busy)
+    };
+
+    let (mut s, _) = session(false);
+    let (report, _) = run(&mut s, &prompt).await;
+    assert_eq!(
+        report.stop,
+        StopReason::LimitReached {
+            limit: "context_window".into()
+        },
+        "without compact_when_full the prompt stops"
+    );
+
+    let (mut s, busy) = session(true);
+    let (report, events) = run(&mut s, &prompt).await;
+    assert_eq!(report.stop, StopReason::EndTurn, "{events:?}");
+    assert_eq!(report.text, "done");
+    assert!(
+        events.iter().any(|e| matches!(e,
+            AgentEvent::Notice { message } if message.contains("compacting it to go on"))),
+        "{events:?}"
+    );
+    let sent = busy.sent.lock().expect("lock");
+    let after = sent
+        .iter()
+        .skip_while(|r| !r.tools.is_empty())
+        .nth(1)
+        .expect("a request after the summary");
+    assert!(
+        after.messages[0]
+            .text()
+            .contains("the files were looked for"),
+        "the work goes on from the summary"
+    );
+}
