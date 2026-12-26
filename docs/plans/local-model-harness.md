@@ -298,6 +298,17 @@ What it shows:
 - **The goal task now runs out of time instead of getting stuck.** Its three runs hit the 15-minute cap. In the baseline, two stopped after six identical failures. With the closest-text and line-before messages, the errors no longer repeat exactly, so the stuck check doesn't fire. Workstream 2 should count failures of the same kind, not identical text.
 - **Some runs now stop early.** `fix-with-noisy-tests` and `answer-from-many-files` used about half the calls and lost a run each by ending with the tests still failing or the answer incomplete. It isn't clear yet whether the shorter pages or tails are the cause; look at those transcripts before Phase C.
 
+#### `line` for repeated text
+
+After that run `edit_file` got an optional `line`: when `old_string` occurs more than once, the occurrence on that line is replaced, and the ambiguous-edit error names the argument with an example. A line that no occurrence covers changes nothing. The two tasks it was aimed at were rerun on 2026-12-26 with the same setup, three runs each:
+
+| Task | Baseline | Phase B | With `line` |
+|---|---|---|---|
+| `fix-subtraction` | 2/3, 9.3 failed calls | 1/3, 14 | 3/3, 0 failed calls, under a minute each |
+| `implement-todos-goal` | 0/3, 10 | 0/3, 21.7 | 0/3, 11.7 |
+
+Gemma passed `line` in 69 edits, and no edit failed as ambiguous. Six named a line no occurrence covered and were refused. `implement-todos-goal` still fails: two runs hit the 15-minute cap with an `IndentationError` left in the file, and one hit `limit: context_window` with 3 of 13 tests failing. What remains there is indentation in replacement text and the time cap, which belong to Workstream 2.
+
 ### Crate placement
 
 Implement inside existing crates rather than creating a new `smith-harness` crate:
