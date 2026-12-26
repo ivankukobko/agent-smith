@@ -20,6 +20,16 @@ pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The directory the agent works in. All built-in file access goes through a `cap_std::fs::Dir`, so `..`,
 /// absolute paths and symlinks cannot reach outside it, plus the read/write deny globs from policy.
+/// One replacement by `edit_file`, in 1-based lines of the file as it was before the edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineMove {
+    /// The first and last line the replaced text was on.
+    pub first: usize,
+    pub last: usize,
+    /// How many lines the replacement added (negative: removed).
+    pub delta: isize,
+}
+
 #[derive(Debug)]
 pub struct Workspace {
     root: PathBuf,
@@ -29,6 +39,9 @@ pub struct Workspace {
     /// relative path. Changing a file needs a current entry, so the model can't overwrite what it hasn't seen
     /// or what changed since.
     seen: Mutex<HashMap<PathBuf, u64>>,
+    /// How `edit_file` moved each file's lines since the model last read it, one entry per edit, so a line number
+    /// from that read can still be found (see [`Workspace::line_now`]).
+    line_moves: Mutex<HashMap<PathBuf, Vec<Vec<LineMove>>>>,
     checkpoints: Option<CheckpointStore>,
     recorder: Mutex<Option<Recorder>>,
     /// Contents of the workspace's files, so a command's changes can be checkpointed (shared by siblings).
@@ -48,6 +61,7 @@ impl Workspace {
             dir,
             guard,
             seen: Mutex::new(HashMap::new()),
+            line_moves: Mutex::default(),
             checkpoints: None,
             recorder: Mutex::new(None),
             file_cache: Arc::default(),
@@ -64,6 +78,7 @@ impl Workspace {
             dir: self.dir.try_clone()?,
             guard: self.guard.clone(),
             seen: Mutex::new(HashMap::new()),
+            line_moves: Mutex::default(),
             checkpoints: self.checkpoints.clone(),
             recorder: Mutex::new(None),
             file_cache: self.file_cache.clone(),
@@ -395,7 +410,43 @@ impl Workspace {
             .dir
             .canonicalize(rel)
             .unwrap_or_else(|_| rel.to_owned());
+        lock(&self.line_moves).remove(&resolved);
         lock(&self.seen).insert(resolved, content_hash(text));
+    }
+
+    /// Records how one edit of a resolved path moved its lines: each replacement in the file as it was before
+    /// the edit.
+    pub fn note_line_moves(&self, resolved: &Path, moves: Vec<LineMove>) {
+        lock(&self.line_moves)
+            .entry(resolved.to_owned())
+            .or_default()
+            .push(moves);
+    }
+
+    /// Forgets how a path's lines moved: after it was rewritten whole, a line number from an earlier read means
+    /// nothing.
+    pub fn forget_line_moves(&self, resolved: &Path) {
+        lock(&self.line_moves).remove(resolved);
+    }
+
+    /// Where 1-based `line` of a resolved path, as the model last read it, is now after the edits made since.
+    /// `None` when nothing moved it or it was inside replaced text.
+    pub fn line_now(&self, resolved: &Path, line: usize) -> Option<usize> {
+        let moves = lock(&self.line_moves);
+        let mut now = line;
+        for edit in moves.get(resolved)? {
+            let mut shift: isize = 0;
+            for m in edit {
+                if (m.first..=m.last).contains(&now) {
+                    return None;
+                }
+                if now > m.last {
+                    shift += m.delta;
+                }
+            }
+            now = now.checked_add_signed(shift)?;
+        }
+        (now != line).then_some(now)
     }
 
     /// Refuses to change an existing file the model hasn't read, or that changed since it did.
@@ -455,6 +506,7 @@ impl Workspace {
         let resolved = self.resolve_for_write(rel)?;
         self.write_atomic(&resolved, bytes)?;
         lock(&self.seen).remove(&resolved);
+        lock(&self.line_moves).remove(&resolved);
         Ok(())
     }
 
@@ -472,6 +524,7 @@ impl Workspace {
         }
         let resolved = self.resolve_for_write(rel)?;
         lock(&self.seen).remove(&resolved);
+        lock(&self.line_moves).remove(&resolved);
         match self.dir.remove_file(&resolved) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),

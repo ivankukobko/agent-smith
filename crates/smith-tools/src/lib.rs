@@ -39,7 +39,7 @@ pub use search::{GlobTool, GrepTool};
 pub use shell::{Shell, command_action, command_env, kill_process_tree};
 pub use todo::{TODO_TOOL, Todo, TodoStatus, TodoWrite, parse_todos, todo_progress};
 pub use web::WebFetch;
-pub use workspace::{MAX_FILE_BYTES, Workspace};
+pub use workspace::{LineMove, MAX_FILE_BYTES, Workspace};
 
 /// What a call would change, worked out before it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]

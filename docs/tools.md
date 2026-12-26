@@ -57,7 +57,9 @@ The agent changes files with `edit_file` (replace exact text) and `write_file` (
   removed, they are removed (and the model is told). When nothing matches, the error quotes the file's nearest
   lines as they are, so the model can try again without reading the file again.
   When the text occurs more than once, the error lists the line of each occurrence and the model can pass
-  `line` to say which one to replace; a line that no occurrence covers changes nothing.
+  `line` to say which one to replace; a line that no occurrence covers changes nothing. A line number from the
+  model's last `read_file` still works after its own edits moved the lines (unless it then means different text
+  read and now, which is refused).
   When `old_string` starts after a line's indentation but `new_string` is written as whole indented lines,
   the first line isn't indented twice.
 - **Other argument names.** Models trained on other agents often call arguments by those agents' names

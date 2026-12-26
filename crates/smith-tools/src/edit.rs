@@ -124,6 +124,7 @@ fn write_file(ws: &Workspace, args: WriteArgs) -> ToolResult {
         }
     }
     ws.write_text(&resolved, &args.content)?;
+    ws.forget_line_moves(&resolved);
     let lines = args.content.lines().count();
     Ok(match before {
         None => format!("Created {shown} ({lines} lines)."),
@@ -145,8 +146,8 @@ struct EditArgs {
     new_string: String,
     /// Replace every occurrence instead of requiring exactly one. Default false.
     replace_all: Option<bool>,
-    /// When old_string occurs more than once, the 1-based line number of the occurrence to replace. The
-    /// error for an ambiguous edit lists the line of each occurrence.
+    /// When old_string occurs more than once, the 1-based line number of the occurrence to replace: as the
+    /// file is now (the error for an ambiguous edit lists them), or as in your last read_file of it.
     line: Option<usize>,
 }
 
@@ -198,7 +199,8 @@ fn edit_preview(ws: &Workspace, input: Value) -> Option<Preview> {
     let resolved = ws.resolve_for_write(&ws.relative(&args.path).ok()?).ok()?;
     let shown = Workspace::display(&resolved);
     let current = ws.read_existing(&resolved).ok()??;
-    let edit = replaced(&current, args, &shown).ok()?;
+    let line_now = args.line.and_then(|line| ws.line_now(&resolved, line));
+    let edit = replaced(&current, args, &shown, line_now).ok()?;
     let diff = unified_diff(&shown, &current, &edit.text);
     (!diff.is_empty()).then(|| Preview {
         diff,
@@ -219,8 +221,23 @@ fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {
         ))
     })?;
     ws.check_fresh(&resolved, &current)?;
-    let edit = replaced(&current, args, &shown)?;
+    let line_now = args.line.and_then(|line| ws.line_now(&resolved, line));
+    let edit = replaced(&current, args, &shown, line_now)?;
     ws.write_text(&resolved, &edit.text)?;
+    let delta = edit.new_breaks as isize - edit.old_breaks as isize;
+    let moves = edit
+        .starts
+        .iter()
+        .map(|&start| {
+            let first = current[..start].matches('\n').count() + 1;
+            crate::LineMove {
+                first,
+                last: first + edit.old_breaks,
+                delta,
+            }
+        })
+        .collect();
+    ws.note_line_moves(&resolved, moves);
     let n = edit.starts.len();
     let plural = if n == 1 { "" } else { "s" };
     let mut out = format!(
@@ -232,6 +249,11 @@ fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {
             " The line-number prefixes that read_file shows were removed from old_string and new_string; \
              leave them out next time.",
         );
+    }
+    if let Some((asked, now)) = edit.moved_line {
+        out.push_str(&format!(
+            " Line {asked} in the file as you last read it is line {now} now, after your edits since."
+        ));
     }
     if edit.reindented {
         out.push_str(
@@ -252,6 +274,11 @@ struct Replaced {
     stripped_prefixes: bool,
     /// Whether new_string's first line lost indentation the file already had (see [`first_line_fitted`]).
     reindented: bool,
+    /// Line breaks in the replaced text and in what replaced it.
+    old_breaks: usize,
+    new_breaks: usize,
+    /// The line the model asked for and where that line is now, when earlier edits had moved it.
+    moved_line: Option<(usize, usize)>,
 }
 
 /// `current` with the edit applied.
@@ -260,7 +287,14 @@ struct Replaced {
 /// before each line into old_string and new_string, and keep doing it however the error is worded. When
 /// old_string only matches without them, they are removed from both strings, which can't change which text is
 /// replaced: what remains must still match exactly.
-fn replaced(current: &str, args: EditArgs, shown: &str) -> Result<Replaced, ToolError> {
+///
+/// `line_now` is where `args.line` is after the edits made since the model's last read, if they moved it.
+fn replaced(
+    current: &str,
+    args: EditArgs,
+    shown: &str,
+    line_now: Option<usize>,
+) -> Result<Replaced, ToolError> {
     if args.old_string.is_empty() {
         return Err(ToolError::InvalidInput(
             "old_string is empty; to create a file use write_file".into(),
@@ -321,14 +355,35 @@ fn replaced(current: &str, args: EditArgs, shown: &str) -> Result<Replaced, Tool
                     current, &old, &starts, shown,
                 )));
             };
-            let Some(start) = occurrence_at(current, &old, &starts, line) else {
+            // Models keep using the line numbers of their last read after they've changed the file, or take
+            // them from an error that lists where things are now. Either reading is fine when only one finds an
+            // occurrence; when both find different ones, guessing could change the wrong text.
+            let as_now = occurrence_at(current, &old, &starts, line);
+            let as_read =
+                line_now.and_then(|now| Some((now, occurrence_at(current, &old, &starts, now)?)));
+            let (start, moved_line) = match (as_now, as_read) {
+                (Some(a), Some((now, b))) if a != b => {
+                    return Err(ToolError::InvalidInput(format!(
+                        "line {line} is ambiguous: in {shown} as it is now it's one occurrence, and line {line} of \
+                         the file as you last read it is line {now} now, another. The occurrences start on lines {}; \
+                         set line to one of those.",
+                        line_list(current, &starts)
+                    )));
+                }
+                (Some(a), _) => (Some(a), None),
+                (None, Some((now, b))) => (Some(b), Some((line, now))),
+                (None, None) => (None, None),
+            };
+            let Some(start) = start else {
                 return Err(ToolError::InvalidInput(format!(
                     "No occurrence of old_string in {shown} is on line {line}. It starts on lines {}; set line to \
                      one of those.",
                     line_list(current, &starts)
                 )));
             };
-            return Ok(applied(current, &old, &new, vec![start], stripped_prefixes));
+            let mut edit = applied(current, &old, &new, vec![start], stripped_prefixes);
+            edit.moved_line = moved_line;
+            return Ok(edit);
         }
     }
     Ok(applied(current, &old, &new, starts, stripped_prefixes))
@@ -362,6 +417,9 @@ fn applied(
         starts,
         stripped_prefixes,
         reindented,
+        old_breaks: old.matches('\n').count(),
+        new_breaks: new.matches('\n').count(),
+        moved_line: None,
     }
 }
 
