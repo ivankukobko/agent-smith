@@ -342,6 +342,20 @@ With this model no harness passes. Two differences against smith: smith used mor
 
 `limit: context_window` comes from `fit_context`: within one prompt nothing compacts (`compact_if_full` runs only before a prompt, and `compaction.auto = "remote"` doesn't apply to a local server), so once `make_room` has elided every old result and input, a long prompt stops. That is what deterministic packing (Workstream 3, Phase C) has to fix, and it now looks like the next step for the goal task on both models, ahead of more tool work. Left in Workstream 2: accepting plain strings as `todo_write` items, and the JSON example in invalid-input errors.
 
+#### Compacting mid-prompt
+
+Like Codex (which compacts after a response when the model still wants to call tools) and opencode (which compacts near the limit and once more after an overflow error), smith now compacts mid-prompt when eliding can't fit the request any more, at most three times a prompt and not on the first turn, unless `compaction.auto = "never"`. It applies to local models too. `edit_file` also translates a `line` from the model's last read through its own edits since; a Gemma run had asked six times for a TODO by its line as read, after an earlier edit had moved it.
+
+`implement-todos-goal`, three runs each:
+
+| Setup | Passed | How the runs ended |
+|---|---|---|
+| Gemma 4B, 16k, 30-minute cap, compaction (no line translation) | 0/3 | the stuck check on a moved line after 2.4 min; ended itself after 43 min with an `IndentationError`; the 30-minute cap with `table` deleted |
+| Qwen 9B, 16k, 15-minute cap, before (smith 0.13.0) | 0/3 | `limit: context_window` after 12–15 min, 1–2 tests failing |
+| Qwen 9B, 16k, 15-minute cap, compaction and line translation | 0/3 | the 15-minute cap each time, 3–7 failed calls a run, 1–3 tests failing |
+
+No run ends on the window any more. Gemma uses the time to break the file in ways no tool fix catches. Qwen keeps working and fails few calls, but runs out of time: prefill is 31–47% of its runs, because every elision and compaction changes the start of the request and LM Studio has to read it all again. The next step for the goal task is keeping the request prefix stable (Phase A), not more tool work.
+
 ### Crate placement
 
 Implement inside existing crates rather than creating a new `smith-harness` crate:
