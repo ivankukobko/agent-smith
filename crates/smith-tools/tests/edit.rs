@@ -466,3 +466,63 @@ async fn an_ambiguous_edit_shows_the_line_before_each_occurrence() {
     assert!(msg.contains("\nline 2:\na\nx\n"), "{msg}");
     assert!(msg.contains("\nline 4:\nb\nx\n"), "{msg}");
 }
+
+#[tokio::test]
+async fn line_picks_one_of_several_occurrences() {
+    let fx = Fx::new();
+    put(
+        &fx.root,
+        "todo.py",
+        "def a():\n    raise NotImplementedError\n\ndef b():\n    raise NotImplementedError\n",
+    );
+    fx.read("todo.py").await;
+    let err = fx
+        .edit(json!({"path": "todo.py", "old_string": "    raise NotImplementedError", "new_string": "    return 1"}))
+        .await
+        .expect_err("ambiguous without line");
+    assert!(err.to_string().contains("\"line\": 2"), "{err}");
+
+    let out = fx
+        .edit(json!({"path": "todo.py", "old_string": "    raise NotImplementedError", "new_string": "    return 2", "line": 5}))
+        .await
+        .expect("line picks the second");
+    assert!(out.contains("line 5"), "{out}");
+    assert_eq!(
+        fx.text("todo.py"),
+        "def a():\n    raise NotImplementedError\n\ndef b():\n    return 2\n"
+    );
+}
+
+#[tokio::test]
+async fn a_line_inside_a_multi_line_occurrence_picks_it() {
+    let fx = Fx::new();
+    fx.read("dup.txt").await;
+    fx.edit(json!({"path": "dup.txt", "old_string": "x\nb", "new_string": "z\nb", "line": 3}))
+        .await
+        .expect("x\\nb occurs once anyway");
+    put(&fx.root, "pairs.txt", "k\nv\nk\nv\n");
+    fx.read("pairs.txt").await;
+    fx.edit(
+        json!({"path": "pairs.txt", "old_string": "k\nv\n", "new_string": "K\nV\n", "line": 4}),
+    )
+    .await
+    .expect("line 4 is the second pair's v");
+    assert_eq!(fx.text("pairs.txt"), "k\nv\nK\nV\n");
+}
+
+#[tokio::test]
+async fn a_line_no_occurrence_covers_changes_nothing() {
+    let fx = Fx::new();
+    fx.read("dup.txt").await;
+    let err = fx
+        .edit(json!({"path": "dup.txt", "old_string": "x", "new_string": "y", "line": 3}))
+        .await
+        .expect_err("line 3 is b");
+    assert!(err.to_string().contains("starts on lines 2, 4"), "{err}");
+    let err = fx
+        .edit(json!({"path": "dup.txt", "old_string": "x", "new_string": "y", "line": 2, "replace_all": true}))
+        .await
+        .expect_err("both line and replace_all");
+    assert!(err.to_string().contains("not both"), "{err}");
+    assert_eq!(fx.text("dup.txt"), "a\nx\nb\nx\n");
+}
