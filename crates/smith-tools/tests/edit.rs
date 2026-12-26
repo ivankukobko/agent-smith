@@ -526,3 +526,50 @@ async fn a_line_no_occurrence_covers_changes_nothing() {
     assert!(err.to_string().contains("not both"), "{err}");
     assert_eq!(fx.text("dup.txt"), "a\nx\nb\nx\n");
 }
+
+#[tokio::test]
+async fn a_new_first_line_is_not_indented_twice() {
+    let fx = Fx::new();
+    put(
+        &fx.root,
+        "todo.py",
+        "def a(t):\n    raise NotImplementedError  # TODO\n\n\ndef b(t):\n    raise NotImplementedError  # TODO\n",
+    );
+    fx.read("todo.py").await;
+    let out = fx
+        .edit(json!({
+            "path": "todo.py",
+            "old_string": "raise NotImplementedError  # TODO",
+            "new_string": "    s = t.lower()\n    return s",
+            "replace_all": true,
+        }))
+        .await
+        .expect("edit");
+    assert!(out.contains("indentation was kept once"), "{out}");
+    assert_eq!(
+        fx.text("todo.py"),
+        "def a(t):\n    s = t.lower()\n    return s\n\n\ndef b(t):\n    s = t.lower()\n    return s\n"
+    );
+}
+
+#[tokio::test]
+async fn deliberate_indentation_in_new_text_is_kept() {
+    let fx = Fx::new();
+    put(&fx.root, "a.py", "def f():\n    x = 1\n    return x\n");
+    fx.read("a.py").await;
+    // A single line: nothing says the model meant the file's level, so it stays as sent.
+    fx.edit(json!({"path": "a.py", "old_string": "x = 1", "new_string": "    x = 2"}))
+        .await
+        .expect("single line");
+    assert_eq!(fx.text("a.py"), "def f():\n        x = 2\n    return x\n");
+    // old_string with its indentation: matching whole lines, so new_string is whole lines too.
+    put(&fx.root, "b.py", "def f():\n    x = 1\n    return x\n");
+    fx.read("b.py").await;
+    fx.edit(json!({"path": "b.py", "old_string": "    x = 1", "new_string": "    if y:\n        x = 1"}))
+        .await
+        .expect("whole lines");
+    assert_eq!(
+        fx.text("b.py"),
+        "def f():\n    if y:\n        x = 1\n    return x\n"
+    );
+}

@@ -233,6 +233,12 @@ fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {
              leave them out next time.",
         );
     }
+    if edit.reindented {
+        out.push_str(
+            " old_string started after the line's indentation but new_string's first line repeated it, so that \
+             indentation was kept once.",
+        );
+    }
     Ok(out)
 }
 
@@ -244,6 +250,8 @@ struct Replaced {
     starts: Vec<usize>,
     /// Whether read_file's line-number prefixes had to be removed from the arguments.
     stripped_prefixes: bool,
+    /// Whether new_string's first line lost indentation the file already had (see [`first_line_fitted`]).
+    reindented: bool,
 }
 
 /// `current` with the edit applied.
@@ -320,20 +328,67 @@ fn replaced(current: &str, args: EditArgs, shown: &str) -> Result<Replaced, Tool
                     line_list(current, &starts)
                 )));
             };
-            let mut text = current.to_owned();
-            text.replace_range(start..start + old.len(), &new);
-            return Ok(Replaced {
-                text,
-                starts: vec![start],
-                stripped_prefixes,
-            });
+            return Ok(applied(current, &old, &new, vec![start], stripped_prefixes));
         }
     }
-    Ok(Replaced {
-        text: current.replace(&old, &new),
+    Ok(applied(current, &old, &new, starts, stripped_prefixes))
+}
+
+/// `current` with `old` replaced by `new` at each of `starts`, which don't overlap.
+fn applied(
+    current: &str,
+    old: &str,
+    new: &str,
+    starts: Vec<usize>,
+    stripped_prefixes: bool,
+) -> Replaced {
+    let mut text = String::with_capacity(current.len());
+    let mut reindented = false;
+    let mut done = 0;
+    for &start in &starts {
+        text.push_str(&current[done..start]);
+        match first_line_fitted(current, start, old, new) {
+            Some(fitted) => {
+                text.push_str(&fitted);
+                reindented = true;
+            }
+            None => text.push_str(new),
+        }
+        done = start + old.len();
+    }
+    text.push_str(&current[done..]);
+    Replaced {
+        text,
         starts,
         stripped_prefixes,
-    })
+        reindented,
+    }
+}
+
+/// `new` without the indentation its first line repeats, when the edit would otherwise indent it twice.
+///
+/// Small models often send old_string from where the code starts (`raise NotImplementedError`, without the
+/// indentation before it) but write new_string as whole lines, each indented. The file keeps the indentation
+/// before the match, so the first new line would get it twice and the lines after it once: an IndentationError
+/// in Python, misleading code elsewhere. This only applies when the match is preceded by nothing but
+/// indentation on its line, old_string doesn't start with whitespace itself, and every later non-blank line of
+/// new_string starts with that same indentation, which says the model wrote the block at the file's level.
+fn first_line_fitted(current: &str, start: usize, old: &str, new: &str) -> Option<String> {
+    let line_start = current[..start].rfind('\n').map_or(0, |i| i + 1);
+    let indent = &current[line_start..start];
+    if indent.is_empty()
+        || !indent.chars().all(|c| c == ' ' || c == '\t')
+        || old.starts_with([' ', '\t'])
+    {
+        return None;
+    }
+    let (first, rest) = new.split_once('\n')?;
+    let first = first.strip_prefix(indent)?;
+    let mut later = rest.split('\n').filter(|l| !l.trim().is_empty()).peekable();
+    later.peek()?;
+    later
+        .all(|l| l.starts_with(indent))
+        .then(|| format!("{first}\n{rest}"))
 }
 
 /// The start of the occurrence of `old` that covers 1-based `line`, preferring one that starts on it.
