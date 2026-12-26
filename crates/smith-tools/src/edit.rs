@@ -145,6 +145,9 @@ struct EditArgs {
     new_string: String,
     /// Replace every occurrence instead of requiring exactly one. Default false.
     replace_all: Option<bool>,
+    /// When old_string occurs more than once, the 1-based line number of the occurrence to replace. The
+    /// error for an ambiguous edit lists the line of each occurrence.
+    line: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -156,8 +159,8 @@ impl Tool for EditFile {
     }
 
     fn description(&self) -> &'static str {
-        "Change part of an existing file by replacing exact text. old_string must occur exactly once unless \
-         replace_all is true. Read the file with read_file first."
+        "Change part of an existing file by replacing exact text. old_string must occur exactly once, unless \
+         line says which occurrence to replace or replace_all is true. Read the file with read_file first."
     }
 
     fn input_schema(&self) -> Value {
@@ -294,20 +297,67 @@ fn replaced(current: &str, args: EditArgs, shown: &str) -> Result<Replaced, Tool
     let new = if crlf { to_crlf(&new) } else { new };
     let starts: Vec<usize> = current.match_indices(&old).map(|(i, _)| i).collect();
     let replace_all = args.replace_all.unwrap_or(false);
+    if replace_all && args.line.is_some() {
+        return Err(ToolError::InvalidInput(
+            "set either line (to replace one occurrence) or replace_all (to replace every one), not both".into(),
+        ));
+    }
     match starts.len() {
         0 => return Err(ToolError::InvalidInput(not_found(current, &old, shown))),
-        n if n > 1 && !replace_all => {
-            return Err(ToolError::InvalidInput(ambiguous(
-                current, &old, &starts, shown,
-            )));
+        // One match is unambiguous whatever line says, so a wrong line number doesn't fail the edit.
+        1 => {}
+        _ if replace_all => {}
+        _ => {
+            let Some(line) = args.line else {
+                return Err(ToolError::InvalidInput(ambiguous(
+                    current, &old, &starts, shown,
+                )));
+            };
+            let Some(start) = occurrence_at(current, &old, &starts, line) else {
+                return Err(ToolError::InvalidInput(format!(
+                    "No occurrence of old_string in {shown} is on line {line}. It starts on lines {}; set line to \
+                     one of those.",
+                    line_list(current, &starts)
+                )));
+            };
+            let mut text = current.to_owned();
+            text.replace_range(start..start + old.len(), &new);
+            return Ok(Replaced {
+                text,
+                starts: vec![start],
+                stripped_prefixes,
+            });
         }
-        _ => {}
     }
     Ok(Replaced {
         text: current.replace(&old, &new),
         starts,
         stripped_prefixes,
     })
+}
+
+/// The start of the occurrence of `old` that covers 1-based `line`, preferring one that starts on it.
+///
+/// Matches can overlap (`aa` in `aaa`), but only the first one that covers the line is taken, so the edit
+/// replaces exactly one stretch of text. A line that no occurrence covers fails rather than picking the nearest,
+/// because the model may have miscounted in either direction.
+fn occurrence_at(current: &str, old: &str, starts: &[usize], line: usize) -> Option<usize> {
+    let span = |start: usize| {
+        let first = current[..start].matches('\n').count() + 1;
+        // A trailing newline ends the match on its line rather than starting the next one.
+        let body = old.strip_suffix('\n').unwrap_or(old);
+        (first, first + body.matches('\n').count())
+    };
+    starts
+        .iter()
+        .copied()
+        .find(|&s| span(s).0 == line)
+        .or_else(|| {
+            starts.iter().copied().find(|&s| {
+                let (first, last) = span(s);
+                (first..=last).contains(&line)
+            })
+        })
 }
 
 /// Which line-number prefixes [`without_line_prefixes`] removes.
@@ -394,10 +444,11 @@ fn not_found(current: &str, old: &str, shown: &str) -> String {
 /// add it to make old_string unique.
 fn ambiguous(current: &str, old: &str, starts: &[usize], shown: &str) -> String {
     let mut msg = format!(
-        "old_string occurs {} times in {shown} (lines {}); include more surrounding text to make it unique, or \
-         set replace_all.",
+        "old_string occurs {} times in {shown} (lines {}). Set line to the one to change (for example \"line\": {}), \
+         include more surrounding text to make it unique, or set replace_all.",
         starts.len(),
-        line_list(current, starts)
+        line_list(current, starts),
+        line_list(current, &starts[..1])
     );
     if old.lines().count() > 5 {
         return msg;

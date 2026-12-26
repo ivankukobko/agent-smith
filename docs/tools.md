@@ -56,6 +56,8 @@ The agent changes files with `edit_file` (replace exact text) and `write_file` (
   model copied the line numbers that `read_file` shows into its edit and the text matches once they're
   removed, they are removed (and the model is told). When nothing matches, the error quotes the file's nearest
   lines as they are, so the model can try again without reading the file again.
+  When the text occurs more than once, the error lists the line of each occurrence and the model can pass
+  `line` to say which one to replace; a line that no occurrence covers changes nothing.
 - **Other argument names.** Models trained on other agents often call arguments by those agents' names
   (`file_path`, `old_str`, `cmd`). The common ones are renamed to smith's before the call is checked, so the
   same rules apply.
