@@ -1320,7 +1320,7 @@ impl Session {
         let verdict = state
             .stuck
             .observe(name, &input)
-            .or(state.stuck.observe_result(is_error, &output))
+            .or(state.stuck.observe_result(name, is_error, &output))
             .or(std::mem::replace(&mut state.text_verdict, Verdict::Ok));
         match verdict {
             Verdict::Ok => {}

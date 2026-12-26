@@ -329,8 +329,8 @@ the conversation stays valid. `max_cost_usd` needs the model's price: built in f
 
 Stuck-detection signals (`smith-core/src/stuck.rs`), each nudging the model at `stuck_repeat_threshold`
 repetitions and stopping the prompt at twice that: the same tool call with the same arguments; the same two or
-three calls repeated in a cycle (an edit and its revert, edit → build → test); failing calls that keep
-returning the same error, whatever their arguments; the same text before each turn's tool calls. A command
+three calls repeated in a cycle (an edit and its revert, edit → build → test); failing calls of one tool that keep
+failing the same way, whatever their arguments (the same first sentence of the error, numbers aside); the same text before each turn's tool calls. A command
 blocked on stdin is prevented up front (`CI=1`, `GIT_EDITOR=true`, `PAGER=cat`, closed stdin). Not a signal:
 "no workspace change across K turns", since reading and searching for a while is normal.
 

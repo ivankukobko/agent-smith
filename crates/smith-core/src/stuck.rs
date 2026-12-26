@@ -1,7 +1,8 @@
 //! Detects a model going in circles within one prompt:
 //! - the same tool call repeated (`read a, read a, read a`);
 //! - the same few calls repeated in a cycle (`edit, test, edit, test`: an edit and its revert, say);
-//! - failing calls that keep producing the same error, whatever their arguments;
+//! - failing calls of one tool that keep failing the same way, whatever their arguments: the same first sentence
+//!   of the error, numbers aside, since the rest often quotes different lines of a file each time;
 //! - the same text written before each turn's tool calls.
 //!
 //! Each signal counts repetitions; at `threshold` the model gets a nudge with the tool result, at twice that
@@ -32,8 +33,8 @@ impl Verdict {
 
 /// Longest cycle of calls looked for.
 const MAX_PERIOD: usize = 3;
-/// Characters of an error compared: enough to tell errors apart, not so many that a counter in it matters less.
-const ERROR_CHARS: usize = 2000;
+/// Characters of an error's first sentence compared.
+const ERROR_CHARS: usize = 200;
 
 #[derive(Debug)]
 pub(crate) struct StuckDetector {
@@ -121,13 +122,13 @@ impl StuckDetector {
     }
 
     /// A tool call's result.
-    pub(crate) fn observe_result(&mut self, is_error: bool, output: &str) -> Verdict {
+    pub(crate) fn observe_result(&mut self, name: &str, is_error: bool, output: &str) -> Verdict {
         if !is_error {
             self.last_error = None;
             self.errors = 0;
             return Verdict::Ok;
         }
-        let error: String = output.trim().chars().take(ERROR_CHARS).collect();
+        let error = error_kind(name, output);
         if self.last_error.as_ref() == Some(&error) {
             self.errors += 1;
         } else {
@@ -135,9 +136,7 @@ impl StuckDetector {
             self.errors = 1;
         }
         let n = self.errors;
-        self.verdict(n, || {
-            format!("the last {n} tool calls failed with the same error")
-        })
+        self.verdict(n, || format!("the last {n} tool calls failed the same way"))
     }
 
     /// The text the model wrote in a turn that also called tools.
@@ -157,6 +156,29 @@ impl StuckDetector {
             format!("the model wrote the same text {n} turns in a row")
         })
     }
+}
+
+/// What makes two failures "the same way": the tool and the error's first sentence with numbers blanked out.
+///
+/// Errors that help the model often go on to quote the file's nearest lines or list line numbers, which change
+/// with every attempt; comparing whole errors would then never see the model failing at the same thing.
+fn error_kind(name: &str, output: &str) -> String {
+    let first = output.trim().lines().next().unwrap_or("");
+    let sentence = first.find(". ").map_or(first, |end| &first[..end]);
+    let mut kind = format!("{name}\u{0}");
+    let mut in_number = false;
+    for c in sentence.chars().take(ERROR_CHARS) {
+        if c.is_ascii_digit() {
+            if !in_number {
+                kind.push('N');
+            }
+            in_number = true;
+        } else {
+            kind.push(c);
+            in_number = false;
+        }
+    }
+    kind
 }
 
 /// `value` with object keys sorted at every level, so key order never makes equal inputs look different.
@@ -209,7 +231,7 @@ mod tests {
         let mut off = StuckDetector::new(0);
         for _ in 0..10 {
             assert_eq!(off.observe("read", &a), Verdict::Ok);
-            assert_eq!(off.observe_result(true, "boom"), Verdict::Ok);
+            assert_eq!(off.observe_result("shell", true, "boom"), Verdict::Ok);
         }
     }
 
@@ -256,14 +278,68 @@ mod tests {
     #[test]
     fn the_same_error_from_different_calls_is_caught() {
         let mut d = StuckDetector::new(2);
-        assert_eq!(d.observe_result(true, "old_string not found"), Verdict::Ok);
         assert_eq!(
-            kind(&d.observe_result(true, "old_string not found\n")),
+            d.observe_result("edit_file", true, "old_string not found"),
+            Verdict::Ok
+        );
+        assert_eq!(
+            kind(&d.observe_result("edit_file", true, "old_string not found\n")),
             "nudge"
         );
-        assert_eq!(d.observe_result(false, "ok"), Verdict::Ok);
-        assert_eq!(d.observe_result(true, "old_string not found"), Verdict::Ok);
-        assert_eq!(d.observe_result(true, "another error"), Verdict::Ok);
+        assert_eq!(d.observe_result("edit_file", false, "ok"), Verdict::Ok);
+        assert_eq!(
+            d.observe_result("edit_file", true, "old_string not found"),
+            Verdict::Ok
+        );
+        assert_eq!(
+            d.observe_result("edit_file", true, "another error"),
+            Verdict::Ok
+        );
+        assert_eq!(
+            d.observe_result("shell", true, "another error"),
+            Verdict::Ok
+        );
+    }
+
+    #[test]
+    fn errors_that_quote_different_lines_are_the_same_failure() {
+        let mut d = StuckDetector::new(2);
+        let miss = |lines: &str, text: &str| {
+            format!(
+                "invalid input: old_string was not found in textkit.py. The closest text is at lines {lines}, \
+                 exactly as in the file:\n{text}"
+            )
+        };
+        assert_eq!(
+            d.observe_result("edit_file", true, &miss("12-13", "    a\n")),
+            Verdict::Ok
+        );
+        assert_eq!(
+            kind(&d.observe_result("edit_file", true, &miss("30-31", "    b\n"))),
+            "nudge"
+        );
+        assert_eq!(
+            kind(&d.observe_result("edit_file", true, &miss("4", "c\n"))),
+            "nudge"
+        );
+        assert_eq!(
+            kind(&d.observe_result("edit_file", true, &miss("7", "d\n"))),
+            "give up"
+        );
+        // Another file, or another kind of failure, is not the same failure.
+        let mut d = StuckDetector::new(2);
+        assert_eq!(
+            d.observe_result("edit_file", true, &miss("1", "a")),
+            Verdict::Ok
+        );
+        assert_eq!(
+            d.observe_result(
+                "edit_file",
+                true,
+                "invalid input: old_string occurs 2 times in textkit.py (lines 3, 9)"
+            ),
+            Verdict::Ok
+        );
     }
 
     #[test]
