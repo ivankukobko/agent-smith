@@ -573,3 +573,88 @@ async fn deliberate_indentation_in_new_text_is_kept() {
         "def f():\n    if y:\n        x = 1\n    return x\n"
     );
 }
+
+fn stubs() -> String {
+    (1..=3)
+        .map(|i| format!("def f{i}():\n    raise NotImplementedError  # TODO\n\n\n"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_line_from_the_last_read_still_works_after_edits_moved_it() {
+    let fx = Fx::new();
+    put(&fx.root, "todo.py", &stubs());
+    fx.read("todo.py").await;
+    let stub = "    raise NotImplementedError  # TODO";
+    // f1's stub (line 2) becomes three lines: f2's stub moves from line 6 to 8, f3's from 10 to 12.
+    fx.edit(json!({"path": "todo.py", "old_string": stub, "new_string": "    a = 1\n    b = 2\n    return a + b", "line": 2}))
+        .await
+        .expect("f1");
+    let out = fx
+        .edit(
+            json!({"path": "todo.py", "old_string": stub, "new_string": "    return 2", "line": 6}),
+        )
+        .await
+        .expect("line 6 as read is f2's stub");
+    assert!(
+        out.contains("Line 6 in the file as you last read it is line 8 now"),
+        "{out}"
+    );
+    assert!(
+        fx.text("todo.py").contains("def f2():\n    return 2\n"),
+        "{}",
+        fx.text("todo.py")
+    );
+    // Line 12 is f3's stub as the file is now (as read, line 12 was past the end): it's the only one left, so
+    // it's replaced whatever line says.
+    fx.edit(
+        json!({"path": "todo.py", "old_string": stub, "new_string": "    return 3", "line": 12}),
+    )
+    .await
+    .expect("f3");
+    assert!(
+        !fx.text("todo.py").contains("TODO"),
+        "{}",
+        fx.text("todo.py")
+    );
+}
+
+#[tokio::test]
+async fn a_line_that_means_different_text_read_and_now_changes_nothing() {
+    let fx = Fx::new();
+    put(&fx.root, "todo.py", &stubs());
+    fx.read("todo.py").await;
+    let stub = "    raise NotImplementedError  # TODO";
+    // f1's stub grows by four lines, the distance between stubs: line 10 is f2's stub as the file is now, and
+    // line 10 as read was f3's stub, which is at line 14 now.
+    fx.edit(json!({"path": "todo.py", "old_string": stub, "new_string": "    a\n    b\n    c\n    d\n    e", "line": 2}))
+        .await
+        .expect("f1");
+    let before = fx.text("todo.py");
+    let err = fx
+        .edit(json!({"path": "todo.py", "old_string": stub, "new_string": "    return 3", "line": 10}))
+        .await
+        .expect_err("line 10: f2's stub now, f3's as read");
+    assert!(err.to_string().contains("ambiguous"), "{err}");
+    assert_eq!(fx.text("todo.py"), before);
+}
+
+#[tokio::test]
+async fn a_new_read_or_a_whole_write_resets_the_line_numbers() {
+    let fx = Fx::new();
+    put(&fx.root, "todo.py", &stubs());
+    fx.read("todo.py").await;
+    let stub = "    raise NotImplementedError  # TODO";
+    fx.edit(json!({"path": "todo.py", "old_string": stub, "new_string": "    a = 1\n    return a", "line": 2}))
+        .await
+        .expect("f1");
+    fx.read("todo.py").await;
+    // After the new read line 6 means line 6 as it is now: a blank line, not f2's stub (line 7).
+    let err = fx
+        .edit(
+            json!({"path": "todo.py", "old_string": stub, "new_string": "    return 2", "line": 6}),
+        )
+        .await
+        .expect_err("line 6 is blank now");
+    assert!(err.to_string().contains("starts on lines 7, 11"), "{err}");
+}
