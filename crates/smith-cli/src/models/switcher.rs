@@ -129,6 +129,7 @@ impl smith_tui::Host for Switcher {
                 price: setup.price,
                 effort: setup.effort,
                 auto_compact_at: setup.auto_compact_at,
+                compact_when_full: setup.compact_when_full,
             },
         );
         if let Some(probe) = context_probe(&lock(&self.config), id, setup.configured_context) {

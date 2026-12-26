@@ -174,9 +174,11 @@ especially. The to-do list stays; prompts before it can't be rewound to.
 
 It also happens on its own before a prompt when the conversation would fill 80% of the window, for models not on
 your machine. A local model can take minutes to summarize a full window, so for those smith drops old tool
-output instead.
+output instead. When even that isn't enough in the middle of a prompt, smith compacts the conversation and goes
+on rather than stopping, for local models too (at most three times a prompt).
 
-Settings, under `[compaction]`: `auto` (`remote`, `always`, `never`) and `at_percent` (10 to 95). Editors get
+Settings, under `[compaction]`: `auto` (`remote`, `always`, `never`; `never` also turns off compacting mid-prompt,
+so such a prompt stops) and `at_percent` (10 to 95). Editors get
 `/compact` too.
 
 ## Several chats

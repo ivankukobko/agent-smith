@@ -50,7 +50,13 @@ pub struct SessionConfig {
     /// Compact the conversation before a prompt when it fills this percentage of the context window; `None`:
     /// only on [`Session::compact`].
     pub auto_compact_at: Option<u8>,
+    /// When a prompt's conversation no longer fits the window even after old tool output is elided, compact it
+    /// and go on instead of stopping. Slow on a local model, but better than ending the work.
+    pub compact_when_full: bool,
 }
+
+/// Times one prompt may compact because the conversation stopped fitting (see `compact_when_full`).
+const MAX_FULL_COMPACTIONS: u32 = 3;
 
 /// Sent once per prompt when the model stops without answering or calling a tool.
 /// Recorded after a cancelled prompt, so the model doesn't take the request up again with the next prompt.
@@ -745,6 +751,7 @@ impl Session {
         let mut nudged_for_answer = false;
         let mut thinking_retried = false;
         let mut prompt_end_retries = 0u32;
+        let mut full_compactions = 0u32;
 
         let stop = 'run: loop {
             if cancel.is_cancelled() {
@@ -774,9 +781,39 @@ impl Session {
             } else {
                 None
             };
-            let request_size = match self.fit_context(&tool_defs, on_event) {
+            let mut fitted = self.fit_context(&tool_defs, on_event);
+            // Mid-prompt, a conversation that eliding can't fit any more is compacted rather than ended, as Codex
+            // and opencode do: the work so far survives as a summary. Not on the first turn, where the prompt
+            // is taken back instead, and only a few times a prompt, so a window too small for the work can't
+            // turn into a loop of summaries.
+            if fitted.is_err()
+                && turns > 0
+                && self.config.compact_when_full
+                && full_compactions < MAX_FULL_COMPACTIONS
+            {
+                full_compactions += 1;
+                on_event(AgentEvent::Notice {
+                    message: "the conversation no longer fits the context window; compacting it to go on…".into(),
+                });
+                match self.compact_now("", true, on_event, cancel).await {
+                    Ok(done) => {
+                        on_event(AgentEvent::Notice {
+                            message: format!(
+                                "compacted the conversation: ~{} → ~{} tokens (earlier prompts can't be rewound to)",
+                                done.before_tokens, done.after_tokens
+                            ),
+                        });
+                        fitted = self.fit_context(&tool_defs, on_event);
+                    }
+                    Err(e) => on_event(AgentEvent::Notice {
+                        message: format!("couldn't compact the conversation ({e})"),
+                    }),
+                }
+            }
+            let request_size = match fitted {
                 Ok(size) => size,
                 Err(stop) => {
+                    self.report_overflow(on_event);
                     // Nothing was sent for this prompt: take it back, so the session stays usable.
                     if turns == 0 {
                         if let Some(orig) = pre_turn1_messages {
