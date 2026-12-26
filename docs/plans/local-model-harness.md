@@ -309,6 +309,39 @@ After that run `edit_file` got an optional `line`: when `old_string` occurs more
 
 Gemma passed `line` in 69 edits, and no edit failed as ambiguous. Six named a line no occurrence covered and were refused. `implement-todos-goal` still fails: two runs hit the 15-minute cap with an `IndentationError` left in the file, and one hit `limit: context_window` with 3 of 13 tests failing. What remains there is indentation in replacement text and the time cap, which belong to Workstream 2.
 
+### Workstream 2: is it the model or smith?
+
+Recorded on 2026-12-26, to decide what Workstream 2 should fix.
+
+**A bigger model, same harness.** Qwen 3.5 9B in LM Studio, otherwise the baseline setup (16k, effort off, 15-minute cap), on smith 0.13.0, three runs each:
+
+| Task | Gemma 4B | Qwen 9B |
+|---|---|---|
+| `fix-subtraction` | 3/3 (with `line`) | 3/3, 0 failed calls, 0.7 min |
+| `add-field-across-files` | 0/3 | 3/3, 0 failed calls, about 2 min |
+| `implement-todos-goal` | 0/3, about 12 failed calls a run | 0/3, about 4 failed calls a run, all three ended on `limit: context_window` after about 44 calls |
+
+The multi-file edits are Gemma's limit, not smith's. The goal task is limited by the window: Qwen edited almost without mistakes and got within one or two failing tests.
+
+**Other agents, same model.** The TODO task as one prompt (the goal task's prompt plus "run the tests and keep fixing until they pass", no goal mode) with Gemma 4B at 32k, a 15-minute limit and the same check, three runs each. Claude Code ran with an empty config directory through LM Studio's Anthropic-compatible endpoint, opencode through its OpenAI-compatible one, each allowed to edit and to run only the tests:
+
+| Agent | Passed | How the runs ended |
+|---|---|---|
+| smith 0.13.0 | 0/3 | the stuck check after 3 min; the 15-minute cap; ended itself with an `IndentationError` in the file |
+| opencode 2.5.1 | 0/3 | ended itself after 5–7 min: an `IndentationError`, then 4 and 3 of 13 tests failing |
+| Claude Code 2.1.332 | 0/3 | ended itself after 5–9 min, saying it was done: 10 and 3 of 13 tests failing, then an `IndentationError` |
+
+With this model no harness passes. Two differences against smith: smith used more of the window (a peak of 26.8k of 32k) and failed more calls, and Claude Code got 92% of its input tokens from LM Studio's prompt cache, while smith reports none. Prefill is 30–50% of smith's time on these runs, so keeping the request prefix stable (Phase A) is worth more than it looked.
+
+**Fixed in Workstream 2 so far:**
+
+- The stuck check compares the kind of failure (the tool and the first sentence of the error, numbers aside) instead of the whole error, because `edit_file`'s errors quote different lines on each attempt.
+- `edit_file` doesn't indent a new first line twice. Gemma sends old_string from where the code starts (`raise NotImplementedError  # TODO`) but writes new_string as whole indented lines, so the first line got the file's indentation and its own. This broke files in smith and in opencode and Claude Code alike.
+
+**A 30-minute cap doesn't help.** With both fixes, `implement-todos-goal` on Gemma at 16k in goal mode with `max_duration_secs = 1800`: 0/3, and every run ended on `limit: context_window` after 9–14 minutes and 40–58 calls, none of them with an `IndentationError`. 17 of the 59 failed calls were `todo_write` calls with plain strings where items should be objects.
+
+`limit: context_window` comes from `fit_context`: within one prompt nothing compacts (`compact_if_full` runs only before a prompt, and `compaction.auto = "remote"` doesn't apply to a local server), so once `make_room` has elided every old result and input, a long prompt stops. That is what deterministic packing (Workstream 3, Phase C) has to fix, and it now looks like the next step for the goal task on both models, ahead of more tool work. Left in Workstream 2: accepting plain strings as `todo_write` items, and the JSON example in invalid-input errors.
+
 ### Crate placement
 
 Implement inside existing crates rather than creating a new `smith-harness` crate:
