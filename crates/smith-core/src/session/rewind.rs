@@ -9,6 +9,7 @@ impl Session {
     /// Starts a new conversation: the history goes, the totals (usage, tool calls) and loaded tools stay.
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.view = None;
         self.marks.clear();
     }
 
@@ -108,13 +109,22 @@ impl Session {
         Ok(rewound)
     }
 
-    /// Picks up a saved conversation: its messages replace the history. Files the model read before aren't
-    /// remembered as read, so it reads them again before changing them.
+    /// Picks up a saved conversation: its messages replace the history, and the whole of it is sent until
+    /// [`Session::restore_view`] says otherwise. Files the model read before aren't remembered as read, so it
+    /// reads them again before changing them.
     pub fn restore(&mut self, messages: Vec<Message>, marks: Vec<PromptMark>) {
         let len = messages.len();
         self.messages = messages;
+        self.view = None;
         // Marks past the conversation (a file edited by hand) can't be gone back to.
         self.marks = marks.into_iter().filter(|m| m.messages <= len).collect();
+    }
+
+    /// Sends `view` in place of the start of the restored conversation, as was sent when it was saved, so a server
+    /// that still holds what it computed for that can reuse it. Pass it only for the model it was made for. A
+    /// view that doesn't fit the conversation is ignored.
+    pub fn restore_view(&mut self, view: Option<crate::ContextView>) {
+        self.view = view.filter(|v| v.project(&self.messages).is_some());
     }
 
     /// Takes back the prompt just sent (nothing was answered): its messages and its mark.
@@ -128,6 +138,14 @@ impl Session {
         self.messages.truncate(len);
         if let Some(last) = self.messages.last_mut() {
             last.content.truncate(last_content);
+        }
+        // Gone back to before what the view stands for: the whole conversation from there is sent again.
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|v| v.project(&self.messages).is_none())
+        {
+            self.view = None;
         }
     }
 }

@@ -28,6 +28,7 @@ mod store;
 mod stuck;
 mod subagent;
 mod tool_search;
+mod view;
 
 pub use breakdown::{ContextBreakdown, ContextItem, ContextPart, PartKind};
 pub use breakdown_text::{
@@ -47,6 +48,7 @@ pub use store::{
     SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, title_of, unix_now,
 };
 pub use subagent::SUBAGENT_TOOL;
+pub use view::ContextView;
 
 /// Why a prompt stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

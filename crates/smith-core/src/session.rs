@@ -80,7 +80,10 @@ pub struct Session {
     policy: Arc<Policy>,
     approver: Arc<dyn Approver>,
     config: SessionConfig,
+    /// The whole conversation. Trimming and compaction leave it alone and change `view` instead.
     messages: Vec<Message>,
+    /// What the model is sent in place of the start of `messages`, once trimming or compaction has run.
+    view: Option<crate::ContextView>,
     usage: Usage,
     /// Spent so far, priced request by request (prices can depend on a request's size).
     cost: Option<f64>,
@@ -171,6 +174,7 @@ impl SessionTemplate {
             approver,
             config: self.config.clone(),
             messages: Vec::new(),
+            view: None,
             usage: Usage::default(),
             cost: None,
             tool_calls: 0,
@@ -234,6 +238,7 @@ impl Session {
             approver,
             config,
             messages: Vec::new(),
+            view: None,
             usage: Usage::default(),
             cost: None,
             tool_calls: 0,
@@ -421,6 +426,9 @@ impl Session {
     /// The new model's server, if local, is asked again through [`Session::set_context_probe`].
     pub fn switch_model(&mut self, provider: Arc<dyn LlmProvider>, config: SessionConfig) {
         self.provider = provider;
+        // What was sent was fitted to the old model's window and cached by its server: the new one gets the whole
+        // conversation, trimmed anew if it has to be.
+        self.view = None;
         self.budget = match (&self.budget, config.context_window) {
             (Some(b), Some(w)) => Some(b.resized(w, config.max_output_tokens)),
             (None, Some(w)) => Some(ContextBudget::new(w, config.max_output_tokens)),
@@ -443,6 +451,10 @@ impl Session {
 
     /// Uses `tokens` as the context window from now on (the model was just loaded with it).
     pub fn set_context_window(&mut self, tokens: u64) {
+        // Fitted to the old window: a larger one gets back what was trimmed, a smaller one is trimmed anew.
+        if self.config.context_window != Some(tokens) {
+            self.view = None;
+        }
         self.config.context_window = Some(tokens);
         self.budget = Some(match &self.budget {
             Some(b) => b.resized(tokens, self.config.max_output_tokens),
@@ -572,8 +584,24 @@ impl Session {
         (summary.title, summary.activity, locations)
     }
 
+    /// The whole conversation, as it happened: trimming and compaction change only what is sent (see
+    /// [`Session::context_view`]).
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// What is sent in place of the start of the conversation since trimming or compaction last ran, for saving
+    /// with it. `None` when the whole conversation is sent.
+    pub fn context_view(&self) -> Option<&crate::ContextView> {
+        self.view.as_ref()
+    }
+
+    /// The messages the next request carries: the view, then whatever the conversation gained since.
+    pub(super) fn sent_messages(&self) -> Vec<Message> {
+        self.view
+            .as_ref()
+            .and_then(|v| v.project(&self.messages))
+            .unwrap_or_else(|| self.messages.clone())
     }
 
     /// What fills the context window, by category, as the next request would carry it (see
@@ -620,7 +648,7 @@ impl Session {
             system: &self.config.system_prompt,
             tools: &tools,
             deferred: &deferred,
-            messages: &self.messages,
+            messages: &self.sent_messages(),
             budget: self.budget.as_ref(),
             reported: self.last_context_tokens,
             auto_compact_at: self.config.auto_compact_at,
@@ -774,13 +802,9 @@ impl Session {
                 self.strip_thinking();
                 self.thinking_prefix = Some(prefix);
             }
-            // Snapshot messages before turn-1 context trimming so a failed or unfit first request restores
-            // the original history intact instead of leaving trimmed messages behind.
-            let pre_turn1_messages = if turns == 0 && self.budget.is_some() {
-                Some(self.messages.clone())
-            } else {
-                None
-            };
+            // What was sent before this prompt, so a failed or unfit first request leaves it as it was instead
+            // of trimmed for a prompt that is taken back.
+            let view_before = (turns == 0).then(|| self.view.clone());
             let mut fitted = self.fit_context(&tool_defs, on_event);
             // Mid-prompt, a conversation that eliding can't fit any more is compacted rather than ended, as Codex
             // and opencode do: the work so far survives as a summary. Not on the first turn, where the prompt
@@ -799,7 +823,7 @@ impl Session {
                     Ok(done) => {
                         on_event(AgentEvent::Notice {
                             message: format!(
-                                "compacted the conversation: ~{} → ~{} tokens (earlier prompts can't be rewound to)",
+                                "compacted the conversation: ~{} → ~{} tokens",
                                 done.before_tokens, done.after_tokens
                             ),
                         });
@@ -810,14 +834,14 @@ impl Session {
                     }),
                 }
             }
-            let request_size = match fitted {
-                Ok(size) => size,
+            let (sent, request_size) = match fitted {
+                Ok(fitted) => fitted,
                 Err(stop) => {
                     self.report_overflow(on_event);
                     // Nothing was sent for this prompt: take it back, so the session stays usable.
                     if turns == 0 {
-                        if let Some(orig) = pre_turn1_messages {
-                            self.messages = orig;
+                        if let Some(view) = view_before {
+                            self.view = view;
                         }
                         self.take_back_prompt(rollback);
                     }
@@ -830,7 +854,7 @@ impl Session {
             let request = ChatRequest {
                 model: self.config.model.clone(),
                 system: self.config.system_prompt.clone(),
-                messages: self.messages.clone(),
+                messages: sent,
                 tools: tool_defs.clone(),
                 max_output_tokens: self.config.max_output_tokens,
                 effort: self.config.effort,
@@ -857,8 +881,8 @@ impl Session {
                     }
                     // Leave history as it was before a failed first request, so the prompt can be retried.
                     if turns == 1 {
-                        if let Some(orig) = pre_turn1_messages {
-                            self.messages = orig;
+                        if let Some(view) = view_before {
+                            self.view = view;
                         }
                         self.take_back_prompt(rollback);
                     }
@@ -1427,10 +1451,17 @@ impl Session {
     /// conversation or model changed.
     fn strip_thinking(&mut self) {
         strip_thinking(&mut self.messages);
+        if let Some(view) = &mut self.view {
+            strip_thinking(&mut view.sent);
+            // Messages of nothing but reasoning are gone from both, so the view may no longer line up.
+            if view.project(&self.messages).is_none() {
+                self.view = None;
+            }
+        }
     }
 
     fn has_thinking(&self) -> bool {
-        self.messages
+        self.sent_messages()
             .iter()
             .any(|m| m.content.iter().any(ContentBlock::is_thinking))
     }

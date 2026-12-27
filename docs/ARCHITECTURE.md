@@ -85,20 +85,30 @@ Rules that hold the shape together:
   models is the context window.
 - **Context window (between Phases 2 and 3):** *(done)* every request is estimated before it is sent (bytes,
   calibrated by the provider's reported input tokens) against `context_window` minus room for the answer. Tool
-  output is capped relative to the window; when a request would not fit, the oldest tool results are replaced
-  with a note (then long old texts are shortened), aiming at 75% of the budget so the next turns don't trim again
-  and defeat the prompt cache; if it still won't fit, the prompt stops with `context_window` (a prompt that never
+  output is capped relative to the window; when a request would not fit, old tool results are replaced with a
+  note, reads of files changed or read again since first, then the oldest (then long old texts are shortened),
+  aiming at 75% of the budget so the next turns don't trim again and defeat the prompt cache; if it still won't
+  fit, the prompt stops with `context_window` (a prompt that never
   got sent is taken back). Measured on Ollama: it reports full prompt sizes even on cache hits, accepts prompts
   over its window without error, and processes ~120 prompt tokens a second on a 9B model, which is why trimming
   is mechanical rather than a summarizing model call. *(done)* Summarizing compaction
   (`Session::compact`, `/compact` in the TUI and over ACP): the conversation goes to the model as one transcript
   message, with the instructions as the system prompt and no tools (small models otherwise summarize the
-  instructions), its oldest part cut if it won't fit; the summary replaces the history, the latest `todo_write`
-  call and result are kept, and prompt marks are dropped. `[compaction] auto` runs it before a prompt that would
+  instructions), its oldest part cut if it won't fit; the summary, with the latest `todo_write` call and result,
+  is sent in place of the history from then on. `[compaction] auto` runs it before a prompt that would
   fill `at_percent` of the window: by default for models not on a loopback address. Mid-prompt, when `make_room`
   can't fit the request any more, the loop compacts and retries (up to three times a prompt) unless `auto` is
   `never` (`SessionConfig::compact_when_full`), instead of stopping on `limit: context_window`. The window a local server
   actually runs the model with (LM Studio's API, Ollama's `/api/ps`) is read before each prompt (Phase 5.17).
+  *(done)* Trimming and compaction change what is sent, not the conversation: `Session::messages` stays whole,
+  and a `ContextView` (`crates/smith-core/src/view.rs`) holds the trimmed or summarized messages sent in place
+  of its first `upto` messages. Each request is the view followed by whatever the conversation gained since, so
+  between trims its start stays byte for byte the same and a local server reuses its cache (measured on LM
+  Studio: 31 of 33 requests reused it, only the two after a trim didn't). `/rewind` to before `upto`, and a new
+  context window (a `/model` switch, or the server loading the model differently), drop the view and send the
+  whole conversation again; prompt marks survive compaction. The view is saved with the conversation
+  (`SavedSession::view`, optional, so older versions of smith still read the file) and restored for the same
+  model.
   *(done)* Images: `ContentBlock::Image` (base64, PNG/JPEG/GIF/WebP sniffed from the bytes, ≤ 3.75 MB) goes to
   Anthropic as a base64 source and to OpenAI-compatible servers as a `data:` URL content part;
   `Session::run_with_images` sends them before the prompt's text. The TUI attaches `@image` mentions and
