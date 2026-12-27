@@ -98,7 +98,15 @@ Rules that hold the shape together:
   is sent in place of the history from then on. `[compaction] auto` runs it before a prompt that would
   fill `at_percent` of the window: by default for models not on a loopback address. Mid-prompt, when `make_room`
   can't fit the request any more, the loop compacts and retries (up to three times a prompt) unless `auto` is
-  `never` (`SessionConfig::compact_when_full`), instead of stopping on `limit: context_window`. The window a local server
+  `never` (`SessionConfig::compact_when_full`), instead of stopping on `limit: context_window`. *(done)* Packing
+  (`compact::pack`, `Session::pack_now`), the default for local servers (`auto = "remote"`) and for every model
+  with `auto = "pack"` (`SessionConfig::pack`): no model call, so it is checked before each request rather than
+  before a prompt. The latest turns (about 30% of the input budget, starting with an assistant message) are kept
+  from the conversation as they happened, and the turns before them become one user message of notes (at most
+  15%) built from the conversation alone: user requests, the latest `todo_write` list, successful edits and
+  writes, reads of files not changed since, the last three shell commands with their exit status and failing
+  tail, and the model's short text. It is stored as a `ContextView`, so the next pack waits until the view fills
+  `at_percent` again; mid-prompt it is tried before a summary. The window a local server
   actually runs the model with (LM Studio's API, Ollama's `/api/ps`) is read before each prompt (Phase 5.17).
   *(done)* Trimming and compaction change what is sent, not the conversation: `Session::messages` stays whole,
   and a `ContextView` (`crates/smith-core/src/view.rs`) holds the trimmed or summarized messages sent in place

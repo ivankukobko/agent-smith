@@ -81,6 +81,7 @@ pub(crate) fn build_session_with(
         effort,
         auto_compact_at,
         compact_when_full,
+        pack,
     } = model_setup(&config, &model_ref, discovered_context)?;
     let context_probe = crate::models::context_probe(&config, &model_ref, configured_context);
 
@@ -176,6 +177,7 @@ pub(crate) fn build_session_with(
             effort,
             auto_compact_at,
             compact_when_full,
+            pack,
         },
     )
     .with_deferred_tools(deferred)
@@ -528,6 +530,8 @@ pub(crate) struct ModelSetup {
     pub auto_compact_at: Option<u8>,
     /// Whether a conversation that no longer fits is compacted rather than stopped: unless compaction is `never`.
     pub compact_when_full: bool,
+    /// Whether compaction packs (no model call) rather than asks the model for a summary.
+    pub pack: bool,
 }
 
 /// Builds the provider for `model_ref`. `discovered_context` is what a local server reported, used when the
@@ -589,8 +593,9 @@ pub(crate) fn model_setup(
         max_output_tokens,
         price,
         effort: model_info.and_then(|m| m.effort),
-        auto_compact_at: auto_compact_at(&config.compaction, provider_cfg),
+        auto_compact_at: auto_compact_at(&config.compaction),
         compact_when_full: config.compaction.auto != smith_config::AutoCompact::Never,
+        pack: packs(&config.compaction, provider_cfg),
     })
 }
 
@@ -619,22 +624,27 @@ fn price(
     }
 }
 
-/// When a model's conversations compact on their own: `[compaction]`, where `remote` means a server not on a
-/// loopback address.
-fn auto_compact_at(
+/// When a model's conversations compact on their own (`[compaction]`), in percent of the window.
+fn auto_compact_at(compaction: &smith_config::CompactionConfig) -> Option<u8> {
+    (compaction.auto != smith_config::AutoCompact::Never)
+        .then_some(compaction.at_percent.clamp(10, 95))
+}
+
+/// Whether they compact by packing rather than by the model's summary: `pack`, or `remote` on a server on a
+/// loopback address, where a summary of a full window can take minutes.
+fn packs(
     compaction: &smith_config::CompactionConfig,
     provider: &smith_config::ProviderConfig,
-) -> Option<u8> {
+) -> bool {
     let local = provider
         .base_url
         .as_deref()
         .is_some_and(crate::models::is_loopback);
-    let on = match compaction.auto {
-        smith_config::AutoCompact::Always => true,
-        smith_config::AutoCompact::Never => false,
-        smith_config::AutoCompact::Remote => !local,
-    };
-    on.then_some(compaction.at_percent.clamp(10, 95))
+    match compaction.auto {
+        smith_config::AutoCompact::Pack => true,
+        smith_config::AutoCompact::Remote => local,
+        smith_config::AutoCompact::Always | smith_config::AutoCompact::Never => false,
+    }
 }
 
 fn ignored_notice(loaded: &smith_config::LoadedConfig) -> Option<String> {

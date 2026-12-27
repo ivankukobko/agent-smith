@@ -139,7 +139,10 @@ check_every = 10
 # command = "cargo test -q"
 
 # Replacing the conversation with a summary near the end of the context window (/compact does it any time).
-# auto: "remote" (models not on this machine; local ones elide old tool output instead), "always", "never".
+# How the conversation is compacted when it fills at_percent of the context window.
+# auto: "remote" (models not on this machine write a summary; local ones pack), "always" (a summary for every
+# model), "pack" (every model packs: smith writes notes from the requests, to-do list, files changed and read and
+# last commands, with no model call) or "never" (only old tool output is elided).
 # Unless it is "never", a prompt whose conversation no longer fits even after eliding is compacted and goes on.
 [compaction]
 auto = "remote"

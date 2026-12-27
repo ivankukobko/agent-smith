@@ -292,6 +292,7 @@ async fn rewind_takes_back_the_conversation_and_the_files() {
             effort: None,
             auto_compact_at: None,
             compact_when_full: false,
+            pack: false,
         },
     );
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
