@@ -354,7 +354,17 @@ Like Codex (which compacts after a response when the model still wants to call t
 | Qwen 9B, 16k, 15-minute cap, before (smith 0.13.0) | 0/3 | `limit: context_window` after 12–15 min, 1–2 tests failing |
 | Qwen 9B, 16k, 15-minute cap, compaction and line translation | 0/3 | the 15-minute cap each time, 3–7 failed calls a run, 1–3 tests failing |
 
-No run ends on the window any more. Gemma uses the time to break the file in ways no tool fix catches. Qwen keeps working and fails few calls, but runs out of time: prefill is 31–47% of its runs, because every elision and compaction changes the start of the request and LM Studio has to read it all again. The next step for the goal task is keeping the request prefix stable (Phase A), not more tool work.
+No run ends on the window any more. Gemma uses the time to break the file in ways no tool fix catches. Qwen keeps working and fails few calls, but runs out of time. `smith eval` counted 31–47% of its runs as prefill.
+
+#### Where Qwen's time goes
+
+To check whether Phase A would speed this up, one more Qwen run went through a proxy that logged every request and the time to its first token (2026-12-27, main after PR 13):
+
+- **The prefix is already stable.** Of 33 requests after the first, 31 began with the whole previous request. LM Studio reused its cache: the first token came in about 0.7 s, or a few seconds when a long tool result was new. LM Studio doesn't report cached tokens, which is why smith always showed 0 cached.
+- **Only trims re-read the conversation.** The 2 other requests followed a trim, and each took about 27 s to the first token. That is 55 of the run's 117 s to first token. The rest is reading new text, which no prefix can save. `smith eval`'s prefill time is the sum of time to first token, so it counts both.
+- **Memory is the bigger cost on this laptop.** One request took 1,900 s for 832 tokens, and LM Studio timed out another after 10 minutes, while swap grew from 3.7 to 8.2 GB. Without those two requests the run took 479 s. With a 9B model on 16 GB, the earlier 15-minute caps were probably partly swap too.
+
+So Phase A, as planned, would not make Qwen faster: `make_room` already trims in one jump and leaves the prefix alone until the next trim. Phase A is still worth doing for what it keeps: `/rewind` across a compaction, a `/model` switch to a larger window, and the full history in saved sessions. What would cut the re-reads is trimming further in each jump, so that trims happen less often, at the cost of less old context.
 
 ### Crate placement
 
