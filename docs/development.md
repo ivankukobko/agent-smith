@@ -65,3 +65,17 @@ smith --model lmstudio/google/gemma-4-e4b eval --repeat 3
   failed, the largest request (`peak`), how often the conversation was trimmed or compacted to fit, and the time
   spent waiting for the first output of each request (`prefill`, mostly the server reading the prompt). `--json`
   has them as `failed_calls`, `peak_context`, `context_window`, `trims` and `prefill_secs`.
+
+To run them against a model in LM Studio with the settings the
+[local-model plan](plans/local-model-harness.md) uses, so that results from different machines can be compared:
+
+```bash
+scripts/eval-local.sh --model qwen/qwen3.5-9b --context 16384
+```
+
+It pulls the current branch, builds smith in `target/release` (without installing it), loads the model, runs
+every task three times with reasoning off and a 15-minute cap a prompt, and unloads the model again. Each run
+prints a line, and everything is kept in `~/smith-evals/<date>-<model>-<context>/`: `results.jsonl`, smith's
+stderr, and `info.txt` with the smith commit, the machine, and swap use before and after, since swapping slows a
+local model down more than anything else. `--help` lists the options. It needs LM Studio, `git`, `cargo` and
+`python3`.
