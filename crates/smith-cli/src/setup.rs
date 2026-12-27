@@ -82,6 +82,7 @@ pub(crate) fn build_session_with(
         auto_compact_at,
         compact_when_full,
         pack,
+        fresh_steps,
     } = model_setup(&config, &model_ref, discovered_context)?;
     let context_probe = crate::models::context_probe(&config, &model_ref, configured_context);
 
@@ -178,6 +179,7 @@ pub(crate) fn build_session_with(
             auto_compact_at,
             compact_when_full,
             pack,
+            fresh_steps,
         },
     )
     .with_deferred_tools(deferred)
@@ -532,6 +534,8 @@ pub(crate) struct ModelSetup {
     pub compact_when_full: bool,
     /// Whether compaction packs (no model call) rather than asks the model for a summary.
     pub pack: bool,
+    /// Whether a goal's rounds each start a fresh context (`[harness] step_mode`, or the model's own).
+    pub fresh_steps: bool,
 }
 
 /// Builds the provider for `model_ref`. `discovered_context` is what a local server reported, used when the
@@ -596,6 +600,11 @@ pub(crate) fn model_setup(
         auto_compact_at: auto_compact_at(&config.compaction),
         compact_when_full: config.compaction.auto != smith_config::AutoCompact::Never,
         pack: packs(&config.compaction, provider_cfg),
+        fresh_steps: config
+            .harness
+            .for_model(model_info.and_then(|m| m.harness.as_ref()))
+            .step_mode
+            == smith_config::StepMode::Goal,
     })
 }
 

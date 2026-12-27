@@ -154,6 +154,13 @@
         "at_percent": 80
       }
     },
+    "harness": {
+      "description": "How smith shapes the work for the model; a model's own `harness` overrides it.",
+      "$ref": "#/$defs/HarnessConfig",
+      "default": {
+        "step_mode": "off"
+      }
+    },
     "subagents": {
       "description": "Offer the model a `subagent` tool: a helper agent with a fresh context for self-contained tasks (its\ncalls are approved like the agent's own).",
       "type": "boolean",
@@ -346,6 +353,17 @@
               "type": "null"
             }
           ]
+        },
+        "harness": {
+          "description": "Overrides `[harness]` for this model, e.g. `harness = { step_mode = \"goal\" }`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelHarness"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -366,6 +384,31 @@
           "type": "string",
           "const": "off"
         }
+      ]
+    },
+    "ModelHarness": {
+      "description": "A model's own `harness`: each key set here overrides `[harness]` for that model.",
+      "type": "object",
+      "properties": {
+        "step_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "StepMode": {
+      "description": "`off`: a goal (`/goal`, `smith exec --goal`) runs its rounds in one conversation. `goal`: after the first\nround, which makes the to-do list, each round works on one to-do item in a fresh context that starts from\nnotes smith writes (the goal, the list, the files changed, the last commands), so a model with a small\nwindow isn't working through the earlier items' searches and retries. The whole conversation is kept, for\n`/rewind` and saving.",
+      "type": "string",
+      "enum": [
+        "off",
+        "goal"
       ]
     },
     "Limits": {
@@ -919,6 +962,17 @@
         "pack",
         "never"
       ]
+    },
+    "HarnessConfig": {
+      "description": "How smith shapes the work for the model. These trade time against quality and grant nothing, so an untrusted\nproject's are ignored as a whole.",
+      "type": "object",
+      "properties": {
+        "step_mode": {
+          "$ref": "#/$defs/StepMode",
+          "default": "off"
+        }
+      },
+      "additionalProperties": false
     },
     "HookConfig": {
       "description": "A command smith runs at a point of the agent's work: in the command sandbox, without asking (you wrote it),\nunder the tool timeout, recorded in the audit log and shown in the conversation.",

@@ -148,6 +148,12 @@ check_every = 10
 auto = "remote"
 at_percent = 80
 
+# How smith shapes the work for the model. A model's entry can override it: harness = { step_mode = "goal" }.
+# step_mode: "off", or "goal": in /goal and `smith exec --goal`, each to-do item after the first runs in a fresh
+# context that starts from notes on the work so far. An untrusted project's [harness] is ignored.
+[harness]
+step_mode = "off"
+
 # The terminal app tells you when a prompt finishes or an approval is waiting.
 # when: "unfocused" (the terminal isn't in front), "always" or "never".
 # method: "auto" (a desktop notification where the terminal shows them, else the bell), "desktop" or "bell".

@@ -202,3 +202,87 @@ async fn a_goal_counts_a_long_successful_command_as_progress() {
             if name == "shell" && !output.contains("[exit code 0]")
     )));
 }
+
+/// With fresh steps, each round after the first does one to-do item, starting from notes on the work so far
+/// instead of the whole conversation, which is kept. A round that finishes an item doesn't use up
+/// `max_goal_rounds`.
+#[tokio::test]
+async fn fresh_steps_do_one_item_each_from_notes() {
+    let fx = fixture(ApprovalMode::Ask);
+    let list = |a: &str, b: &str, c: &str| {
+        json!({"todos": [
+            {"content": "write parse_a", "status": a},
+            {"content": "write parse_b", "status": b},
+            {"content": "write parse_c", "status": c},
+        ]})
+    };
+    let (mut s, provider) = goal_session(
+        &fx,
+        vec![
+            // The planning round ends when the list is written.
+            Step::tool("1", "todo_write", list("pending", "pending", "pending")),
+            // The model doesn't mark parse_a done: the next round still moves on to parse_b.
+            Step::tool(
+                "2a",
+                "todo_write",
+                list("in_progress", "pending", "pending"),
+            ),
+            Step::text("wrote parse_a"),
+            Step::tool("2", "todo_write", list("completed", "completed", "pending")),
+            Step::text("wrote parse_b"),
+            Step::tool(
+                "3",
+                "todo_write",
+                list("completed", "completed", "completed"),
+            ),
+            Step::text("all written\n\nGOAL: DONE"),
+        ],
+        2,
+    );
+    s.switch_model(
+        provider.clone(),
+        smith_core::SessionConfig {
+            fresh_steps: true,
+            ..s.config().clone()
+        },
+    );
+    let (report, events) = goal(&mut s, "write the parsers").await;
+    assert_eq!(report.outcome, smith_core::GoalOutcome::Met, "{events:?}");
+    assert_eq!(report.rounds, 4);
+    assert!(sent(&provider, 0).contains("write a to-do list with todo_write"));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 7, "no request after the list is written");
+    for (i, item) in [(1, "parse_a"), (3, "parse_b"), (5, "parse_c")] {
+        let messages = &requests[i].messages;
+        assert_eq!(
+            messages.len(),
+            1,
+            "only the notes and the prompt: {messages:?}"
+        );
+        let text = messages[0].text();
+        assert!(
+            text.starts_with("[agent-smith starts each to-do item"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("only this one: write {item}")),
+            "{text}"
+        );
+        assert!(text.contains("- Goal: write the parsers"), "{text}");
+        assert!(
+            !text.contains("write a to-do list"),
+            "round 1's prompt isn't sent: {text}"
+        );
+    }
+    assert!(
+        sent(&provider, 5).contains("- [x] write parse_b"),
+        "the notes carry the list"
+    );
+    // The planning round's prompt, call and result, then a prompt, a call, a result and an answer a step; the
+    // first step's prompt joins the planning round's result.
+    assert_eq!(
+        s.messages().len(),
+        3 + 3 * 4 - 1,
+        "the conversation is whole"
+    );
+}
