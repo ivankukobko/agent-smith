@@ -51,6 +51,7 @@ pub(crate) fn session_with(
             effort: None,
             auto_compact_at: None,
             compact_when_full: false,
+            pack: false,
         },
     )
 }

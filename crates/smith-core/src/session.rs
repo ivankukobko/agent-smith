@@ -53,6 +53,10 @@ pub struct SessionConfig {
     /// When a prompt's conversation no longer fits the window even after old tool output is elided, compact it
     /// and go on instead of stopping. Slow on a local model, but better than ending the work.
     pub compact_when_full: bool,
+    /// Automatic compaction packs the earlier turns into notes smith builds itself, with no model call, and is
+    /// checked before every request rather than only before a prompt (see [`crate::Session::compact`] for the
+    /// summary the model writes).
+    pub pack: bool,
 }
 
 /// Times one prompt may compact because the conversation stopped fitting (see `compact_when_full`).
@@ -805,11 +809,22 @@ impl Session {
             // What was sent before this prompt, so a failed or unfit first request leaves it as it was instead
             // of trimmed for a prompt that is taken back.
             let view_before = (turns == 0).then(|| self.view.clone());
+            self.pack_if_full(&tool_defs, on_event);
             let mut fitted = self.fit_context(&tool_defs, on_event);
-            // Mid-prompt, a conversation that eliding can't fit any more is compacted rather than ended, as Codex
-            // and opencode do: the work so far survives as a summary. Not on the first turn, where the prompt
-            // is taken back instead, and only a few times a prompt, so a window too small for the work can't
-            // turn into a loop of summaries.
+            // Mid-prompt, a conversation that eliding can't fit any more is packed or compacted rather than ended,
+            // as Codex and opencode compact: the work so far survives as notes or a summary. Not on the first
+            // turn, where the prompt is taken back instead, and only a few times a prompt, so a window too small
+            // for the work can't turn into a loop of summaries.
+            if fitted.is_err()
+                && turns > 0
+                && self.config.compact_when_full
+                && self.config.pack
+                && full_compactions < MAX_FULL_COMPACTIONS
+                && self.pack_now(on_event)
+            {
+                full_compactions += 1;
+                fitted = self.fit_context(&tool_defs, on_event);
+            }
             if fitted.is_err()
                 && turns > 0
                 && self.config.compact_when_full

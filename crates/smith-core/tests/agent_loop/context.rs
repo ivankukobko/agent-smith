@@ -387,6 +387,62 @@ async fn a_full_conversation_compacts_before_the_next_prompt() {
     assert_eq!(sent[0].content.len(), 2, "the summary, then the prompt");
 }
 
+/// Packing replaces the earlier turns with notes smith writes itself, with no request to the model, and keeps
+/// the conversation whole. Between packs, each request starts the way the one before it did.
+#[tokio::test]
+async fn packing_writes_notes_without_asking_the_model() {
+    let fx = fixture(ApprovalMode::Ask);
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"];
+    let mut steps = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        write_lines(&fx, name, 60);
+        steps.push(Step::tool(
+            &format!("c{i}"),
+            "read_file",
+            json!({"path": name}),
+        ));
+    }
+    steps.push(Step::text("read them"));
+    let provider = Arc::new(ScriptedProvider::new(steps.clone()));
+    let mut s = windowed(&fx, provider.clone());
+    s.switch_model(
+        provider.clone(),
+        SessionConfig {
+            auto_compact_at: Some(60),
+            pack: true,
+            ..s.config().clone()
+        },
+    );
+    let (report, events) = run(&mut s, "read all six files").await;
+    assert_eq!(report.text, "read them");
+    assert!(
+        events.iter().any(|e| matches!(e,
+            AgentEvent::Notice { message } if message.starts_with("packed "))),
+        "{events:?}"
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), steps.len(), "no request for a summary");
+    let notes = requests.last().expect("a request").messages[0].text();
+    assert!(notes.starts_with("[Earlier turns were packed"), "{notes}");
+    assert!(notes.contains("- read all six files"), "{notes}");
+    assert!(notes.contains("- a.txt"), "{notes}");
+    assert_eq!(
+        s.messages().len(),
+        1 + 2 * names.len() + 1,
+        "the conversation is whole"
+    );
+    // Only a pack changes how requests start.
+    let packs = requests
+        .windows(2)
+        .filter(|w| w[0].messages[0].text() != w[1].messages[0].text())
+        .count();
+    let notices = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::Notice { message } if message.starts_with("packed ")))
+        .count();
+    assert_eq!(packs, notices, "{events:?}");
+}
+
 /// Answers each prompt's question with the next of its answers.
 #[derive(Debug)]
 struct Loaded(std::sync::Mutex<std::collections::VecDeque<Option<u64>>>);
@@ -659,6 +715,7 @@ async fn a_conversation_that_stops_fitting_midway_is_compacted_and_goes_on() {
             busy.clone(),
             SessionConfig {
                 compact_when_full,
+                pack: false,
                 ..s.config().clone()
             },
         );

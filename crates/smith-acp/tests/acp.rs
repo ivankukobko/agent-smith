@@ -97,6 +97,7 @@ impl SessionFactory for Factory {
                 effort: None,
                 auto_compact_at: None,
                 compact_when_full: false,
+                pack: false,
             },
         );
         Ok(NewSession {

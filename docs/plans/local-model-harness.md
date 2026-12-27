@@ -233,7 +233,11 @@ When configuration changes land in code, update `config.schema.json` (`cargo run
    - The page size is held on `Workspace`, not on a `ToolDefaults` handle.
    - A page is at least one line, not 100, so it never ends inside a line.
    - Invalid-input errors don't show a JSON example yet, because the baseline had only one failure of that kind.
-3. **Phase C — Packing and config.** Implement packing in `compact.rs`, add `"pack"` to `compaction.auto` and make `"remote"` pack on local servers, add `[harness]` and `ModelInfo.harness` in `smith-config` with the `apply_untrusted` arm and test, and regenerate `config.schema.json`.
+3. **Phase C — Packing and config.** Implement packing in `compact.rs`, add `"pack"` to `compaction.auto` and make `"remote"` pack on local servers, add `[harness]` and `ModelInfo.harness` in `smith-config` with the `apply_untrusted` arm and test, and regenerate `config.schema.json`. Packing is done. It differs from this plan in four ways:
+   - `[harness]` is left for Phase D: `scale_tool_limits` has no off switch to wire (Phase B sizes pages always), `defer_rare_tools` has no code, and `step_mode` is Phase D. Adding keys that change nothing would only need documenting.
+   - Packing is checked before each request, not before each prompt, since it costs nothing; the frozen `ContextView` keeps the request start stable until the view fills `at_percent` again.
+   - The kept tail starts at an assistant message, so the notes (a user message) are followed by the model's turn and no synthetic acknowledgement is needed. It is taken from the conversation as it happened, not from the trimmed view.
+   - Notes don't use `CheckpointStore` diff stats: a path and how many times it changed is enough to say what to re-read.
 4. **Phase D — Fresh-context steps and extras.** Add `step_mode = "goal"`, the optional lean read-only `subagent` mode, and evaluate whether an `outline` tool earns its schema tokens.
 
 **Evaluation:** Benchmark each phase using `smith eval` (`evals/`, see [development.md](../development.md)) against representative local models (4B–14B at 16k and 32k context windows), tracking pass rate, turns per task, failed tool calls, peak context tokens, and wall-clock time (prefill vs. decode).

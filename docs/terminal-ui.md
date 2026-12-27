@@ -174,13 +174,18 @@ especially. The to-do list stays. The conversation itself is kept: `/rewind` can
 the compaction, and then the whole conversation from there is sent again.
 
 It also happens on its own before a prompt when the conversation would fill 80% of the window, for models not on
-your machine. A local model can take minutes to summarize a full window, so for those smith drops old tool
-output instead. When even that isn't enough in the middle of a prompt, smith compacts the conversation and goes
-on rather than stopping, for local models too (at most three times a prompt).
+your machine. A local model can take minutes to summarize a full window, so for those smith **packs** instead:
+before any request that would fill 80%, it replaces the earlier turns with notes it writes itself, with no
+model call, and keeps the latest turns as they are (about a third of the window). The notes list what you asked,
+the latest to-do list, the files changed and the files read (to read again if needed), the last commands with
+how they ended and the error lines of a failing one, and short pieces of what the model said. What the model
+read in a file it didn't change is not kept, only that it read it. When even that isn't enough in the middle of
+a prompt, smith packs or compacts and goes on rather than stopping (at most three times a prompt).
 
-Settings, under `[compaction]`: `auto` (`remote`, `always`, `never`; `never` also turns off compacting mid-prompt,
-so such a prompt stops) and `at_percent` (10 to 95). Editors get
-`/compact` too.
+Packing is optional. Settings, under `[compaction]`: `auto` is `remote` (the default: summaries for models not
+on your machine, packing for local ones), `always` (a summary for every model), `pack` (packing for every model)
+or `never` (neither; only old tool output is elided, and a prompt that no longer fits stops); `at_percent` (10
+to 95) sets when. `/compact` always asks the model for a summary. Editors get `/compact` too.
 
 ## Several chats
 

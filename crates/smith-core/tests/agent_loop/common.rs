@@ -59,6 +59,7 @@ pub(crate) fn session_with(
         effort: None,
         auto_compact_at: None,
         compact_when_full: false,
+        pack: false,
     };
     Session::new(
         provider,
@@ -127,6 +128,7 @@ pub(crate) fn windowed(fx: &Fx, provider: Arc<ScriptedProvider>) -> Session {
         effort: None,
         auto_compact_at: None,
         compact_when_full: false,
+        pack: false,
     };
     Session::new(
         provider,

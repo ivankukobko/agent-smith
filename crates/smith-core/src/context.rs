@@ -93,6 +93,11 @@ impl ContextBudget {
         (bytes as f64 / self.bytes_per_token).ceil() as u64
     }
 
+    /// About how many bytes `tokens` tokens are.
+    pub(crate) fn bytes_for(&self, tokens: u64) -> usize {
+        self.bytes(tokens)
+    }
+
     fn bytes(&self, tokens: u64) -> usize {
         (tokens as f64 * self.bytes_per_token) as usize
     }

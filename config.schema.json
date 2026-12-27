@@ -896,7 +896,7 @@
       "type": "object",
       "properties": {
         "auto": {
-          "description": "`remote`: automatically for models not on this machine (a local model can take minutes to summarize a\nfull window, so for those old tool output is elided instead); `always`; `never`. Unless `never`, a prompt\nwhose conversation no longer fits even after eliding is compacted mid-prompt instead of stopping.",
+          "description": "How the conversation is compacted on its own when it fills `at_percent` of the window. `remote`: models\nnot on this machine have the model write a summary, local ones pack (a local model can take minutes to\nsummarize a full window); `always`: a summary for every model; `pack`: every model packs, which builds\nnotes from what smith knows (requests, to-do list, files changed and read, last commands) without asking\nthe model; `never`: only old tool output is elided. Unless `never`, a prompt whose conversation no longer\nfits even after eliding is compacted mid-prompt instead of stopping.",
           "$ref": "#/$defs/AutoCompact",
           "default": "remote"
         },
@@ -916,6 +916,7 @@
       "enum": [
         "remote",
         "always",
+        "pack",
         "never"
       ]
     },

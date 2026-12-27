@@ -6,6 +6,11 @@ use smith_providers::{ChatRequest, ContentBlock, Message, Role, StreamEvent, Too
 use tokio_util::sync::CancellationToken;
 
 use super::{Session, strip_thinking};
+
+/// When packing, the share of the input budget kept as the latest turns, and the most the notes may take, in
+/// percent. Together well under `compaction.at_percent`, so packing again waits for a good stretch of new work.
+const KEPT_PERCENT: u64 = 30;
+const NOTES_PERCENT: u64 = 15;
 use crate::context::request_bytes;
 use crate::{AgentEvent, CoreError, StopReason};
 
@@ -166,15 +171,94 @@ impl Session {
         })
     }
 
+    /// Packs the turns before the latest ones into notes (see [`crate::compact::pack`]) and sends those in their
+    /// place from now on: no model call, so it takes no time. The latest turns are kept as they are, up to about
+    /// a third of the window. Returns whether it packed anything: not when the latest turns already fill that
+    /// much, or packing wouldn't make the request smaller.
+    pub(super) fn pack_now(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) -> bool {
+        let Some(budget) = &self.budget else {
+            return false;
+        };
+        let tools = self.tool_defs();
+        let system = &self.config.system_prompt;
+        let input = budget.input_budget();
+        let kept_bytes = budget.bytes_for(input * KEPT_PERCENT / 100);
+        let notes_bytes = budget.bytes_for(input * NOTES_PERCENT / 100);
+        // The latest turns are kept from the conversation itself, as they happened: trimming may have shortened
+        // them in what was sent, and packing changes how the request starts anyway. They start with the model's
+        // turn, after the notes (a user message); anything left too big is trimmed as usual.
+        let mut start = None;
+        let mut bytes = 0;
+        for i in (1..self.messages.len()).rev() {
+            bytes += crate::context::request_bytes("", &[], &self.messages[i..=i]);
+            if self.messages[i].role == Role::Assistant {
+                if bytes > kept_bytes && start.is_some() {
+                    break;
+                }
+                start = Some(i);
+            }
+        }
+        let Some(start) = start else {
+            return false;
+        };
+        let notes = crate::compact::pack(&self.messages[..start], notes_bytes);
+        let mut sent = vec![Message::user_text(format!(
+            "{}\n\n{notes}",
+            crate::compact::PACK_HEADER
+        ))];
+        sent.extend_from_slice(&self.messages[start..]);
+        // Earlier messages changed, which invalidates the reasoning that came after them.
+        strip_thinking(&mut sent);
+        let before = budget.tokens(request_bytes(system, &tools, &self.sent_messages()));
+        let after = budget.tokens(request_bytes(system, &tools, &sent));
+        if after >= before {
+            return false;
+        }
+        self.view = Some(crate::ContextView::new(sent, &self.messages));
+        self.last_context_tokens = after;
+        on_event(AgentEvent::Notice {
+            message: format!(
+                "packed {start} earlier message(s) into notes to fit the context window (~{before} → ~{after} \
+                 tokens)"
+            ),
+        });
+        true
+    }
+
+    /// Packs when what is sent fills `auto_compact_at` percent of the window. Packing is quick, so this runs
+    /// before every request, where a summary waits for the next prompt.
+    pub(super) fn pack_if_full(
+        &mut self,
+        tools: &[ToolDef],
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) {
+        let (true, Some(at), Some(budget)) =
+            (self.config.pack, self.config.auto_compact_at, &self.budget)
+        else {
+            return;
+        };
+        let used = budget.tokens(request_bytes(
+            &self.config.system_prompt,
+            tools,
+            &self.sent_messages(),
+        ));
+        if used * 100 >= budget.input_budget() * u64::from(at) {
+            self.pack_now(on_event);
+        }
+    }
+
     /// Compacts before a prompt when the conversation, with `prompt`, fills `auto_compact_at` percent of the
-    /// window. Failing is only reported: old tool output gets elided instead.
+    /// window. Failing is only reported: old tool output gets elided instead. With packing, nothing happens here:
+    /// [`Session::pack_if_full`] checks before each request.
     pub(super) async fn compact_if_full(
         &mut self,
         prompt: &str,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
     ) {
-        let (Some(at), Some(budget)) = (self.config.auto_compact_at, &self.budget) else {
+        let (false, Some(at), Some(budget)) =
+            (self.config.pack, self.config.auto_compact_at, &self.budget)
+        else {
             return;
         };
         if self.messages.is_empty() {

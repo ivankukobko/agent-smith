@@ -84,9 +84,12 @@ pub enum HookEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompactionConfig {
-    /// `remote`: automatically for models not on this machine (a local model can take minutes to summarize a
-    /// full window, so for those old tool output is elided instead); `always`; `never`. Unless `never`, a prompt
-    /// whose conversation no longer fits even after eliding is compacted mid-prompt instead of stopping.
+    /// How the conversation is compacted on its own when it fills `at_percent` of the window. `remote`: models
+    /// not on this machine have the model write a summary, local ones pack (a local model can take minutes to
+    /// summarize a full window); `always`: a summary for every model; `pack`: every model packs, which builds
+    /// notes from what smith knows (requests, to-do list, files changed and read, last commands) without asking
+    /// the model; `never`: only old tool output is elided. Unless `never`, a prompt whose conversation no longer
+    /// fits even after eliding is compacted mid-prompt instead of stopping.
     pub auto: AutoCompact,
     /// Compact before a prompt when the conversation fills this much of the context window, in percent.
     #[schemars(range(min = 10, max = 95))]
@@ -108,6 +111,7 @@ pub enum AutoCompact {
     #[default]
     Remote,
     Always,
+    Pack,
     Never,
 }
 
