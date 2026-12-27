@@ -48,7 +48,8 @@ if it has to be. With a known window that's large, the usual limits apply (2,000
 The agent changes files with `edit_file` (replace exact text) and `write_file` (create or replace a file).
 
 - **Read before write.** A file must have been read by the agent before it can be changed, and a change is
-  refused if the file changed on disk since, so it never overwrites work it hasn't seen.
+  refused if the file changed on disk since, so it never overwrites work it hasn't seen. Seeing it in `grep`
+  or `glob` results doesn't count; reading just the lines to change does.
 - **Protected paths.** `.git`, `.agent-smith` and every `read_deny` path are protected, including through
   symlinks.
 - **Undo.** Every change can be undone: see [checkpoints](safety.md#checkpoints-and-undo).
@@ -64,7 +65,10 @@ The agent changes files with `edit_file` (replace exact text) and `write_file` (
   the first line isn't indented twice.
 - **Other argument names.** Models trained on other agents often call arguments by those agents' names
   (`file_path`, `old_str`, `cmd`). The common ones are renamed to smith's before the call is checked, so the
-  same rules apply.
+  same rules apply. When a call's arguments are missing or of the wrong type, the error ends with an example
+  of the arguments the tool takes, and `todo_write` takes its items as plain strings too (as pending items).
+- **Regular expressions.** `grep` uses Rust's regex syntax, which has no look-around or backreferences; a
+  pattern with them is refused with a suggestion of what to search for instead.
 
 ## Running commands
 

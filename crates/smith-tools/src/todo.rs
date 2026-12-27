@@ -56,7 +56,17 @@ struct Args {
 
 /// The list in a `todo_write` call's input, checked.
 pub fn parse_todos(input: &Value) -> Result<Vec<Todo>, ToolError> {
-    let args: Args = serde_json::from_value(input.clone()).map_err(|e| {
+    let mut input = input.clone();
+    // Small models often send the items as plain strings; in one Gemma eval, 17 of 59 failed calls. Each is
+    // read as a pending item, while the schema keeps asking for objects.
+    if let Some(items) = input.get_mut("todos").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Value::String(text) = item {
+                *item = serde_json::json!({ "content": std::mem::take(text) });
+            }
+        }
+    }
+    let args: Args = serde_json::from_value(input).map_err(|e| {
         ToolError::InvalidInput(format!(
             "{e}. Expected {{\"todos\": [{{\"content\": \"what to do\", \"status\": \"pending\" | \
              \"in_progress\" | \"completed\"}}]}}"
@@ -189,6 +199,21 @@ mod tests {
             err.to_string().contains(r#""content": "what to do""#),
             "{err}"
         );
+    }
+
+    #[test]
+    fn items_sent_as_plain_strings_are_pending_items() {
+        // As Gemma 4 sent it in the implement-todos-goal eval.
+        let todos = parse_todos(&json!({"todos": [
+            "Implement slugify",
+            {"content": "Implement parse_duration", "status": "in_progress"},
+        ]}))
+        .expect("parse");
+        assert_eq!(todos[0].content, "Implement slugify");
+        assert_eq!(todos[0].status, TodoStatus::Pending);
+        assert_eq!(todos[1].status, TodoStatus::InProgress);
+        assert!(parse_todos(&json!({"todos": ["  "]})).is_err());
+        assert!(parse_todos(&json!({"todos": [7]})).is_err());
     }
 
     #[test]

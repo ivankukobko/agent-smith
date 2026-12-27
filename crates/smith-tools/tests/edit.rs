@@ -79,8 +79,20 @@ async fn edit_replaces_exactly_one_occurrence_after_a_read() {
         err.to_string().contains("read src/main.rs with read_file"),
         "{err}"
     );
+    // It says what counts as a read, so a model that found the line with grep doesn't guess again.
+    assert!(
+        err.to_string().contains("grep and glob don't count"),
+        "{err}"
+    );
 
-    fx.read("src/main.rs").await;
+    // As the error says, reading only the lines being changed is enough.
+    ReadFile
+        .call(
+            fx.ws.clone(),
+            json!({"path": "src/main.rs", "offset": 2, "limit": 1}),
+        )
+        .await
+        .expect("read one line");
     let out = fx.edit(input).await.expect("edit");
     assert!(out.contains("replaced 1 occurrence (line 2)"), "{out}");
     assert_eq!(

@@ -453,8 +453,10 @@ impl Workspace {
     pub fn check_fresh(&self, resolved: &Path, current: &str) -> Result<(), ToolError> {
         let shown = Self::display(resolved);
         match lock(&self.seen).get(resolved) {
+            // Models often edit straight from grep's matches; saying what counts saves another refusal.
             None => Err(ToolError::InvalidInput(format!(
-                "read {shown} with read_file before changing it"
+                "read {shown} with read_file before changing it (grep and glob don't count; reading just the \
+                 lines you change, with offset and limit, does)"
             ))),
             Some(&hash) if hash != content_hash(current) => Err(ToolError::InvalidInput(format!(
                 "{shown} changed since you last read it; read it again before changing it"
