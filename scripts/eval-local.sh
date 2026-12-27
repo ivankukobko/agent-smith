@@ -70,7 +70,7 @@ max_goal_rounds = 5
 EOF
 
 {
-  echo "smith $("$smith" --version 2>/dev/null) at $(git rev-parse --short HEAD)"
+  echo "$("$smith" --version 2>/dev/null) at $(git rev-parse --short HEAD)"
   echo "model $model, context $context, repeat $repeat, $minutes min a prompt"
   echo "machine $(sysctl -n machdep.cpu.brand_string), $(($(sysctl -n hw.memsize) / 1073741824)) GB"
   echo "swap before: $(sysctl -n vm.swapusage)"
