@@ -366,6 +366,21 @@ To check whether Phase A would speed this up, one more Qwen run went through a p
 
 So Phase A, as planned, would not make Qwen faster: `make_room` already trims in one jump and leaves the prefix alone until the next trim. Phase A is still worth doing for what it keeps: `/rewind` across a compaction, a `/model` switch to a larger window, and the full history in saved sessions. What would cut the re-reads is trimming further in each jump, so that trims happen less often, at the cost of less old context.
 
+#### A hosted model on the same tasks
+
+To tell problems in smith or the tasks from the limits of small models, Claude Haiku 5.5 ran all nine tasks three times on the same settings (reasoning off, 15 minutes and 5 goal rounds a prompt), once at its full window and once with `context_window = 16384`:
+
+| Window | Passed | Failed calls | Trims | Time | Cost |
+|---|---|---|---|---|---|
+| full (1M) | 27/27 | 9 | 0 | 172 s | $0.043 |
+| 16k | 27/27 | 11 | 2 | 193 s | $0.043 |
+
+- **The tasks and tools work.** Every task passed every time, `implement-todos-goal` included, in about 10 s.
+- **The goal task fits in 16k.** Haiku's largest request on it was about 9k tokens, with no trim. The local models fill the window with retries and re-reads, not because the task needs the room.
+- **Two rules cost even Haiku a call.** 16 failed edits were files Haiku had seen only through `grep`, refused because `edit_file` needs a `read_file` first; it read them and went on. 3 failed searches used regex look-ahead, which smith's regex engine doesn't support. Small models make both mistakes too, so both errors are worth a look.
+
+So what fails on Gemma and Qwen is the models and the laptop, not smith or the tasks. The 16k run is also a quick, cheap check of trimming and compaction for later changes.
+
 ### Crate placement
 
 Implement inside existing crates rather than creating a new `smith-harness` crate:
