@@ -2,11 +2,13 @@ use std::sync::Arc;
 
 use serde_json::json;
 use smith_config::{ApprovalMode, Limits};
-use smith_core::{AgentEvent, CancellationToken, DenyApprovals, Price, SessionConfig, StopReason};
+use smith_core::{
+    AgentEvent, CancellationToken, DenyApprovals, Price, Session, SessionConfig, StopReason,
+};
 use smith_providers::ContentBlock;
 use smith_providers::mock::{ScriptedProvider, Step};
 
-use crate::common::{fixture, result_text, run, session_with, windowed, write_lines};
+use crate::common::{Fx, fixture, result_text, run, session_with, windowed, write_lines};
 
 #[tokio::test]
 async fn old_tool_output_is_elided_to_fit_the_window() {
@@ -50,6 +52,119 @@ async fn old_tool_output_is_elided_to_fit_the_window() {
         results[2].contains("c.txt line 0100"),
         "the newest output stays"
     );
+}
+
+/// Reads five 100-line files in a 6,000-token window, which needs trimming along the way.
+async fn trimmed_session(
+    fx: &Fx,
+    then: Vec<Step>,
+) -> (Session, Arc<ScriptedProvider>, Vec<AgentEvent>) {
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    let mut steps = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        write_lines(fx, name, 100);
+        steps.push(Step::tool(
+            &format!("c{i}"),
+            "read_file",
+            json!({"path": name, "limit": 100}),
+        ));
+    }
+    steps.push(Step::text("done"));
+    steps.extend(then);
+    let p = Arc::new(ScriptedProvider::new(steps));
+    let mut s = windowed(fx, p.clone());
+    let (_, events) = run(&mut s, "read them all").await;
+    (s, p, events)
+}
+
+fn elided(messages: &[smith_providers::Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(result_text)
+        .filter(|r| r.contains("output elided"))
+        .count()
+}
+
+/// Trimming changes what is sent, never the conversation, which stays whole for `/rewind`, a larger window and
+/// saving. Between trims, each request starts the way the one before it did, so a local server can reuse what
+/// it computed.
+#[tokio::test]
+async fn trimming_keeps_the_conversation_and_the_start_of_each_request() {
+    let fx = fixture(ApprovalMode::Ask);
+    let (mut s, p, events) = trimmed_session(&fx, vec![Step::text("all of it")]).await;
+    let trims = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::Notice { message } if message.contains("elided")))
+        .count();
+    assert!(trims > 0, "{events:?}");
+    assert_eq!(elided(s.messages()), 0, "the conversation is whole");
+    assert!(elided(&s.context_view().expect("trimmed").sent) > 0);
+    // `/context` shows what is sent, which fits; the whole conversation wouldn't.
+    let shown = s.context_breakdown();
+    assert!(shown.used + shown.reserved <= 6000, "{shown:?}");
+
+    let requests = p.requests();
+    let changed_start = requests
+        .windows(2)
+        .filter(|pair| {
+            let (before, after) = (&pair[0].messages, &pair[1].messages);
+            after.len() < before.len() || after[..before.len()] != before[..]
+        })
+        .count();
+    assert_eq!(
+        changed_start, trims,
+        "only a trim changes how a request starts"
+    );
+
+    // A larger window gets back what was trimmed.
+    s.set_context_window(200_000);
+    run(&mut s, "and with more room?").await;
+    let last = p.requests().last().expect("sent").messages.clone();
+    assert_eq!(elided(&last), 0, "{last:?}");
+    assert!(s.context_view().is_none());
+}
+
+/// Switching to a model with a larger window brings back what was trimmed for the old one.
+#[tokio::test]
+async fn a_larger_model_gets_the_whole_conversation() {
+    let fx = fixture(ApprovalMode::Ask);
+    let (mut s, p, _) = trimmed_session(&fx, vec![Step::text("all of it")]).await;
+    assert!(s.context_view().is_some());
+    s.switch_model(
+        p.clone(),
+        SessionConfig {
+            context_window: Some(200_000),
+            ..s.config().clone()
+        },
+    );
+    run(&mut s, "and now?").await;
+    let last = p.requests().last().expect("sent").messages.clone();
+    assert_eq!(elided(&last), 0, "{last:?}");
+}
+
+/// A resumed session sends what was sent before it was saved, so the server's cache still fits it.
+#[tokio::test]
+async fn a_resumed_session_sends_what_it_sent_before() {
+    let fx = fixture(ApprovalMode::Ask);
+    let (s, p, _) = trimmed_session(&fx, vec![]).await;
+    let before = p.requests().last().expect("sent").messages.clone();
+    let view = s.context_view().cloned().expect("trimmed");
+
+    let p2 = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
+    let mut resumed = windowed(&fx, p2.clone());
+    resumed.restore(s.messages().to_vec(), s.prompt_marks().to_vec());
+    resumed.restore_view(Some(view.clone()));
+    run(&mut resumed, "go on").await;
+    let sent = &p2.requests()[0].messages;
+    assert_eq!(sent[..before.len() - 1], before[..before.len() - 1]);
+    assert!(elided(sent) > 0);
+
+    // A view saved with another conversation is ignored.
+    let mut other = windowed(&fx, Arc::new(ScriptedProvider::new([])));
+    other.restore(s.messages()[..2].to_vec(), Vec::new());
+    other.restore_view(Some(view));
+    assert!(other.context_view().is_none());
 }
 
 #[tokio::test]
@@ -130,10 +245,10 @@ async fn reads_are_paged_to_the_window() {
     );
 }
 
-/// `/compact` replaces the conversation with the model's summary, keeping the to-do list; earlier prompts can't
-/// be rewound to. Failing leaves the conversation as it was.
+/// `/compact` sends the model's summary in place of the conversation from then on, keeping the to-do list.
+/// The conversation itself stays, so earlier prompts can still be rewound to. Failing changes nothing.
 #[tokio::test]
-async fn compaction_replaces_the_conversation_with_a_summary() {
+async fn compaction_sends_a_summary_and_keeps_the_conversation() {
     let fx = fixture(ApprovalMode::Ask);
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool(
@@ -145,6 +260,8 @@ async fn compaction_replaces_the_conversation_with_a_summary() {
         Step::text(""),
         Step::text("The user wants the parser fixed; a.rs was read."),
         Step::text("carrying on"),
+        Step::text("again"),
+        Step::text("from the start"),
     ]));
     let mut s = session_with(
         &fx,
@@ -165,7 +282,7 @@ async fn compaction_replaces_the_conversation_with_a_summary() {
     let before = s.messages().to_vec();
     let failed = s.compact("", &mut on_event, &cancel).await;
     assert!(failed.is_err_and(|e| e.to_string().contains("no summary")));
-    assert_eq!(s.messages(), before, "unchanged after a failure");
+    assert!(s.context_view().is_none(), "unchanged after a failure");
 
     let done = s
         .compact("the parser bug", &mut on_event, &cancel)
@@ -186,16 +303,18 @@ async fn compaction_replaces_the_conversation_with_a_summary() {
                 && text.ends_with("Keep especially: the parser bug")),
         "{asked:?}"
     );
-    assert_eq!(
-        s.messages().len(),
-        3,
-        "summary, the to-do call and its result"
-    );
+    assert_eq!(s.messages(), before, "the conversation is kept");
+    let view = s.context_view().expect("a summary is sent instead");
+    assert_eq!(view.sent.len(), 3, "summary, the to-do call and its result");
     assert!(
-        matches!(&s.messages()[0].content[0], ContentBlock::Text { text } if text.contains("compacted") && text.ends_with("a.rs was read."))
+        matches!(&view.sent[0].content[0], ContentBlock::Text { text } if text.contains("compacted") && text.ends_with("a.rs was read."))
     );
     assert_eq!(s.todos()[0].content, "fix the parser");
-    assert!(s.prompt_marks().is_empty());
+    assert_eq!(
+        s.prompt_marks().len(),
+        1,
+        "the prompt can still be rewound to"
+    );
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Usage { .. })));
 
     let (report, _) = run(&mut s, "go on").await;
@@ -205,6 +324,27 @@ async fn compaction_replaces_the_conversation_with_a_summary() {
         sent.len(),
         3,
         "the next prompt joins the to-do result: {sent:?}"
+    );
+
+    // Back to "go on": the summary is still what comes before it.
+    s.rewind(1, true, false).expect("rewind");
+    run(&mut s, "go on again").await;
+    let sent = &provider.requests()[5].messages;
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        matches!(&sent[0].content[0], ContentBlock::Text { text } if text.contains("compacted")),
+        "{sent:?}"
+    );
+
+    // Back past the compaction: the whole conversation from there is sent again.
+    s.rewind(0, true, false).expect("rewind");
+    assert!(s.context_view().is_none());
+    run(&mut s, "start over").await;
+    let sent = &provider.requests()[6].messages;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        matches!(&sent[0].content[0], ContentBlock::Text { text } if text == "start over"),
+        "{sent:?}"
     );
 }
 

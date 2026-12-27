@@ -36,6 +36,11 @@ pub struct SavedSession {
     /// Where each prompt starts, for rewinding (absent in files saved before rewind existed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<crate::PromptMark>,
+    /// What was being sent in place of the start of the conversation (see [`crate::ContextView`]), so a resumed
+    /// session sends the same and a local server can reuse what it computed. Older files have none, and older
+    /// versions of smith ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<crate::ContextView>,
 }
 
 /// A saved conversation without its messages, for listing.
@@ -96,6 +101,7 @@ impl SessionStore {
         model: &str,
         messages: &[Message],
         marks: &[crate::PromptMark],
+        view: Option<&crate::ContextView>,
     ) -> io::Result<()> {
         static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
         let path = self.path(id)?;
@@ -112,6 +118,7 @@ impl SessionStore {
             title: title_of(messages),
             messages: messages.to_vec(),
             marks: marks.to_vec(),
+            view: view.cloned(),
         };
         let json = serde_json::to_vec(&saved).map_err(io::Error::other)?;
         self.make_dir()?;
@@ -333,12 +340,12 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SessionStore::new(tmp.path(), Path::new("/repo"), 2);
         assert!(store.list().is_empty());
-        store.save("1-a", 5, "m/x", &[], &[]).expect("empty");
+        store.save("1-a", 5, "m/x", &[], &[], None).expect("empty");
         assert!(store.list().is_empty(), "empty conversations aren't saved");
 
         let long = format!("fix   the\nbug {}", "x".repeat(100));
         store
-            .save("1-a", 5, "m/x", &convo(&long), &[])
+            .save("1-a", 5, "m/x", &convo(&long), &[], None)
             .expect("save");
         let saved = store.load("1-a").expect("load");
         assert_eq!(saved.messages, convo(&long));
@@ -347,10 +354,10 @@ mod tests {
         assert_eq!(saved.title.chars().count(), TITLE_CHARS + 1);
 
         store
-            .save("2-b", 6, "m/y", &convo("second"), &[])
+            .save("2-b", 6, "m/y", &convo("second"), &[], None)
             .expect("save");
         store
-            .save("3-c", 7, "m/y", &convo("third"), &[])
+            .save("3-c", 7, "m/y", &convo("third"), &[], None)
             .expect("save");
         let ids: Vec<String> = store.list().into_iter().map(|s| s.id).collect();
         assert_eq!(ids.len(), 2, "keep = 2: {ids:?}");
@@ -358,7 +365,7 @@ mod tests {
         assert_eq!(store.latest().map(|s| s.prompts), Some(1));
 
         assert!(store.load("../etc/passwd").is_err());
-        assert!(store.save("a/b", 1, "m", &convo("x"), &[]).is_err());
+        assert!(store.save("a/b", 1, "m", &convo("x"), &[], None).is_err());
     }
 
     #[test]
@@ -366,8 +373,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let a = SessionStore::new(tmp.path(), Path::new("/a"), 10);
         let b = SessionStore::new(tmp.path(), Path::new("/b"), 10);
-        a.save("1-a", 1, "m", &convo("in a"), &[]).expect("save");
-        b.save("2-b", 2, "m", &convo("in b"), &[]).expect("save");
+        a.save("1-a", 1, "m", &convo("in a"), &[], None)
+            .expect("save");
+        b.save("2-b", 2, "m", &convo("in b"), &[], None)
+            .expect("save");
         let all = SessionStore::list_everywhere(tmp.path());
         let found: Vec<(&str, &Path)> = all
             .iter()
@@ -396,7 +405,14 @@ mod tests {
             checkpoints: vec!["123-1-0".into()],
         };
         store
-            .save("1-a", 1, "m", &convo("hi"), std::slice::from_ref(&mark))
+            .save(
+                "1-a",
+                1,
+                "m",
+                &convo("hi"),
+                std::slice::from_ref(&mark),
+                None,
+            )
             .expect("save");
         assert_eq!(store.load("1-a").expect("load").marks, [mark]);
         // Saved before rewind existed: no marks.
@@ -408,13 +424,42 @@ mod tests {
         assert!(store.load("1-a").expect("load").marks.is_empty());
     }
 
+    #[test]
+    fn the_view_is_saved_and_older_files_have_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::new(tmp.path(), Path::new("/w"), 10);
+        let messages = convo("hi");
+        let view = crate::ContextView {
+            sent: convo("summary"),
+            upto: messages.len(),
+            last_blocks: 1,
+        };
+        store
+            .save("1-a", 1, "m", &messages, &[], Some(&view))
+            .expect("save");
+        let saved = store.load("1-a").expect("load");
+        assert_eq!(saved.view, Some(view));
+        assert_eq!(
+            saved.version, 1,
+            "older versions of smith can still read it"
+        );
+        store
+            .save("1-a", 1, "m", &messages, &[], None)
+            .expect("save");
+        let text = std::fs::read_to_string(store.dir.join("1-a.json")).expect("read");
+        assert!(!text.contains("\"view\""), "{text}");
+        assert_eq!(store.load("1-a").expect("load").view, None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn files_are_private() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SessionStore::new(tmp.path(), Path::new("/repo"), 5);
-        store.save("1-a", 1, "m", &convo("hi"), &[]).expect("save");
+        store
+            .save("1-a", 1, "m", &convo("hi"), &[], None)
+            .expect("save");
         let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode(&store.dir().join("1-a.json")), 0o600);
         assert_eq!(mode(store.dir()), 0o700);

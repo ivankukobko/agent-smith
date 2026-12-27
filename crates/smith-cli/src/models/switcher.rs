@@ -177,6 +177,7 @@ impl smith_tui::Host for Switcher {
                 &model,
                 session.messages(),
                 session.prompt_marks(),
+                session.context_view(),
             )
             .map_err(|e| format!("{}: {e}", store.dir().display()))
     }
@@ -210,6 +211,10 @@ impl smith_tui::Host for Switcher {
         session.restore(saved.messages, saved.marks);
         *lock(&self.conversation) = (saved.id, saved.created);
         let model = lock(&self.model).clone();
+        // What was sent fits the model it was made for.
+        if saved.model == model {
+            session.restore_view(saved.view);
+        }
         let used = if saved.model == model {
             String::new()
         } else {

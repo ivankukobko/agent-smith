@@ -198,8 +198,8 @@ impl App {
         self.set_busy(false);
         match result {
             Ok(done) => self.entries.push(Entry::Notice(format!(
-                "compacted the conversation (~{} → ~{} tokens); earlier prompts can't be rewound to. What the model \
-                 now has:\n{}",
+                "compacted the conversation (~{} → ~{} tokens); /rewind can still go back to earlier prompts. \
+                 What the model now has:\n{}",
                 done.before_tokens, done.after_tokens, done.summary
             ))),
             Err(e) => self.entries.push(Entry::Error(format!("couldn't compact: {e}"))),

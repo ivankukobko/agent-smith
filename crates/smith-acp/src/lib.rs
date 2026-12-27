@@ -523,6 +523,10 @@ impl Shared {
                             anyhow::anyhow!("no saved conversation {saved_id} for this workspace ({e})")
                         })?;
                         created.session.restore(saved.messages, saved.marks);
+                        // What was sent fits the model it was made for.
+                        if saved.model == created.model {
+                            created.session.restore_view(saved.view);
+                        }
                         Some((saved.created, saved.title))
                     }
                 };
@@ -919,6 +923,7 @@ async fn save(slot: &Slot, session_id: &acp::SessionId, updates: &Updates<'_>) {
         &lock(&slot.choices).model.clone(),
         session.messages(),
         session.prompt_marks(),
+        session.context_view(),
     ) {
         updates.notice(&format!(
             "couldn't save the conversation in {}: {e}",

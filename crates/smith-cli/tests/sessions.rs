@@ -10,7 +10,14 @@ use smith_providers::Message;
 fn save(state: &Path, workspace: &Path, id: &str, prompt: &str) {
     let store = SessionStore::new(state, workspace, 50);
     store
-        .save(id, 1_000, "fake/m", &[Message::user_text(prompt)], &[])
+        .save(
+            id,
+            1_000,
+            "fake/m",
+            &[Message::user_text(prompt)],
+            &[],
+            None,
+        )
         .expect("save");
 }
 

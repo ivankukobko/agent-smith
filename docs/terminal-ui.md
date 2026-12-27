@@ -170,7 +170,8 @@ input. The status line shows how full the model's context is (yellow from 60%, r
 
 `/compact` replaces the conversation with the model's summary of it (what you asked, what was done, where things
 stand, what's next), freeing the context window for more work. `/compact the API design` says what to keep
-especially. The to-do list stays; prompts before it can't be rewound to.
+especially. The to-do list stays. The conversation itself is kept: `/rewind` can still go back to a prompt before
+the compaction, and then the whole conversation from there is sent again.
 
 It also happens on its own before a prompt when the conversation would fill 80% of the window, for models not on
 your machine. A local model can take minutes to summarize a full window, so for those smith drops old tool
@@ -259,7 +260,9 @@ Each conversation is saved after every prompt, under the state directory
 - `smith --continue` (`-c`) starts with the latest;
 - `smith --resume <id>` starts with a given one.
 
-Resuming brings back the messages, not the files: they stay as they are now.
+Resuming brings back the messages, not the files: they stay as they are now. With the same model, it also sends
+what was sent before (old output trimmed, or a summary), so a local server that still holds its work for that
+can carry on without reading it all again. With a model with a larger window, the trimmed output comes back.
 
 The files hold whatever the model read, so they are readable only by you (0600) and only the newest 50 per
 workspace are kept. `[sessions] save = false` turns saving off and `keep` changes the number.

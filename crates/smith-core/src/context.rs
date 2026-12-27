@@ -126,9 +126,33 @@ impl ContextBudget {
         let target = self.bytes((self.input_budget as f64 * TARGET_FRACTION) as u64);
         let mut size = bytes;
         let mut trimmed = Trimmed::default();
+        let stale = stale_reads(messages);
         let Some((_, older)) = messages.split_last_mut() else {
             return (trimmed, size);
         };
+
+        // Reads of files changed or read again since go first: they cost room and mislead a model that copies
+        // from them.
+        for block in older.iter_mut().flat_map(|m| m.content.iter_mut()) {
+            if size <= target {
+                return (trimmed, size);
+            }
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } = block
+                && let Some(why) = stale.get(tool_use_id.as_str())
+                && content.len() >= MIN_ELIDED_RESULT_BYTES
+            {
+                let note = format!(
+                    "[agent-smith: an earlier read, elided to fit the context window: {why}.]"
+                );
+                size = size.saturating_sub(content.len()) + note.len();
+                *content = note;
+                trimmed.results += 1;
+            }
+        }
 
         for block in older.iter_mut().flat_map(|m| m.content.iter_mut()) {
             if size <= target {
@@ -206,6 +230,67 @@ impl ContextBudget {
 }
 
 /// Approximate size of a request in bytes: what the tokenizer will see, give or take framing.
+/// The `read_file` calls in `messages` whose result is out of date, by call id, with why: the file was changed
+/// by a later successful `edit_file` or `write_file`, or read again whole or over the same lines.
+fn stale_reads(messages: &[Message]) -> std::collections::HashMap<String, &'static str> {
+    use std::collections::HashMap;
+    let failed: std::collections::HashSet<&str> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: true,
+                ..
+            } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let path_of = |input: &serde_json::Value| {
+        input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(|p| p.trim_start_matches("./").to_owned())
+    };
+    // The lines a read asked for: `offset` and `limit`.
+    type Lines = (Option<u64>, Option<u64>);
+    // Each file's reads not yet out of date: call id and lines.
+    let mut reads: HashMap<String, Vec<(String, Lines)>> = HashMap::new();
+    let mut stale = HashMap::new();
+    for block in messages.iter().flat_map(|m| &m.content) {
+        let ContentBlock::ToolUse { id, name, input } = block else {
+            continue;
+        };
+        let Some(path) = path_of(input) else {
+            continue;
+        };
+        match name.as_str() {
+            "read_file" => {
+                let range = (
+                    input.get("offset").and_then(serde_json::Value::as_u64),
+                    input.get("limit").and_then(serde_json::Value::as_u64),
+                );
+                let earlier = reads.entry(path).or_default();
+                earlier.retain(|(earlier_id, earlier_range)| {
+                    let covered = range == (None, None) || *earlier_range == range;
+                    if covered {
+                        stale.insert(earlier_id.clone(), "the file was read again later");
+                    }
+                    !covered
+                });
+                earlier.push((id.clone(), range));
+            }
+            "edit_file" | "write_file" if !failed.contains(id.as_str()) => {
+                for (earlier_id, _) in reads.remove(&path).unwrap_or_default() {
+                    stale.insert(earlier_id, "the file was changed later");
+                }
+            }
+            _ => {}
+        }
+    }
+    stale
+}
+
 pub(crate) fn request_bytes(system: &str, tools: &[ToolDef], messages: &[Message]) -> usize {
     let tools: usize = tools.iter().map(tool_bytes).sum();
     system.len() + tools + messages.iter().map(message_bytes).sum::<usize>()
@@ -341,6 +426,78 @@ mod tests {
         };
         assert_eq!(content.len(), 40_000, "the newest results stay");
         assert_eq!(messages[0], Message::user_text("the question"));
+    }
+
+    #[test]
+    fn reads_of_changed_or_reread_files_go_first() {
+        let tool = |id: &str, name: &str, input: serde_json::Value| Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+            }],
+        };
+        let user = |block: ContentBlock| Message {
+            role: Role::User,
+            content: vec![block],
+        };
+        let mut messages = vec![
+            Message::user_text("the question"),
+            // The oldest read, still current: it would go first by age.
+            tool("old", "read_file", json!({"path": "other.rs"})),
+            user(result("old", 20_000)),
+            tool("edited", "read_file", json!({"path": "./a.rs"})),
+            user(result("edited", 20_000)),
+            tool("e1", "edit_file", json!({"path": "a.rs"})),
+            user(result("e1", 10)),
+            tool(
+                "first",
+                "read_file",
+                json!({"path": "b.rs", "offset": 1, "limit": 50}),
+            ),
+            user(result("first", 20_000)),
+            tool(
+                "again",
+                "read_file",
+                json!({"path": "b.rs", "offset": 1, "limit": 50}),
+            ),
+            user(result("again", 20_000)),
+            // Another part of the file: not covered by the first read.
+            tool("part", "read_file", json!({"path": "b.rs", "offset": 400})),
+            user(result("part", 20_000)),
+            tool("failed", "read_file", json!({"path": "c.rs"})),
+            user(result("failed", 20_000)),
+            tool("e2", "edit_file", json!({"path": "c.rs"})),
+            user(ContentBlock::ToolResult {
+                tool_use_id: "e2".into(),
+                content: "no match".into(),
+                is_error: true,
+            }),
+            Message::user_text("last"),
+        ];
+        let b = ContextBudget::new(40_000, 4000);
+        let bytes = request_bytes("", &[], &messages);
+        let (trimmed, _) = b.make_room(&mut messages, bytes);
+        let content = |i: usize| match &messages[i].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(trimmed.results, 2, "two stale reads were enough");
+        assert!(
+            content(4).contains("the file was changed later"),
+            "{}",
+            content(4)
+        );
+        assert!(
+            content(8).contains("the file was read again later"),
+            "{}",
+            content(8)
+        );
+        assert_eq!(content(2).len(), 20_000, "the oldest current read stays");
+        assert_eq!(content(10).len(), 20_000);
+        assert_eq!(content(12).len(), 20_000, "another part of the file");
+        assert_eq!(content(14).len(), 20_000, "a failed edit changed nothing");
     }
 
     #[test]

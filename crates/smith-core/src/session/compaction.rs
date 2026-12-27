@@ -10,9 +10,10 @@ use crate::context::request_bytes;
 use crate::{AgentEvent, CoreError, StopReason};
 
 impl Session {
-    /// Replaces the conversation with the model's summary of it, to free the context window; `focus` says
-    /// what to keep especially. The to-do list stays. Earlier prompts can't be rewound to afterwards. On
-    /// failure or cancellation the conversation is unchanged.
+    /// Sends the model's summary of the conversation in place of it from now on, to free the context window;
+    /// `focus` says what to keep especially. The to-do list stays. The conversation itself is kept, so earlier
+    /// prompts can still be rewound to (the whole conversation is then sent again). On failure or cancellation
+    /// nothing changes.
     pub async fn compact(
         &mut self,
         focus: &str,
@@ -36,10 +37,12 @@ impl Session {
         let system = self.config.system_prompt.clone();
         let tokens =
             |s: &Self, bytes: usize| s.budget.as_ref().map_or(bytes as u64, |b| b.tokens(bytes));
-        let before_tokens = tokens(self, request_bytes(&system, &tools, &self.messages));
+        // What the model knows now, an earlier summary included.
+        let sent = self.sent_messages();
+        let before_tokens = tokens(self, request_bytes(&system, &tools, &sent));
         // The conversation goes as a transcript in one message, with the instructions as the system prompt:
         // small models otherwise tend to summarize the instructions (the last message) instead.
-        let mut transcript = crate::compact::transcript(&self.messages);
+        let mut transcript = crate::compact::transcript(&sent);
         let request_text = |t: &str| crate::compact::request_text(t, focus);
         let system = crate::compact::COMPACT_SYSTEM.to_owned();
         let mut bytes = system.len() + request_text(&transcript).len();
@@ -142,12 +145,11 @@ impl Session {
                 content: vec![result],
             });
         }
-        self.messages = compacted;
-        self.marks.clear();
         let after_tokens = tokens(
             self,
-            request_bytes(&self.config.system_prompt, &tools, &self.messages),
+            request_bytes(&self.config.system_prompt, &tools, &compacted),
         );
+        self.view = Some(crate::ContextView::new(compacted, &self.messages));
         self.last_context_tokens = after_tokens;
         on_event(AgentEvent::Usage {
             usage: self.usage,
@@ -181,7 +183,7 @@ impl Session {
         let bytes = request_bytes(
             &self.config.system_prompt,
             &self.tool_defs(),
-            &self.messages,
+            &self.sent_messages(),
         ) + prompt.len();
         let used = budget.tokens(bytes);
         let available = budget.input_budget().max(1);
@@ -196,7 +198,7 @@ impl Session {
         });
         let message = match self.compact_now("", true, on_event, cancel).await {
             Ok(done) => format!(
-                "compacted the conversation: ~{} → ~{} tokens (earlier prompts can't be rewound to)",
+                "compacted the conversation: ~{} → ~{} tokens",
                 done.before_tokens, done.after_tokens
             ),
             Err(e) => format!("couldn't compact the conversation ({e}); going on without"),
@@ -204,25 +206,31 @@ impl Session {
         on_event(AgentEvent::Notice { message });
     }
 
+    /// The messages for the next request, fitted to the context window, and the request's estimated size in
+    /// bytes; or the stop reason when it can't fit. Trimming changes the view (see [`crate::ContextView`]), never
+    /// the conversation, and only when the request no longer fits, so the start of each request stays the same
+    /// from one trim to the next and a local server can reuse what it computed for it.
     pub(super) fn fit_context(
         &mut self,
         tools: &[ToolDef],
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
-    ) -> Result<usize, StopReason> {
-        let bytes = request_bytes(&self.config.system_prompt, tools, &self.messages);
+    ) -> Result<(Vec<Message>, usize), StopReason> {
+        let mut sent = self.sent_messages();
+        let bytes = request_bytes(&self.config.system_prompt, tools, &sent);
         let Some(budget) = &self.budget else {
-            return Ok(bytes);
+            return Ok((sent, bytes));
         };
         let available = budget.input_budget();
         let before = budget.tokens(bytes);
         if before <= available {
-            return Ok(bytes);
+            return Ok((sent, bytes));
         }
-        let (trimmed, bytes) = budget.make_room(&mut self.messages, bytes);
+        let (trimmed, bytes) = budget.make_room(&mut sent, bytes);
         let after = budget.tokens(bytes);
         if trimmed.results + trimmed.inputs + trimmed.texts + trimmed.images > 0 {
             // Earlier messages changed, which invalidates the reasoning that came after them.
-            strip_thinking(&mut self.messages);
+            strip_thinking(&mut sent);
+            self.view = Some(crate::ContextView::new(sent.clone(), &self.messages));
             let mut what = Vec::new();
             if trimmed.images > 0 {
                 what.push(format!("removed {} old image(s)", trimmed.images));
@@ -244,7 +252,7 @@ impl Session {
             });
         }
         if after <= available {
-            return Ok(bytes);
+            return Ok((sent, bytes));
         }
         Err(StopReason::LimitReached {
             limit: "context_window".into(),
@@ -260,7 +268,7 @@ impl Session {
         let used = budget.tokens(request_bytes(
             &self.config.system_prompt,
             &tools,
-            &self.messages,
+            &self.sent_messages(),
         ));
         on_event(AgentEvent::Notice {
             message: format!(
