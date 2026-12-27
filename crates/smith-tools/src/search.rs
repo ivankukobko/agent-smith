@@ -212,12 +212,23 @@ impl Tool for GrepTool {
     }
 }
 
+/// The regex engine's error, with what to do instead for the syntax it doesn't have. Models write look-around
+/// and backreferences from other engines (even Claude Haiku did, three times in one eval run).
+fn regex_error(error: &str) -> String {
+    let hint = if error.contains("look-around") || error.contains("backreferences") {
+        "; leave that part out and search for what's left, or use two searches"
+    } else {
+        ""
+    };
+    format!("bad regex: {error}{hint}")
+}
+
 fn grep(ws: &Workspace, args: GrepArgs) -> ToolResult {
     let regex = RegexBuilder::new(&args.pattern)
         .case_insensitive(args.case_insensitive.unwrap_or(false))
         .size_limit(1 << 20)
         .build()
-        .map_err(|e| ToolError::InvalidInput(format!("bad regex: {e}")))?;
+        .map_err(|e| ToolError::InvalidInput(regex_error(&e.to_string())))?;
     let filter = args.glob.as_deref().map(PathPattern::new).transpose()?;
     let max = args
         .max_results

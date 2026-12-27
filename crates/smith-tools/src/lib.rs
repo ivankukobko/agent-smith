@@ -224,6 +224,53 @@ pub trait Tool: Send + Sync + Debug {
     }
 }
 
+/// `error` with a one-line example of the arguments the tool takes, built from its schema, when the error is about
+/// their shape (a missing or unknown field, a wrong type). Small models fix a call faster from an example than
+/// from a parser message; other errors are returned as they are.
+pub fn with_args_example(error: String, schema: &Value) -> String {
+    const SHAPE: [&str; 5] = [
+        "missing field",
+        "unknown field",
+        "invalid type",
+        "unknown variant",
+        "invalid value",
+    ];
+    // An error that already shows the shape (todo_write's does) needs no second example.
+    if !error.starts_with("invalid input:")
+        || !SHAPE.iter().any(|s| error.contains(s))
+        || error.contains("{\"")
+    {
+        return error;
+    }
+    let (Some(properties), Some(required)) = (
+        schema.get("properties").and_then(Value::as_object),
+        schema.get("required").and_then(Value::as_array),
+    ) else {
+        return error;
+    };
+    // Written out in the schema's order: a JSON map's own order depends on serde_json's features, which other
+    // crates in the build can turn on.
+    let mut fields = Vec::new();
+    for name in required.iter().filter_map(Value::as_str) {
+        let kind = properties
+            .get(name)
+            .and_then(|p| p.get("type"))
+            .and_then(|t| t.as_str().or_else(|| t.as_array()?.first()?.as_str()));
+        let value = match kind {
+            Some("integer" | "number") => "1",
+            Some("boolean") => "true",
+            Some("array") => "[]",
+            Some("object") => "{}",
+            _ => "\"...\"",
+        };
+        fields.push(format!("{}: {value}", Value::from(name)));
+    }
+    if fields.is_empty() {
+        return error;
+    }
+    format!("{error}. Send the arguments like {{{}}}", fields.join(", "))
+}
+
 /// `input` with each alias in `aliases` renamed to the argument it stands for. When the input already has that
 /// argument, the alias is left as it is (and ignored by the tool). Anything but an object is returned as it is.
 pub fn canonical_args(aliases: &[(&str, &str)], mut input: Value) -> Value {
@@ -361,7 +408,35 @@ mod live_output_tests {
 mod alias_tests {
     use serde_json::json;
 
-    use super::canonical_args;
+    use super::{canonical_args, with_args_example};
+
+    #[test]
+    fn errors_about_the_arguments_shape_get_an_example() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": ["integer", "null"]},
+                "all": {"type": "boolean"}
+            },
+            "required": ["path", "all"]
+        });
+        assert_eq!(
+            with_args_example("invalid input: missing field `path`".into(), &schema),
+            r#"invalid input: missing field `path`. Send the arguments like {"path": "...", "all": true}"#
+        );
+        // Errors about what the call asked for, not how it was written, are left alone.
+        let other = "invalid input: read a.py with read_file before changing it".to_owned();
+        assert_eq!(with_args_example(other.clone(), &schema), other);
+        assert_eq!(
+            with_args_example("not found: missing field".into(), &schema),
+            "not found: missing field"
+        );
+        assert_eq!(
+            with_args_example("invalid input: missing field `x`".into(), &json!({})),
+            "invalid input: missing field `x`"
+        );
+    }
 
     #[test]
     fn aliases_are_renamed_unless_the_real_name_is_there() {

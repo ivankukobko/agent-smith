@@ -595,3 +595,30 @@ async fn only_a_session_with_a_spawner_offers_the_tool() {
         "{results:?}"
     );
 }
+
+#[tokio::test]
+async fn a_call_with_missing_arguments_gets_an_example_back() {
+    let fx = fixture(ApprovalMode::Ask);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::tool("a", "glob", json!({"path": "src"})),
+        Step::tool("b", "read_file", json!({"offset": "ten"})),
+        Step::text("done"),
+    ]));
+    let mut s = session(&fx, p, Limits::default());
+    run(&mut s, "go").await;
+    let results = tool_results(&s);
+    assert!(results[0].1, "{results:?}");
+    assert!(
+        results[0]
+            .0
+            .ends_with(r#"Send the arguments like {"pattern": "..."}"#),
+        "{results:?}"
+    );
+    assert!(
+        results[1].1
+            && results[1]
+                .0
+                .contains(r#"Send the arguments like {"path": "..."}"#),
+        "{results:?}"
+    );
+}

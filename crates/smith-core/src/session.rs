@@ -1506,7 +1506,12 @@ impl Session {
         // The single choke point: the tool describes the call, the policy decides on all of it.
         let action = match tool.action(&self.workspace, &input) {
             Ok(action) => action,
-            Err(e) => return (e.to_string(), true),
+            Err(e) => {
+                return (
+                    smith_tools::with_args_example(e.to_string(), &tool.input_schema()),
+                    true,
+                );
+            }
         };
         let verdict = self.policy.authorize(&action);
         let (approved, deny_feedback) = match verdict.decision {
@@ -1624,7 +1629,10 @@ impl Session {
                     false,
                 )
             }
-            Ok(Err(e)) => (e.to_string(), true),
+            Ok(Err(e)) => (
+                smith_tools::with_args_example(e.to_string(), &tool.input_schema()),
+                true,
+            ),
         };
         let output = self.redactor.redact_owned(output);
         if let Some(audit) = &self.audit {

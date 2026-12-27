@@ -436,3 +436,22 @@ async fn grep_over_a_page_counts_matches_per_file() {
     .expect("grep");
     assert_eq!(out.lines().count(), 100, "{out}");
 }
+
+#[tokio::test]
+async fn a_regex_with_look_around_says_what_to_do_instead() {
+    let f = fixture();
+    for pattern in ["retries=(?!MAX)", r"(a)\1"] {
+        let err = run(&GrepTool, &f.ws, json!({ "pattern": pattern }))
+            .await
+            .expect_err("unsupported syntax");
+        assert!(
+            err.to_string()
+                .ends_with("leave that part out and search for what's left, or use two searches"),
+            "{err}"
+        );
+    }
+    let err = run(&GrepTool, &f.ws, json!({"pattern": "("}))
+        .await
+        .expect_err("unclosed group");
+    assert!(!err.to_string().contains("two searches"), "{err}");
+}
