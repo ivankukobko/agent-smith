@@ -110,6 +110,42 @@ impl Goal {
         )
     }
 
+    /// The goal in a goal's first prompt (`Goal: …` up to smith's instructions), or `None` for another prompt.
+    pub(crate) fn in_first_prompt(prompt: &str) -> Option<&str> {
+        let rest = prompt.strip_prefix("Goal: ")?;
+        Some(rest.split("\n\n").next().unwrap_or(rest))
+    }
+
+    /// The first prompt when each to-do item gets a fresh context: this round only writes the list (it ends
+    /// when the list is written).
+    pub(crate) fn first_step_prompt(&self) -> String {
+        let check = match &self.check {
+            Some(c) => format!(" It counts as met when `{c}` succeeds (exit code 0)."),
+            None => String::new(),
+        };
+        format!(
+            "Goal: {}\n\nWork on this goal without waiting for me between steps.{check} First look at what is \
+             needed and write a to-do list with todo_write: one item for each part that can be done on its own. \
+             Don't start on the items yet: smith gives you each one in a fresh context. When the whole goal is met, end your answer with the line \"{DONE_MARK}\". If it \
+             can't be met without me (something only I can do or decide), end with \"{BLOCKED_MARK}: <why>\".",
+            self.text
+        )
+    }
+
+    /// A later round's prompt when each to-do item gets a fresh context: `item` is the one to do, `why` what
+    /// else is wrong (a failing check), if anything.
+    pub(crate) fn step_prompt(&self, round: u64, item: &str, why: Option<&str>) -> String {
+        let why = why.map_or(String::new(), |w| format!("\n\nWhere things stand: {w}"));
+        format!(
+            "[agent-smith goal mode, round {round}] This is a fresh context: the notes above say what was done \
+             so far. The goal: {}{why}\n\nNow do this to-do item, and only this one: {item}\nRead the files you \
+             need again before changing them. When the item is done, mark it completed with todo_write and end \
+             your answer. End with \"{DONE_MARK}\" when the whole goal is met, or \"{BLOCKED_MARK}: <why>\" if \
+             it can't be met without me.",
+            self.text
+        )
+    }
+
     pub(crate) fn next_prompt(&self, round: u64, max_rounds: u64, why: &str) -> String {
         format!(
             "[agent-smith goal mode, round {round} of {max_rounds}] The goal isn't met yet: {why}\n\nKeep working \

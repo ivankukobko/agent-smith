@@ -106,7 +106,11 @@ Rules that hold the shape together:
   15%) built from the conversation alone: user requests, the latest `todo_write` list, successful edits and
   writes, reads of files not changed since, the last three shell commands with their exit status and failing
   tail, and the model's short text. It is stored as a `ContextView`, so the next pack waits until the view fills
-  `at_percent` again; mid-prompt it is tried before a summary. The window a local server
+  `at_percent` again; mid-prompt it is tried before a summary. *(done)* Fresh steps (`[harness] step_mode =
+  "goal"`, `SessionConfig::fresh_steps`): a goal's first round ends as soon as the to-do list is written
+  (`Session::end_on_todo_list`), then `run_goal` gives each round one open to-do item it hasn't had yet and `Session::start_fresh_context` replaces the view with notes packed from the whole conversation (up to
+  25% of the input budget), so the round starts from those notes and its prompt. Rounds that make progress don't
+  count against `max_goal_rounds`, up to one per item. The window a local server
   actually runs the model with (LM Studio's API, Ollama's `/api/ps`) is read before each prompt (Phase 5.17).
   *(done)* Trimming and compaction change what is sent, not the conversation: `Session::messages` stays whole,
   and a `ContextView` (`crates/smith-core/src/view.rs`) holds the trimmed or summarized messages sent in place

@@ -238,7 +238,11 @@ When configuration changes land in code, update `config.schema.json` (`cargo run
    - Packing is checked before each request, not before each prompt, since it costs nothing; the frozen `ContextView` keeps the request start stable until the view fills `at_percent` again.
    - The kept tail starts at an assistant message, so the notes (a user message) are followed by the model's turn and no synthetic acknowledgement is needed. It is taken from the conversation as it happened, not from the trimmed view.
    - Notes don't use `CheckpointStore` diff stats: a path and how many times it changed is enough to say what to re-read.
-4. **Phase D — Fresh-context steps and extras.** Add `step_mode = "goal"`, the optional lean read-only `subagent` mode, and evaluate whether an `outline` tool earns its schema tokens.
+4. **Phase D — Fresh-context steps and extras.** Add `step_mode = "goal"`, the optional lean read-only `subagent` mode, and evaluate whether an `outline` tool earns its schema tokens. Fresh steps are done, with `[harness]` holding only `step_mode` (and `ModelInfo.harness` overriding it). It differs from this plan in four ways:
+   - The step scheduler is the round loop, not a new one: round 1 ends as soon as the to-do list is written, and each later round names one open item it hasn't had yet, even if the model never marked the last one done. Asking Gemma to do the first item and stop didn't work: in all three eval runs it went on through every item until the time cap, never marking one done.
+   - The seed is the packing notes (with the goal taken from the first prompt without smith's instructions), up to 25% of the input budget, so steps and packing share one format.
+   - A round that makes progress doesn't count against `max_goal_rounds`, up to one per item; without that, a six-item goal could never finish in the 5 rounds the evals allow.
+   - The lean `subagent` mode and the `outline` check are left until fresh steps are measured: small models rarely call `subagent` in the evals, and neither change is needed for steps.
 
 **Evaluation:** Benchmark each phase using `smith eval` (`evals/`, see [development.md](../development.md)) against representative local models (4B–14B at 16k and 32k context windows), tracking pass rate, turns per task, failed tool calls, peak context tokens, and wall-clock time (prefill vs. decode).
 

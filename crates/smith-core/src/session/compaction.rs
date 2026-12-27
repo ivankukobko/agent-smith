@@ -11,6 +11,10 @@ use super::{Session, strip_thinking};
 /// percent. Together well under `compaction.at_percent`, so packing again waits for a good stretch of new work.
 const KEPT_PERCENT: u64 = 30;
 const NOTES_PERCENT: u64 = 15;
+/// The most a fresh step's notes may take, in percent of the input budget, or in bytes when the window is
+/// unknown. More than a pack's: nothing else from before is sent.
+const STEP_NOTES_PERCENT: u64 = 25;
+const STEP_NOTES_BYTES: usize = 8000;
 use crate::context::request_bytes;
 use crate::{AgentEvent, CoreError, StopReason};
 
@@ -223,6 +227,27 @@ impl Session {
             ),
         });
         true
+    }
+
+    /// Starts a fresh context for a goal's next step: from now on the model is sent notes on the whole
+    /// conversation so far (see [`crate::compact::pack`]) in its place, then what comes next. The conversation
+    /// itself is kept.
+    pub(super) fn start_fresh_context(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let notes_bytes = self.budget.as_ref().map_or(STEP_NOTES_BYTES, |b| {
+            b.bytes_for(b.input_budget() * STEP_NOTES_PERCENT / 100)
+        });
+        let notes = crate::compact::pack(&self.messages, notes_bytes);
+        let sent = vec![Message::user_text(format!(
+            "{}\n\n{notes}",
+            crate::compact::STEP_HEADER
+        ))];
+        self.view = Some(crate::ContextView::new(sent, &self.messages));
+        on_event(AgentEvent::Notice {
+            message: "starting the next to-do item in a fresh context".into(),
+        });
     }
 
     /// Packs when what is sent fills `auto_compact_at` percent of the window. Packing is quick, so this runs

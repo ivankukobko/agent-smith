@@ -57,6 +57,9 @@ pub struct SessionConfig {
     /// checked before every request rather than only before a prompt (see [`crate::Session::compact`] for the
     /// summary the model writes).
     pub pack: bool,
+    /// In a goal, each round after the first works on one to-do item in a fresh context seeded with notes
+    /// (`[harness] step_mode = "goal"`; see [`crate::Session::run_goal`]).
+    pub fresh_steps: bool,
 }
 
 /// Times one prompt may compact because the conversation stopped fitting (see `compact_when_full`).
@@ -126,6 +129,9 @@ pub struct Session {
     call_id_prefix: String,
     /// Upper bound on prompt deadline inherited from a parent session (used by subagents).
     deadline_override: Option<Instant>,
+    /// End the prompt as soon as the model writes its to-do list: a goal's planning round with fresh steps,
+    /// where small models otherwise go on through every item (see [`Session::run_goal`]).
+    end_on_todo_list: bool,
     /// Last reported context token count (kept intact while a subagent reports its own usage).
     last_context_tokens: u64,
     /// Model, system prompt and tools of the last request: thinking blocks are valid only while these stay the
@@ -202,6 +208,7 @@ impl SessionTemplate {
             next_label: None,
             call_id_prefix: String::new(),
             deadline_override: None,
+            end_on_todo_list: false,
             last_context_tokens: 0,
             thinking_prefix: None,
         })
@@ -263,6 +270,7 @@ impl Session {
             next_label: None,
             call_id_prefix: String::new(),
             deadline_override: None,
+            end_on_todo_list: false,
             last_context_tokens: 0,
             thinking_prefix: None,
         }
@@ -1222,6 +1230,7 @@ impl Session {
         cancel: &CancellationToken,
     ) -> Option<StopReason> {
         let mut results = Vec::with_capacity(calls.len());
+        let names: Vec<String> = calls.iter().map(|(_, name, _)| name.clone()).collect();
         let mut state = CallState {
             stuck,
             text_verdict,
@@ -1260,12 +1269,25 @@ impl Session {
                 is_error,
             });
         }
+        let wrote_todos = self.end_on_todo_list
+            && results.iter().zip(&names).any(|(r, name)| {
+                name == smith_tools::TODO_TOOL
+                    && matches!(
+                        r,
+                        ContentBlock::ToolResult {
+                            is_error: false,
+                            ..
+                        }
+                    )
+            });
         // Every tool call gets a result, even when stopping, so the history stays valid for the next prompt.
         self.messages.push(Message {
             role: Role::User,
             content: results,
         });
-        state.stop_after
+        state
+            .stop_after
+            .or(wrote_todos.then_some(StopReason::EndTurn))
     }
 
     async fn run_single_tool_call(

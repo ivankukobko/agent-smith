@@ -322,6 +322,10 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
             ),
             // How often smith checks the local model server is the user's own choice, not a project's.
             "server" => ignored.push("server".to_owned()),
+            // How smith shapes the work for the model: it grants nothing, but it changes how a prompt is spent,
+            // so an untrusted project doesn't get to choose it. Ignoring the whole table is the strictest
+            // narrowing, and per-key rules would protect nothing more.
+            "harness" => ignored.push("harness".to_owned()),
             "sessions" => apply_untrusted_sessions(
                 &mut config.sessions,
                 sub("sessions"),
@@ -760,6 +764,31 @@ mod tests {
         assert!(ignored.is_empty(), "{ignored:?}");
     }
 
+    #[test]
+    fn an_untrusted_project_cannot_choose_the_harness_and_a_model_can() {
+        let mut config = Config::default();
+        let raw = table("[harness]\nstep_mode = \"goal\"\n");
+        let project: Config = Value::Table(raw.clone()).try_into().expect("config");
+        let ignored = apply_untrusted(&mut config, &raw, &project);
+        assert_eq!(config.harness.step_mode, crate::StepMode::Off);
+        assert_eq!(ignored, ["harness"]);
+        let model = crate::ModelHarness {
+            step_mode: Some(crate::StepMode::Goal),
+        };
+        assert_eq!(
+            config.harness.for_model(Some(&model)).step_mode,
+            crate::StepMode::Goal
+        );
+        assert_eq!(
+            config
+                .harness
+                .for_model(Some(&crate::ModelHarness::default()))
+                .step_mode,
+            crate::StepMode::Off,
+            "a model that doesn't set it keeps [harness]"
+        );
+    }
+
     fn sorted_keys(table: &Table) -> Vec<&str> {
         let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -774,6 +803,7 @@ mod tests {
             [
                 "approval",
                 "compaction",
+                "harness",
                 "limits",
                 "max_child_sessions",
                 "mcp",

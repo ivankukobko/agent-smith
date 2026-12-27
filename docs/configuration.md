@@ -58,7 +58,7 @@ sockets on Linux.
 
 A cloned repository can carry `.agent-smith/config.toml`. Until you run `smith trust` in a workspace, that file
 can only **narrow** what the agent may do: add deny/ask rules, lower limits, pick a stricter approval mode, turn
-network off. Anything else it sets is ignored and reported.
+network off. Anything else it sets, `[compaction]` and `[harness]` included, is ignored and reported.
 
 Trust is pinned to the file's hash, so editing it revokes trust. Why it works this way:
 [ADR 0005](adr/0005-project-rules-only-narrow.md).

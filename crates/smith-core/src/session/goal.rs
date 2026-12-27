@@ -28,17 +28,29 @@ impl Session {
             ));
         }
         let max_rounds = self.config.limits.max_goal_rounds.max(1);
-        let mut prompt = goal.first_prompt();
+        let steps = self.config.fresh_steps;
+        let mut prompt = if steps {
+            goal.first_step_prompt()
+        } else {
+            goal.first_prompt()
+        };
+        // With fresh steps, a step round that changes something doesn't count against `max_goal_rounds`, up to
+        // one per to-do item: a goal of six items takes about seven rounds. Rounds without progress still end it.
+        let mut free_rounds = 0;
+        // The items given to step rounds so far: small models often don't mark an item done, so each round gets
+        // the next item it hasn't had, and only then do open ones come round again.
+        let mut given: Vec<String> = Vec::new();
         let mut last_todos = self.todos();
         let mut last_check: Option<String> = None;
         let mut stalled = 0;
         let mut round = 0;
         loop {
             round += 1;
+            let limit = max_rounds + free_rounds;
             let update = |state| AgentEvent::Goal {
                 goal: goal.text.clone(),
                 round,
-                max_rounds,
+                max_rounds: limit,
                 state,
             };
             on_event(update(GoalState::Working));
@@ -48,7 +60,12 @@ impl Session {
                 format!("(goal, round {round}) {}", goal.text)
             });
             let acted_before = self.acted;
-            let mut report = self.run(&prompt, on_event, cancel).await?;
+            // The first round only plans: small models told to stop after the first item go on through all
+            // of them, in one ever longer context.
+            self.end_on_todo_list = steps && round == 1;
+            let report = self.run(&prompt, on_event, cancel).await;
+            self.end_on_todo_list = false;
+            let mut report = report?;
             let mut progressed = self.acted > acted_before;
             let stop = |report: TurnReport, outcome: GoalOutcome, why: String| {
                 (
@@ -81,6 +98,7 @@ impl Session {
             }
             let mut reasons = Vec::new();
             let mut short = Vec::new();
+            let mut check_failed = None;
             let mut check_output = None;
             if let Some(command) = &goal.check {
                 on_event(update(GoalState::Checking));
@@ -95,10 +113,9 @@ impl Session {
                     return Ok(done);
                 };
                 if !passed {
-                    reasons.push(format!(
-                        "`{command}` failed:\n```\n{}\n```",
-                        tail(&output, 40)
-                    ));
+                    let failed = format!("`{command}` failed:\n```\n{}\n```", tail(&output, 40));
+                    check_failed = Some(failed.clone());
+                    reasons.push(failed);
                     short.push(format!("`{command}` failed"));
                 }
                 check_output = Some(without_digits(&output));
@@ -134,6 +151,9 @@ impl Session {
             }
             progressed |= todos != last_todos
                 || (last_check.is_some() && check_output.is_some() && check_output != last_check);
+            if steps && round > 1 && progressed && free_rounds < todos.len() as u64 {
+                free_rounds += 1;
+            }
             stalled = if progressed { 0 } else { stalled + 1 };
             last_todos = todos;
             last_check = check_output;
@@ -144,7 +164,7 @@ impl Session {
                         crate::STALL_ROUNDS
                     ),
                 })
-            } else if round >= max_rounds {
+            } else if round >= max_rounds + free_rounds {
                 Some(StopReason::LimitReached {
                     limit: "max_goal_rounds".into(),
                 })
@@ -160,7 +180,24 @@ impl Session {
             on_event(update(GoalState::NotYet {
                 why: short.join(", "),
             }));
-            prompt = goal.next_prompt(round + 1, max_rounds, &reasons.join("\n"));
+            let open_items: Vec<&str> = last_todos
+                .iter()
+                .filter(|t| t.status != smith_tools::TodoStatus::Completed)
+                .map(|t| t.content.as_str())
+                .collect();
+            let next = open_items
+                .iter()
+                .find(|item| !given.iter().any(|g| g == *item))
+                .or(open_items.first())
+                .map(|item| (*item).to_owned());
+            prompt = match next {
+                Some(item) if steps => {
+                    given.push(item.clone());
+                    self.start_fresh_context(on_event);
+                    goal.step_prompt(round + 1, &item, check_failed.as_deref())
+                }
+                _ => goal.next_prompt(round + 1, max_rounds + free_rounds, &reasons.join("\n")),
+            };
         }
     }
 

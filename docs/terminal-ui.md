@@ -147,6 +147,15 @@ command still waits for you: use auto-edit or auto to let it run. `/goal` alone 
 status line shows the round and the side panel the goal. Editors get it as a `/goal` command over ACP, and
 scripts as [`smith exec --goal`](exec.md#goals).
 
+**One item at a time.** With `[harness] step_mode = "goal"` (off by default), the first round only makes the
+to-do list (it ends as soon as the list is written), and each later round does one item in a fresh context: instead of the whole
+conversation, the model gets notes smith writes on the work so far (the goal, the to-do list, the files changed
+and read, the last commands) and the item to do. A small model is often sharper that way than in a window full of
+the earlier items' searches and retries. The conversation is still kept whole, for `/rewind` and saving. Each round
+gets an item it hasn't had yet, even if the model didn't mark the last one done. A round that makes progress
+doesn't count against `max_goal_rounds` (up to one per item), so a goal of six items takes about seven rounds;
+rounds without progress still end it. Set it for one model with `harness = { step_mode = "goal" }` on its entry.
+
 ## Attaching files and running commands
 
 **`@path`** in a prompt attaches that file's contents (up to 100 KB each), and the agent counts it as read, so

@@ -42,6 +42,8 @@ pub struct Config {
     pub server: ServerConfig,
     pub notifications: NotificationsConfig,
     pub compaction: CompactionConfig,
+    /// How smith shapes the work for the model; a model's own `harness` overrides it.
+    pub harness: HarnessConfig,
     /// Offer the model a `subagent` tool: a helper agent with a fresh context for self-contained tasks (its
     /// calls are approved like the agent's own).
     pub subagents: bool,
@@ -103,6 +105,45 @@ impl Default for CompactionConfig {
             at_percent: 80,
         }
     }
+}
+
+/// How smith shapes the work for the model. These trade time against quality and grant nothing, so an untrusted
+/// project's are ignored as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessConfig {
+    pub step_mode: StepMode,
+}
+
+/// A model's own `harness`: each key set here overrides `[harness]` for that model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelHarness {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_mode: Option<StepMode>,
+}
+
+impl HarnessConfig {
+    /// This config with a model's overrides applied.
+    #[must_use]
+    pub fn for_model(self, model: Option<&ModelHarness>) -> Self {
+        Self {
+            step_mode: model.and_then(|m| m.step_mode).unwrap_or(self.step_mode),
+        }
+    }
+}
+
+/// `off`: a goal (`/goal`, `smith exec --goal`) runs its rounds in one conversation. `goal`: after the first
+/// round, which makes the to-do list, each round works on one to-do item in a fresh context that starts from
+/// notes smith writes (the goal, the list, the files changed, the last commands), so a model with a small
+/// window isn't working through the earlier items' searches and retries. The whole conversation is kept, for
+/// `/rewind` and saving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum StepMode {
+    #[default]
+    Off,
+    Goal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -252,6 +293,7 @@ impl Default for Config {
             server: ServerConfig::default(),
             notifications: NotificationsConfig::default(),
             compaction: CompactionConfig::default(),
+            harness: HarnessConfig::default(),
             hooks: Vec::new(),
             subagents: true,
             max_child_sessions: 3,
@@ -398,6 +440,9 @@ pub struct ModelInfo {
     /// How hard the model thinks before answering. Unset: the model's own default (nothing is sent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Overrides `[harness]` for this model, e.g. `harness = { step_mode = "goal" }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<ModelHarness>,
 }
 
 /// How hard a model thinks before it answers. Each provider translates it into its own option: OpenAI and

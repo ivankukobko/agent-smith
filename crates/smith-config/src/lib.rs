@@ -22,10 +22,10 @@ pub use load::{
 };
 pub use model::{
     ApprovalMode, AutoCompact, CONFIG_VERSION, CommandRules, CompactionConfig, Config, Effort,
-    HookConfig, HookEvent, Limits, McpConfig, McpOAuthConfig, McpServerConfig, ModelInfo,
-    NotificationsConfig, NotifyMethod, NotifyWhen, PathRules, PolicyConfig, ProviderConfig,
-    ProviderKind, SandboxConfig, SandboxLimits, SandboxMode, SessionsConfig, ToolLoading, WebRules,
-    WireApi, mcp_url_allowed,
+    HarnessConfig, HookConfig, HookEvent, Limits, McpConfig, McpOAuthConfig, McpServerConfig,
+    ModelHarness, ModelInfo, NotificationsConfig, NotifyMethod, NotifyWhen, PathRules,
+    PolicyConfig, ProviderConfig, ProviderKind, SandboxConfig, SandboxLimits, SandboxMode,
+    SessionsConfig, StepMode, ToolLoading, WebRules, WireApi, mcp_url_allowed,
 };
 pub use secret::{Secret, SecretError, SecretRef, expand_secrets};
 pub use smith_util::sha256_hex;

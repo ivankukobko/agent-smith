@@ -117,6 +117,11 @@ pub(crate) fn latest_part(transcript: &str, keep: usize) -> String {
 pub(crate) const PACK_HEADER: &str = "[Earlier turns were packed by smith to fit the context window; these notes \
 replace them. The files on disk have every change listed. Read a file again before relying on what it said.]";
 
+/// Starts the notes a goal's fresh step begins with.
+pub(crate) const STEP_HEADER: &str = "[agent-smith starts each to-do item of this goal in a fresh context. These \
+notes on the earlier work replace it; the files on disk have every change listed. Read a file again before \
+relying on what it said.]";
+
 /// Most of a user's request kept in the notes, and of one of the model's findings.
 const MAX_REQUEST_CHARS: usize = 1200;
 const MAX_FINDING_CHARS: usize = 300;
@@ -161,7 +166,11 @@ pub(crate) fn pack(earlier: &[Message], max_bytes: usize) -> String {
                     {
                         continue;
                     }
-                    let text = clip(text, MAX_REQUEST_CHARS);
+                    // A goal's first prompt: the goal, without smith's instructions around it.
+                    let text = match crate::goal::Goal::in_first_prompt(text) {
+                        Some(goal) => clip(&format!("Goal: {goal}"), MAX_REQUEST_CHARS),
+                        None => clip(text, MAX_REQUEST_CHARS),
+                    };
                     if !requests.contains(&text) {
                         requests.push(text);
                     }
