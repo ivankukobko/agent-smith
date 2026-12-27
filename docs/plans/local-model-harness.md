@@ -233,7 +233,7 @@ When configuration changes land in code, update `config.schema.json` (`cargo run
    - The page size is held on `Workspace`, not on a `ToolDefaults` handle.
    - A page is at least one line, not 100, so it never ends inside a line.
    - Invalid-input errors don't show a JSON example yet, because the baseline had only one failure of that kind.
-3. **Phase C — Packing and config.** Implement packing in `compact.rs`, add `"pack"` to `compaction.auto` and make `"remote"` pack on local servers, add `[harness]` and `ModelInfo.harness` in `smith-config` with the `apply_untrusted` arm and test, and regenerate `config.schema.json`. Packing is done. It differs from this plan in four ways:
+3. **Phase C — Packing and config.** Implement packing in `compact.rs`, add `"pack"` to `compaction.auto` and make `"remote"` pack on local servers, add `[harness]` and `ModelInfo.harness` in `smith-config` with the `apply_untrusted` arm and test, and regenerate `config.schema.json`. Packing is done; see [After Phase C](#after-phase-c). It differs from this plan in four ways:
    - `[harness]` is left for Phase D: `scale_tool_limits` has no off switch to wire (Phase B sizes pages always), `defer_rare_tools` has no code, and `step_mode` is Phase D. Adding keys that change nothing would only need documenting.
    - Packing is checked before each request, not before each prompt, since it costs nothing; the frozen `ContextView` keeps the request start stable until the view fills `at_percent` again.
    - The kept tail starts at an assistant message, so the notes (a user message) are followed by the model's turn and no synthetic acknowledgement is needed. It is taken from the conversation as it happened, not from the trimmed view.
@@ -388,6 +388,25 @@ To tell problems in smith or the tasks from the limits of small models, Claude H
 - **Two rules cost even Haiku a call.** 16 failed edits were files Haiku had seen only through `grep`, refused because `edit_file` needs a `read_file` first; it read them and went on. 3 failed searches used regex look-ahead, which smith's regex engine doesn't support. Small models make both mistakes too, so both errors are worth a look.
 
 So what fails on Gemma and Qwen is the models and the laptop, not smith or the tasks. The 16k run is also a quick, cheap check of trimming and compaction for later changes.
+
+### After Phase C
+
+Recorded on 2026-12-27 with the same model, settings and caps (Gemma 4 E4B, 16k, reasoning off, 15 minutes a prompt), on the packing build, which also has Phase A and the tool fixes. Only the three tasks that trimmed most in the baseline ran, three times each. Earlier columns are the same tasks from the [baselines](#baselines) and [After Phase B](#after-phase-b).
+
+| Task | Baseline | Phase B | Phase C | Peak context (Phase C) | Context drops |
+|---|---|---|---|---|---|
+| `fix-with-noisy-tests` | 2/3 | 1/3 | **3/3** | 13.2k–13.9k | 4–10 |
+| `fix-deep-in-long-file` | 1/3 | 1/3 | 1/3 | 9.4k (the pass) | 1 |
+| `add-field-across-files` | 1/3 | 0/3 | 0/3 | 8.5k–9.4k | 0–6 |
+
+**4 of 9 passed**, against 4 of 9 in the baseline and 2 of 9 after Phase B, in 69 min, with 43 failed calls; prefill took about 24% of the time.
+
+- **Packing helped where the window was the problem.** `fix-with-noisy-tests` fills the window with test output. Gemma passed every run with one failed call each, packing 4–10 times a run.
+- **No run ended on `context_window`.** One baseline run of these tasks (`fix-deep-in-long-file`) and one Phase B run (`add-field-across-files`) did.
+- **Requests stayed smaller.** On `add-field-across-files` the peak fell from about 11.4k to about 9k, and prefill from about 3.5–4.3 s to about 3.0 s a turn.
+- **What still fails isn't context.** Both `fix-deep-in-long-file` failures answered after one turn without a tool call, at about 2.8k tokens, as in Phase B. On `add-field-across-files` Gemma broke the files it edited (an unclosed `(`, an undefined name) and ran into the time cap twice and the stuck check once.
+
+Three runs a task is too few to call anything but the `fix-with-noisy-tests` result. Swap went from 3.7 to 6.6 GB during the run, so the times are rough; `scripts/eval-local.sh` on a 32 GB Mac would give cleaner ones.
 
 ### Crate placement
 
