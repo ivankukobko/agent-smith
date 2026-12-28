@@ -98,7 +98,9 @@ impl Redactor {
                 .into_iter()
                 .filter(|v| v.chars().count() >= MIN_VALUE_CHARS && !v.trim().is_empty()),
         );
-        self.values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        // Longest first; equal ones next to each other, for `dedup`.
+        self.values
+            .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         self.values.dedup();
         self
     }

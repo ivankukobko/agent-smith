@@ -1,6 +1,6 @@
 [package]
 name = "smith-util"
-description = "Shared low-level helpers (time, hex, SHA-256, UTF-8 truncation) for agent-smith"
+description = "Shared low-level helpers (time, hex, SHA-256, UTF-8 truncation, careful file access) for agent-smith"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cap-std.workspace = true
 sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

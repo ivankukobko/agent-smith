@@ -334,11 +334,14 @@ impl Session {
         if before <= available {
             return Ok((sent, bytes));
         }
-        let (trimmed, bytes) = budget.make_room(&mut sent, bytes);
-        let after = budget.tokens(bytes);
+        let (trimmed, mut bytes) = budget.make_room(&mut sent, bytes);
+        let mut after = budget.tokens(bytes);
         if trimmed.results + trimmed.inputs + trimmed.texts + trimmed.images > 0 {
             // Earlier messages changed, which invalidates the reasoning that came after them.
             strip_thinking(&mut sent);
+            // The size of what is really sent: it calibrates the estimate against the server's token count.
+            bytes = request_bytes(&self.config.system_prompt, tools, &sent);
+            after = budget.tokens(bytes);
             self.view = Some(crate::ContextView::new(sent.clone(), &self.messages));
             let mut what = Vec::new();
             if trimmed.images > 0 {

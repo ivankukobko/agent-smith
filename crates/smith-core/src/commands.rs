@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use smith_util::nofollow::{self, Dir};
 
 /// The project's commands, under the workspace root.
 pub const PROJECT_COMMANDS_DIR: &str = ".agent-smith/commands";
@@ -58,12 +59,44 @@ impl Commands {
 
     /// The prompt for `line` when it is `/<name> [arguments]` for one of these commands.
     pub fn expand(&self, line: &str) -> Option<String> {
-        let rest = line.trim_start().strip_prefix('/')?;
-        let (name, args) = rest
-            .split_once(char::is_whitespace)
-            .map_or((rest.trim(), ""), |(n, a)| (n, a.trim()));
-        self.get(name).map(|c| c.expand(args))
+        let (name, args) = split_command(line)?;
+        self.get(name).map(|c| c.expand(args.trim()))
     }
+
+    /// What to send for `line`: the prompt of the command it names, or `line` itself.
+    pub fn prompt_for(&self, line: String) -> ExpandedPrompt<'_> {
+        match split_command(&line).and_then(|(name, args)| Some((self.get(name)?, args))) {
+            Some((command, args)) => ExpandedPrompt {
+                prompt: command.expand(args.trim()),
+                command: Some(command),
+                typed: Some(line),
+            },
+            None => ExpandedPrompt {
+                prompt: line,
+                command: None,
+                typed: None,
+            },
+        }
+    }
+}
+
+/// A line the user typed, as a prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedPrompt<'a> {
+    pub prompt: String,
+    /// The custom command it came from, and what was typed: rewinding brings that back, and `@` mentions count only
+    /// there, not in a command file that came with a repository.
+    pub command: Option<&'a CustomCommand>,
+    pub typed: Option<String>,
+}
+
+/// `/<name> <arguments>` as the name and everything after it (with its leading whitespace, so a place in the
+/// arguments is a place in the line); `None` for a line that isn't a command. Every front end takes commands apart
+/// with this, so the same line means the same in each.
+pub fn split_command(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim_start().strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    Some(rest.split_at(end))
 }
 
 impl CustomCommand {
@@ -146,7 +179,7 @@ fn split_args(args: &str) -> Vec<String> {
 pub fn load_commands(workspace: &Path, user_dir: Option<&Path>) -> Commands {
     let mut found = Commands::default();
     if let Some(dir) = user_dir {
-        read_dir(dir, CommandSource::User, &mut found);
+        read_files(&Files::User(dir.to_owned()), &mut found);
     }
     let builtin = builtin_commands()
         .into_iter()
@@ -154,11 +187,11 @@ pub fn load_commands(workspace: &Path, user_dir: Option<&Path>) -> Commands {
         .collect::<Vec<_>>();
     found.commands.extend(builtin);
     let mut project = Commands::default();
-    read_dir(
-        &workspace.join(PROJECT_COMMANDS_DIR),
-        CommandSource::Project,
-        &mut project,
-    );
+    match project_files(workspace) {
+        Ok(Some(files)) => read_files(&files, &mut project),
+        Ok(None) => {}
+        Err(problem) => project.problems.push(problem),
+    }
     found.commands.retain(|c| project.get(&c.name).is_none());
     found.commands.extend(project.commands);
     found.problems.extend(project.problems);
@@ -228,71 +261,135 @@ Report each finding with its `path:line`, its severity (high, medium or low), wh
 severe first. Skip style nits a formatter would fix. If you find nothing worth fixing, say so plainly.
 ";
 
-fn read_dir(dir: &Path, source: CommandSource, found: &mut Commands) {
-    let Ok(canon_dir) = dunce::canonicalize(dir) else {
-        return;
-    };
-    let restrict_symlinks = source == CommandSource::Project;
-    let mut files = Vec::new();
-    for entry in entries(&canon_dir) {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if restrict_symlinks && ft.is_symlink() {
-            found.problems.push(format!(
-                "{}: symlinks are not allowed in project commands",
-                entry.path().display()
-            ));
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            let Some(ns) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-                continue;
-            };
-            if ns.starts_with('.') {
-                continue;
-            }
-            for sub in entries(&path) {
-                if restrict_symlinks && sub.file_type().is_ok_and(|t| t.is_symlink()) {
-                    found.problems.push(format!(
-                        "{}: symlinks are not allowed in project commands",
-                        sub.path().display()
-                    ));
-                    continue;
-                }
-                files.push((sub.path(), Some(ns.clone())));
-            }
-        } else {
-            files.push((path, None));
+/// Where a source's command files are read from.
+enum Files {
+    /// The user's own folder, which may hold symlinks (to a dotfiles repository, say).
+    User(PathBuf),
+    /// The project's, which came with the repository: nothing in it, nor the way to it, may be a symlink, also
+    /// not one swapped in between listing a file and reading it.
+    Project { dir: Dir, shown: PathBuf },
+}
+
+/// What a folder entry is.
+#[derive(PartialEq)]
+enum Kind {
+    File,
+    Folder,
+    Symlink,
+}
+
+impl Files {
+    fn source(&self) -> CommandSource {
+        match self {
+            Files::User(_) => CommandSource::User,
+            Files::Project { .. } => CommandSource::Project,
         }
     }
-    files.sort();
-    for (path, namespace) in files {
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
+
+    fn path(&self, rel: &Path) -> PathBuf {
+        match self {
+            Files::User(dir) | Files::Project { shown: dir, .. } => dir.join(rel),
         }
-        if restrict_symlinks {
-            match dunce::canonicalize(&path) {
-                Ok(real) if real.starts_with(&canon_dir) && real.is_file() => {}
-                _ => {
-                    found.problems.push(format!(
-                        "{}: must stay inside {}",
-                        path.display(),
-                        canon_dir.display()
-                    ));
-                    continue;
+    }
+
+    /// The entries of the folder `rel`, sorted; empty when it can't be listed.
+    fn entries(&self, rel: &Path) -> Vec<(PathBuf, Kind)> {
+        let kind = |is_dir: bool| if is_dir { Kind::Folder } else { Kind::File };
+        let mut out: Vec<(PathBuf, Kind)> = match self {
+            Files::User(dir) => std::fs::read_dir(dir.join(rel))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| (rel.join(e.file_name()), kind(e.path().is_dir())))
+                .collect(),
+            Files::Project { dir, .. } => nofollow::open_dir(dir, rel)
+                .and_then(|d| d.entries())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let t = e.file_type().ok()?;
+                    let kind = if t.is_symlink() {
+                        Kind::Symlink
+                    } else {
+                        kind(t.is_dir())
+                    };
+                    Some((rel.join(e.file_name()), kind))
+                })
+                .collect(),
+        };
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn read(&self, rel: &Path) -> Result<String, String> {
+        let bytes = match self {
+            Files::User(dir) => {
+                let path = dir.join(rel);
+                let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+                if meta.len() > MAX_FILE_BYTES {
+                    return Err(format!("larger than {} KiB", MAX_FILE_BYTES / 1024));
                 }
+                std::fs::read(&path)
+            }
+            Files::Project { dir, .. } => nofollow::read(dir, rel, MAX_FILE_BYTES),
+        }
+        .map_err(|e| e.to_string())?;
+        String::from_utf8(bytes).map_err(|_| "not valid UTF-8 text".into())
+    }
+}
+
+/// The project's command files, if it has any; a problem when they can't be used.
+fn project_files(workspace: &Path) -> Result<Option<Files>, String> {
+    let shown = workspace.join(PROJECT_COMMANDS_DIR);
+    let opened = nofollow::open_root(workspace)
+        .and_then(|root| nofollow::open_dir(&root, Path::new(PROJECT_COMMANDS_DIR)));
+    match opened {
+        Ok(dir) => Ok(Some(Files::Project { dir, shown })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", shown.display())),
+    }
+}
+
+fn read_files(files: &Files, found: &mut Commands) {
+    let mut list = Vec::new();
+    let mut add = |entries: Vec<(PathBuf, Kind)>, namespace: Option<&str>| {
+        let mut folders = Vec::new();
+        for (rel, kind) in entries {
+            match kind {
+                Kind::Symlink => found.problems.push(format!(
+                    "{}: symlinks are not allowed in project commands",
+                    files.path(&rel).display()
+                )),
+                Kind::Folder => folders.push(rel),
+                Kind::File => list.push((rel, namespace.map(str::to_owned))),
             }
         }
+        folders
+    };
+    for folder in add(files.entries(Path::new("")), None) {
+        // Folders are one level deep.
+        if let Some(ns) = folder.to_str().filter(|n| !n.starts_with('.')) {
+            add(files.entries(&folder), Some(ns));
+        }
+    }
+    list.sort();
+    for (rel, namespace) in list {
+        if rel.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let path = files.path(&rel);
         if found.commands.len() >= MAX_COMMANDS {
             found.problems.push(format!(
                 "more than {MAX_COMMANDS} commands in {}; the rest are skipped",
-                dir.display()
+                files.path(Path::new("")).display()
             ));
             return;
         }
-        match read_command(&path, namespace.as_deref(), source) {
+        let command = files
+            .read(&rel)
+            .and_then(|text| read_command(&path, &text, namespace.as_deref(), files.source()));
+        match command {
             Ok(command) => found.commands.push(command),
             Err(problem) => found
                 .problems
@@ -301,14 +398,9 @@ fn read_dir(dir: &Path, source: CommandSource, found: &mut Commands) {
     }
 }
 
-fn entries(dir: &Path) -> Vec<std::fs::DirEntry> {
-    std::fs::read_dir(dir)
-        .map(|rd| rd.filter_map(Result::ok).collect())
-        .unwrap_or_default()
-}
-
 fn read_command(
     path: &Path,
+    text: &str,
     namespace: Option<&str>,
     source: CommandSource,
 ) -> Result<CustomCommand, String> {
@@ -328,12 +420,7 @@ fn read_command(
     if !name.split(':').all(valid) {
         return Err("a command name may only use letters, digits, - and _".into());
     }
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(format!("larger than {} KiB", MAX_FILE_BYTES / 1024));
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let (front, body) = front_matter(&text);
+    let (front, body) = front_matter(text);
     let mut description = None;
     let mut argument_hint = None;
     for line in front.lines() {
@@ -503,6 +590,23 @@ mod tests {
         let found = load_commands(&root, None);
         assert!(found.get("leak").is_none());
         assert!(found.problems.iter().any(|p| p.contains("symlinks")));
+    }
+
+    /// A repository can come with `.agent-smith/commands` itself as a link to a folder of the user's.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_commands_folder_that_is_a_symlink_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        let notes = tmp.path().join("notes");
+        fs::create_dir_all(root.join(".agent-smith")).expect("mkdir");
+        fs::create_dir_all(&notes).expect("mkdir");
+        fs::write(notes.join("private.md"), "my diary\n").expect("write");
+        std::os::unix::fs::symlink(&notes, root.join(PROJECT_COMMANDS_DIR)).expect("symlink");
+
+        let found = load_commands(&root, None);
+        assert!(found.get("private").is_none());
+        assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
     }
 }
 

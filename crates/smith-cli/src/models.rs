@@ -305,7 +305,7 @@ async fn find_at(
 
 #[cfg(test)]
 mod tests {
-    use smith_tui::LoadedModel;
+    use smith_core::LoadedModel;
 
     use super::*;
 

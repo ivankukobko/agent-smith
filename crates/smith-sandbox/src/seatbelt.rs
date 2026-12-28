@@ -174,8 +174,20 @@ fn glob_regex(glob: &str) -> String {
                     class_start = false;
                 }
                 c => {
-                    re.push(c);
+                    // Either case, like everything else: the file system doesn't tell them apart.
                     class_start = false;
+                    if chars.get(i + 1) == Some(&'-')
+                        && let Some(&end) = chars.get(i + 2).filter(|e| **e != ']')
+                    {
+                        re.push_str(&format!("{c}-{end}"));
+                        push_other_case_range(&mut re, c, end);
+                        i += 3;
+                        continue;
+                    }
+                    re.push(c);
+                    if c.is_ascii_alphabetic() {
+                        re.push(swap_case(c));
+                    }
                 }
             }
             i += 1;
@@ -226,6 +238,24 @@ fn glob_regex(glob: &str) -> String {
     }
     re.push('$');
     re
+}
+
+fn swap_case(c: char) -> char {
+    if c.is_ascii_lowercase() {
+        c.to_ascii_uppercase()
+    } else {
+        c.to_ascii_lowercase()
+    }
+}
+
+/// The letters of the class range `from`-`to` in the other case. A range can reach past the letters (`0-z`).
+fn push_other_case_range(re: &mut String, from: char, to: char) {
+    for (first, last) in [('a', 'z'), ('A', 'Z')] {
+        let (low, high) = (from.max(first), to.min(last));
+        if low <= high {
+            re.push_str(&format!("{}-{}", swap_case(low), swap_case(high)));
+        }
+    }
 }
 
 fn push_ci_escaped(re: &mut String, c: char) {
@@ -287,6 +317,11 @@ mod tests {
         assert_eq!(
             filter("{a,b}[!0]").as_deref(),
             Some("(regex #\"^(.*/)?([aA]|[bB])[^0]$\")")
+        );
+        // Classes match either case too.
+        assert_eq!(
+            filter("[k0]ey[a-z][!M-P]").as_deref(),
+            Some("(regex #\"^(.*/)?[kK0][eE][yY][a-zA-Z][^M-Pm-p]$\")")
         );
         // Quotes are escaped rather than dropping the deny rule.
         assert_eq!(

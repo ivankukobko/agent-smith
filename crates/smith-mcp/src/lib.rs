@@ -397,6 +397,7 @@ fn is_loader_env(name: &str) -> bool {
         || matches!(
             upper.as_str(),
             "GCONV_PATH"
+                | "GLIBC_TUNABLES"
                 | "GETCONF_DIR"
                 | "HOSTALIASES"
                 | "LOCALDOMAIN"
@@ -598,33 +599,11 @@ impl PinStore {
     }
 
     fn save(&self, file: &PinFile) -> io::Result<()> {
-        use std::io::Write as _;
-        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self
-            .path
-            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
-        let write = (|| -> io::Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()
-        })();
-        if let Err(e) = write {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = fs::rename(&tmp, &self.path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+        smith_util::private::write_atomic(&self.path, &bytes)
     }
 }
 
@@ -666,6 +645,14 @@ mod tests {
             description: description.into(),
             input_schema: json!({"type": "object"}),
         }
+    }
+
+    #[test]
+    fn a_server_cannot_set_what_the_loader_and_libc_read() {
+        for name in ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "GLIBC_TUNABLES"] {
+            assert!(is_loader_env(name), "{name}");
+        }
+        assert!(!is_loader_env("GITHUB_TOKEN"));
     }
 
     #[test]

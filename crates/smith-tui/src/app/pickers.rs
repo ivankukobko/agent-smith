@@ -1,9 +1,10 @@
 //! Picker flows for models, saved sessions, rewind points, and prompt history search.
 
 use super::{App, Entry, PickerKind};
-use crate::picker::{Choice, Picker};
+use crate::picker::Picker;
 use crate::text::ago;
 use crate::toast::ToastKind;
+use smith_core::Choice;
 
 impl App {
     /// Opens reverse search over prompt history (`Ctrl+R`), starting in immediate filter mode.

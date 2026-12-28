@@ -35,7 +35,7 @@ pub(crate) fn run(
     for problem in &commands.problems {
         eprintln!("smith: skipped a custom command: {problem}");
     }
-    let prompt = commands.expand(&prompt).unwrap_or(prompt);
+    let prompt = commands.prompt_for(prompt).prompt;
     let goal = goal.map(|check| Goal {
         text: prompt.trim().to_owned(),
         check,

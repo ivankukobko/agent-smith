@@ -7,9 +7,10 @@ use smith_config::ApprovalMode;
 
 use crate::appearance::Appearance;
 use crate::complete::{self, Completion};
-use crate::picker::{Choice, Picked, Picker};
+use crate::picker::{Picked, Picker};
 use crate::toast::{self, Toast, ToastKind};
 use crate::viewer::{Viewer, ViewerAction};
+use smith_core::{Choice, Mode};
 
 mod commands;
 mod events;
@@ -22,73 +23,6 @@ mod tests;
 pub(crate) use commands::goal_state;
 use palette::PaletteAction;
 use pickers::rewind_choices;
-
-/// How the agent works: plan first (read-only, ends with a plan), or one of the approval modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Plan,
-    Approval(ApprovalMode),
-}
-
-impl Default for Mode {
-    fn default() -> Self {
-        Mode::Approval(ApprovalMode::Ask)
-    }
-}
-
-impl Mode {
-    /// Shift+Tab goes ask → auto-edit → auto → plan → ask. Read-only is left out (`/mode read-only`).
-    pub fn next(self) -> Self {
-        match self {
-            Mode::Approval(ApprovalMode::Ask) => Mode::Approval(ApprovalMode::AutoEdit),
-            Mode::Approval(ApprovalMode::AutoEdit) => Mode::Approval(ApprovalMode::Auto),
-            Mode::Approval(ApprovalMode::Auto) => Mode::Plan,
-            Mode::Plan | Mode::Approval(ApprovalMode::ReadOnly) => {
-                Mode::Approval(ApprovalMode::Ask)
-            }
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        if name == "plan" {
-            return Some(Mode::Plan);
-        }
-        ApprovalMode::ALL
-            .into_iter()
-            .find(|m| m.as_str() == name)
-            .map(Mode::Approval)
-    }
-
-    /// The approval mode the policy runs in: plan mode only reads.
-    pub fn approval(self) -> ApprovalMode {
-        match self {
-            Mode::Plan => ApprovalMode::ReadOnly,
-            Mode::Approval(m) => m,
-        }
-    }
-
-    /// What the mode lets the agent do, for the user.
-    pub fn describe(self) -> &'static str {
-        match self {
-            Mode::Plan => "reads and proposes a plan; changes nothing",
-            Mode::Approval(ApprovalMode::ReadOnly) => "only reads",
-            Mode::Approval(ApprovalMode::Ask) => "asks before each edit and command",
-            Mode::Approval(ApprovalMode::AutoEdit) => "edits without asking; asks before commands",
-            Mode::Approval(ApprovalMode::Auto) => {
-                "edits and runs sandboxed commands without asking"
-            }
-        }
-    }
-}
-
-impl std::fmt::Display for Mode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Mode::Plan => f.write_str("plan"),
-            Mode::Approval(m) => f.write_str(m.as_str()),
-        }
-    }
-}
 
 /// What the open picker is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

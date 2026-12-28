@@ -327,3 +327,22 @@ fn leaving_the_sandbox_is_offered_only_with_one_and_needs_a_reason() {
         "Run outside the sandbox `git init`"
     );
 }
+
+/// The rule names the path as given, also when it is a link to a folder that is allowed, and whether a denied
+/// path exists isn't told.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_denied_cwd_is_refused_by_its_own_name() {
+    let fx = fixture();
+    std::os::unix::fs::symlink("sub", fx.root.join("private")).expect("link");
+    let rules = PathRules {
+        read_deny: vec!["**/private".into(), "**/absent".into()],
+        ..PathRules::default()
+    };
+    let ws = Workspace::open(&fx.root, PathGuard::new(&rules, None).expect("guard")).expect("ws");
+    assert!(ws.command_dir(Some("sub")).is_ok());
+    for dir in ["private", "absent"] {
+        let err = ws.command_dir(Some(dir)).expect_err(dir).to_string();
+        assert!(err.contains("read_deny"), "{err}");
+    }
+}

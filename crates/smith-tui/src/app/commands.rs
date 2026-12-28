@@ -4,9 +4,10 @@ use smith_config::ApprovalMode;
 
 use super::{Action, App, Entry, HELP, Mode, PanelResize, PickerKind, WorktreeCommand};
 use crate::clipboard;
-use crate::picker::{Choice, Picker};
+use crate::picker::Picker;
 use crate::toast::ToastKind;
 use crate::viewer::Viewer;
+use smith_core::Choice;
 
 impl App {
     /// Dispatches a submitted `/` line.

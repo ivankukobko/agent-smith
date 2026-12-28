@@ -37,6 +37,7 @@ use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use smith_core::{ApprovalOutcome, Approver, Session, SessionInfo};
+pub use smith_core::{Choice, LoadedModel, Mode, Server, SessionHost};
 use smith_providers::{ContentBlock, Role};
 use tokio::sync::mpsc;
 
@@ -52,57 +53,18 @@ use terminal::{
 };
 use worker::{Job, Report};
 
-pub use app::{
-    App, Entry, Mode, PanelResize, Status, ToolState, TranscriptSearch, WorktreeCommand,
-};
+pub use app::{App, Entry, PanelResize, Status, ToolState, TranscriptSearch, WorktreeCommand};
 pub use appearance::Appearance;
 pub use approvals::{Approvals, approvals};
 pub use clipboard::Clipboard;
-pub use panel::{LoadedModel, Server};
-pub use picker::{Choice, Picked, Picker, SecretInput, Typed};
+pub use picker::{Picked, Picker, SecretInput, Typed};
 pub use toast::{Toast, ToastKind};
 pub use viewer::{LineKind, Viewer, ViewerAction};
 pub use worker::NewChat;
 
-/// What the TUI asks of the program hosting it, which knows the config: models to offer, and rebuilding the
-/// session for another model or mode.
-pub trait Host: Send + Sync {
-    /// The models to offer, labelled `provider/model`. May ask local servers what they have.
-    fn models(&self) -> BoxFuture<'static, Vec<Choice>>;
-    /// Points `session` at model `id` (`provider/model`) for the next prompts.
-    fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String>;
-    /// Makes `id` the default in the user config; returns what to tell the user.
-    fn save_default_model(&self, id: &str) -> Result<String, String>;
-    /// Puts `session` in `mode` for the next prompts.
-    fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String>;
-    /// The changes in `session`'s workspace, as a unified diff (`git diff`, untracked files listed).
-    fn diff(&self, session: &Session) -> Result<String, String>;
-    /// Saves the conversation so far; called after each prompt.
-    fn save_session(&self, session: &Session) -> Result<(), String> {
-        let _ = session;
-        Ok(())
-    }
-    /// This workspace's saved conversations, newest first.
-    fn saved_sessions(&self) -> Vec<SessionInfo> {
-        Vec::new()
-    }
-    /// Loads the saved conversation `id` into `session`; later saves go to it. Returns what to tell the user.
-    fn resume_session(&self, id: &str, session: &mut Session) -> Result<String, String> {
-        let _ = (id, session);
-        Err("saved conversations aren't available here".into())
-    }
-    /// Deletes the saved conversation `id` from this workspace. Only the saved file goes: a chat that is open on it
-    /// keeps its messages, and its next save writes the file again.
-    fn delete_session(&self, id: &str) -> Result<(), String> {
-        let _ = id;
-        Err("deleting conversations isn't available here".into())
-    }
-    /// Starts a new conversation: later saves go to a new file.
-    fn new_session(&self) {}
-    /// The id of the saved conversation this chat saves to; `None` when nothing is saved.
-    fn conversation(&self) -> Option<String> {
-        None
-    }
+/// What the TUI asks of the program hosting it, on top of what every front end does: other chats beside this one,
+/// git worktrees, and checks of the model's server.
+pub trait Host: SessionHost {
     /// A host for a new chat: the same settings, its own model, mode and saved conversation from here on.
     /// `None` leaves the new chat without one (no model switching, modes, diffs or saving).
     fn fork(&self) -> Option<Arc<dyn Host>> {
@@ -142,20 +104,6 @@ pub trait Host: Send + Sync {
     ) -> BoxFuture<'static, Result<(String, bool), String>> {
         let _ = command;
         Box::pin(async { Err("worktrees aren't available here".into()) })
-    }
-    /// Loads the current model again on its local server (LM Studio) with a `tokens` context, or the
-    /// configured one; returns the context it's loaded with and what to tell the user.
-    fn reload_model(
-        &self,
-        tokens: Option<u64>,
-    ) -> BoxFuture<'static, Result<(u64, String), String>> {
-        let _ = tokens;
-        Box::pin(async { Err("reloading the model isn't available here".into()) })
-    }
-    /// What the local server running the current model reports, for the side panel: `None` when the model
-    /// isn't on a server on this machine, an error when that server doesn't answer.
-    fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
-        Box::pin(async { None })
     }
     /// How long to wait between checks of the model's server while idle; `None` for no background checks.
     fn server_check_every(&self) -> Option<Duration> {
@@ -274,10 +222,7 @@ fn check_server(
 }
 
 /// What the footer says about a model's server: `None` when the model isn't on a local server.
-fn server_state(
-    model: &str,
-    server: Option<&Result<panel::Server, String>>,
-) -> Option<app::ServerState> {
+fn server_state(model: &str, server: Option<&Result<Server, String>>) -> Option<app::ServerState> {
     let up = server?.is_ok();
     let (provider, _) = model.split_once('/')?;
     Some(app::ServerState {

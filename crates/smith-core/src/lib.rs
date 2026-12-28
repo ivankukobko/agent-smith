@@ -17,6 +17,7 @@ mod breakdown_text;
 mod commands;
 mod compact;
 mod context;
+mod frontend;
 mod goal;
 mod hooks;
 mod prompt;
@@ -34,8 +35,12 @@ pub use breakdown::{ContextBreakdown, ContextItem, ContextPart, PartKind};
 pub use breakdown_text::{
     FREE, RESERVED, bar as context_bar, glyph as context_glyph, report as context_report,
 };
-pub use commands::{CommandSource, Commands, CustomCommand, PROJECT_COMMANDS_DIR, load_commands};
+pub use commands::{
+    CommandSource, Commands, CustomCommand, ExpandedPrompt, PROJECT_COMMANDS_DIR, load_commands,
+    split_command,
+};
 pub use compact::Compacted;
+pub use frontend::{Choice, LoadedModel, Mode, Server, SessionHost, blocking};
 pub use goal::{BLOCKED_MARK, DONE_MARK, Goal, GoalOutcome, GoalReport, GoalState, STALL_ROUNDS};
 pub use hooks::{Hooks, MAX_PROMPT_END_RETRIES};
 pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};

@@ -4,7 +4,7 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};
 use smith_config::ApprovalMode;
 
-use crate::app::Mode;
+use smith_core::Mode;
 
 /// Terminal color capabilities detected at startup (defaults to dark background with colors enabled).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

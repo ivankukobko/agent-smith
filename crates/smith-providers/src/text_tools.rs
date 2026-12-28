@@ -403,6 +403,7 @@ fn quote_bare_keys(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     let mut chars = text.chars().peekable();
     let (mut in_string, mut escaped, mut expect_key) = (false, false, false);
+    let mut in_object: Vec<bool> = Vec::new();
     while let Some(c) = chars.next() {
         if in_string {
             out.push(c);
@@ -420,8 +421,19 @@ fn quote_bare_keys(text: &str) -> String {
                 expect_key = false;
                 out.push(c);
             }
-            '{' | ',' => {
-                expect_key = true;
+            '{' | '[' => {
+                in_object.push(c == '{');
+                expect_key = c == '{';
+                out.push(c);
+            }
+            '}' | ']' => {
+                in_object.pop();
+                expect_key = false;
+                out.push(c);
+            }
+            // In a list, what follows a comma is a value (`true`), not a key.
+            ',' => {
+                expect_key = in_object.last().copied().unwrap_or(true);
                 out.push(c);
             }
             c if expect_key && (c.is_alphabetic() || c == '_') => {
@@ -543,6 +555,10 @@ mod tests {
         assert_eq!(
             quote_bare_keys(r#"{path: "a, b: c", n: 1, nested: {x_y: [true]}}"#),
             r#"{"path": "a, b: c", "n": 1, "nested": {"x_y": [true]}}"#
+        );
+        assert_eq!(
+            quote_bare_keys("{a: [true, false, {b: null, c: 1}], d: 2}"),
+            r#"{"a": [true, false, {"b": null, "c": 1}], "d": 2}"#
         );
         assert_eq!(
             quote_bare_keys(r#"{"already": "fine"}"#),

@@ -670,3 +670,20 @@ async fn a_new_read_or_a_whole_write_resets_the_line_numbers() {
         .expect_err("line 6 is blank now");
     assert!(err.to_string().contains("starts on lines 7, 11"), "{err}");
 }
+
+/// Text that ends with a line break ends on its own line: the next line wasn't touched, only moved.
+#[tokio::test]
+async fn the_line_after_an_edit_that_ends_with_a_line_break_is_still_found() {
+    let fx = Fx::new();
+    put(&fx.root, "a.txt", "one\nx\nx\n");
+    fx.read("a.txt").await;
+    fx.edit(json!({"path": "a.txt", "old_string": "one\n", "new_string": "one\ntwo\n", "line": 1}))
+        .await
+        .expect("line 1");
+    let out = fx
+        .edit(json!({"path": "a.txt", "old_string": "x", "new_string": "y", "line": 2}))
+        .await
+        .expect("line 2 as read");
+    assert!(out.contains("is line 3 now"), "{out}");
+    assert_eq!(fx.text("a.txt"), "one\ntwo\ny\nx\n");
+}

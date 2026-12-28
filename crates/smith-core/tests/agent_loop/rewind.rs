@@ -132,3 +132,29 @@ async fn the_to_do_list_follows_the_conversation() {
     s.rewind(1, true, false).expect("rewind");
     assert_eq!(smith_core::todo_progress(&s.todos()), "1/2 done");
 }
+
+/// What `/context` and the gauges show is about this conversation, not the one before it.
+#[tokio::test]
+async fn a_new_or_rewound_conversation_has_no_measured_size() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new(["1", "2", "3"].map(Step::text)));
+    let mut s = session_with(
+        &fx,
+        provider,
+        Limits::default(),
+        vec![],
+        Arc::new(DenyApprovals),
+        None,
+    );
+    run(&mut s, "a").await;
+    assert_eq!(s.context_tokens(), 10);
+    s.rewind(0, true, false).expect("rewind");
+    assert_eq!(s.context_tokens(), 0, "rewound");
+    run(&mut s, "b").await;
+    let messages = s.messages().to_vec();
+    s.clear();
+    assert_eq!(s.context_tokens(), 0, "cleared");
+    run(&mut s, "c").await;
+    s.restore(messages, Vec::new());
+    assert_eq!(s.context_tokens(), 0, "restored");
+}

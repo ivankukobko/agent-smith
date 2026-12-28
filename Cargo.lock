@@ -3455,11 +3455,9 @@ dependencies = [
 name = "smith-core"
 version = "0.14.0"
 dependencies = [
- "cap-std",
  "dunce",
  "futures-util",
  "globset",
- "libc",
  "serde",
  "serde_json",
  "smith-config",
@@ -3609,7 +3607,10 @@ dependencies = [
 name = "smith-util"
 version = "0.14.0"
 dependencies = [
+ "cap-std",
+ "libc",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

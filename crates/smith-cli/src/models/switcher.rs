@@ -1,13 +1,14 @@
-//! TUI [`Host`] implementation for switching models, sessions, and worktrees.
+//! [`SessionHost`] and [`smith_tui::Host`] implementation: switching models, sessions, and worktrees.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use smith_config::Config;
+use smith_core::{Choice, Mode, Server, SessionHost};
 use smith_core::{Session, SessionConfig, SessionInfo, SessionStore, resolve_folder};
-use smith_tui::{Choice, Mode, Server};
+use smith_util::lock;
 
 use super::{Found, context_probe, find, reload_model, save_default, server_status};
 
@@ -44,10 +45,6 @@ sandbox): leave the changes uncommitted, and the user commits them.";
 /// A new conversation's id and start time.
 pub(crate) fn new_conversation() -> (String, u64) {
     (SessionStore::new_id(), smith_core::unix_now())
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Switcher {
@@ -88,7 +85,7 @@ impl Switcher {
     }
 }
 
-impl smith_tui::Host for Switcher {
+impl SessionHost for Switcher {
     fn models(&self) -> BoxFuture<'static, Vec<Choice>> {
         let config = lock(&self.config).clone();
         let found = self.found.clone();
@@ -210,21 +207,18 @@ impl smith_tui::Host for Switcher {
             );
         };
         let saved = store.load(id).map_err(|e| e.to_string())?;
-        session.restore(saved.messages, saved.marks);
-        *lock(&self.conversation) = (saved.id, saved.created);
         let model = lock(&self.model).clone();
-        // What was sent fits the model it was made for.
-        if saved.model == model {
-            session.restore_view(saved.view);
-        }
         let used = if saved.model == model {
             String::new()
         } else {
             format!(" (saved with {}; continuing with {model})", saved.model)
         };
+        *lock(&self.conversation) = (saved.id.clone(), saved.created);
+        let title = saved.title.clone();
+        session.resume(saved, &model);
         Ok(format!(
             "resumed \"{}\"{used}; the files are as they are now, not as they were then",
-            saved.title
+            title
         ))
     }
 
@@ -238,6 +232,31 @@ impl smith_tui::Host for Switcher {
             .map(|_| lock(&self.conversation).0.clone())
     }
 
+    fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
+        let config = lock(&self.config).clone();
+        let id = lock(&self.model).clone();
+        Box::pin(async move { server_status(&config, &id).await })
+    }
+
+    fn reload_model(
+        &self,
+        tokens: Option<u64>,
+    ) -> BoxFuture<'static, Result<(u64, String), String>> {
+        let config = lock(&self.config).clone();
+        let id = lock(&self.model).clone();
+        Box::pin(async move { reload_model(&config, &id, tokens).await })
+    }
+
+    fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {
+        *lock(&self.mode) = mode;
+        let model = lock(&self.model).clone();
+        let prompt = self.prompt(session, &model);
+        session.set_approval(mode.approval(), prompt);
+        Ok(())
+    }
+}
+
+impl smith_tui::Host for Switcher {
     fn fork(&self) -> Option<Arc<dyn smith_tui::Host>> {
         Some(Arc::new(self.copy()))
     }
@@ -356,29 +375,6 @@ impl smith_tui::Host for Switcher {
         let secs = lock(&self.config).server.check_every;
         (secs > 0).then(|| Duration::from_secs(secs))
     }
-
-    fn server(&self) -> BoxFuture<'static, Option<Result<Server, String>>> {
-        let config = lock(&self.config).clone();
-        let id = lock(&self.model).clone();
-        Box::pin(async move { server_status(&config, &id).await })
-    }
-
-    fn reload_model(
-        &self,
-        tokens: Option<u64>,
-    ) -> BoxFuture<'static, Result<(u64, String), String>> {
-        let config = lock(&self.config).clone();
-        let id = lock(&self.model).clone();
-        Box::pin(async move { reload_model(&config, &id, tokens).await })
-    }
-
-    fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {
-        *lock(&self.mode) = mode;
-        let model = lock(&self.model).clone();
-        let prompt = self.prompt(session, &model);
-        session.set_approval(mode.approval(), prompt);
-        Ok(())
-    }
 }
 
 /// What the chat a new one is opened from has: its configuration (providers found on the way included), the
@@ -443,7 +439,7 @@ fn open_worktree_chat(
     )];
     if !foreign
         && *lock(&host.model) != model
-        && let Err(e) = smith_tui::Host::switch_model(&host, model, &mut session)
+        && let Err(e) = host.switch_model(model, &mut session)
     {
         told.push(format!("still on {}: {e}", lock(&host.model)));
     }

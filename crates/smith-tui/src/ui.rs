@@ -1207,7 +1207,7 @@ mod tests {
 
         let mut app = App::new(crate::app::Status {
             model: "fake/m".into(),
-            mode: crate::app::Mode::Approval(smith_config::ApprovalMode::Auto),
+            mode: crate::Mode::Approval(smith_config::ApprovalMode::Auto),
             root: "/repo".into(),
             ..crate::app::Status::default()
         });
@@ -1261,7 +1261,7 @@ mod tests {
         use ratatui::style::Color;
         let mut app = App::new(crate::app::Status {
             model: "fake/m".into(),
-            mode: crate::app::Mode::Plan,
+            mode: crate::Mode::Plan,
             root: "/repo".into(),
             ..crate::app::Status::default()
         });
@@ -1302,7 +1302,7 @@ mod tests {
 
     #[test]
     fn picker_renders_filter_bar_and_empty_state() {
-        use crate::picker::Choice;
+        use crate::Choice;
         let mut picker = Picker::new(
             "Model",
             "Pick one.",

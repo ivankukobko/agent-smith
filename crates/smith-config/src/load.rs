@@ -14,6 +14,8 @@ use crate::trust::{TRUST_FILE, TrustStore};
 pub const PROJECT_DIR: &str = ".agent-smith";
 /// Config file name in every layer.
 pub const CONFIG_FILE: &str = "config.toml";
+/// A larger project config is refused.
+const MAX_PROJECT_FILE: u64 = 1024 * 1024;
 
 /// Environment variables read as the `env` layer.
 pub const ENV_MODEL: &str = "AGENT_SMITH_MODEL";
@@ -172,9 +174,25 @@ struct FileLayer {
     table: Table,
 }
 
+/// The content of the project's config under `root`. It comes with the repository, so a symlink on the way to it
+/// isn't followed (an error would quote a line of the file it points to), and it can't be a FIFO or huge.
+pub fn read_project_file(root: &Path) -> std::io::Result<String> {
+    let dir = smith_util::nofollow::open_root(root)?;
+    let rel = Path::new(PROJECT_DIR).join(CONFIG_FILE);
+    let bytes = smith_util::nofollow::read(&dir, &rel, MAX_PROJECT_FILE)?;
+    String::from_utf8(bytes).map_err(std::io::Error::other)
+}
+
 /// Reads and syntax-checks one file. `Ok(None)` if absent.
 fn read_layer(path: &Path) -> Result<Option<FileLayer>, ConfigError> {
-    let text = match fs::read_to_string(path) {
+    parse_layer(path, fs::read_to_string(path))
+}
+
+fn parse_layer(
+    path: &Path,
+    text: std::io::Result<String>,
+) -> Result<Option<FileLayer>, ConfigError> {
+    let text = match text {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
@@ -341,7 +359,7 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
             // Turning subagents off only narrows what the agent does.
             "subagents" if !project.subagents => config.subagents = false,
             // Fewer sessions the agent may start is narrower; more is the user's to allow.
-            "max_child_sessions" if project.max_child_sessions < config.max_child_sessions => {
+            "max_child_sessions" if project.max_child_sessions <= config.max_child_sessions => {
                 config.max_child_sessions = project.max_child_sessions;
             }
             other => ignored.push(other.to_owned()),
@@ -546,7 +564,7 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
     let mut project_info = None;
     let mut untrusted = None;
     if let Some((root, file)) = find_project(&opts.cwd)
-        && let Some(layer) = read_layer(&file)?
+        && let Some(layer) = parse_layer(&file, read_project_file(&root))?
     {
         let sha256 = smith_util::sha256_hex(layer.text.as_bytes());
         let trusted = match &opts.user_dir {
@@ -997,5 +1015,30 @@ mod tests {
                 "expected {expected} in {ignored:?}"
             );
         }
+    }
+
+    /// The repository chooses where its config points: an error would quote the file's line.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_config_that_is_a_symlink_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(PROJECT_DIR)).expect("mkdir");
+        fs::write(tmp.path().join("netrc"), "machine x password hunter2\n").expect("write");
+        std::os::unix::fs::symlink(
+            tmp.path().join("netrc"),
+            repo.join(PROJECT_DIR).join(CONFIG_FILE),
+        )
+        .expect("link");
+        let err = load(&LoadOptions {
+            cwd: repo,
+            system_file: None,
+            user_dir: None,
+            env: BTreeMap::new(),
+            cli: CliOverrides::default(),
+        })
+        .expect_err("refused")
+        .to_string();
+        assert!(err.contains("symlink") && !err.contains("hunter2"), "{err}");
     }
 }

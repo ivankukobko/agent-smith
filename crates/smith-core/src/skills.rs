@@ -5,16 +5,16 @@
 //! folder's) and `description` (required: it's how the model knows when to use the skill). The model sees the
 //! list in the `skill` tool's description and loads a skill's instructions, or one of its other files, with it.
 
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use cap_std::fs::Dir;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use smith_policy::{Action, ToolKind};
 use smith_providers::ToolDef;
 use smith_tools::{Activity, CallSummary, Tool, ToolError, ToolResult, Workspace};
+use smith_util::nofollow;
 
 pub const SKILL_TOOL: &str = "skill";
 /// The project's skills, under the workspace root.
@@ -223,80 +223,9 @@ fn read_in_skill(dir: &Path, workspace: Option<&Path>, rel: &Path) -> io::Result
         }
         None => (dunce::canonicalize(dir)?, rel.to_path_buf()),
     };
-    let root = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
-    let file = open_nofollow(&root, &path)?;
-    let meta = file.metadata()?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(io::Error::other(format!(
-            "larger than {} KiB",
-            MAX_FILE_BYTES / 1024
-        )));
-    }
-    let mut text = String::new();
-    io::Read::take(&file, MAX_FILE_BYTES).read_to_string(&mut text)?;
-    Ok(text)
-}
-
-/// Opens the regular file `rel` under `root`, refusing a symlink in any part of it.
-fn open_nofollow(root: &Dir, rel: &Path) -> io::Result<cap_std::fs::File> {
-    let not_plain = |what: &str| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{what} (symlinks are not followed in skills)"),
-        )
-    };
-    let mut parts = Vec::new();
-    for part in rel.components() {
-        match part {
-            Component::Normal(part) => parts.push(part),
-            Component::CurDir => {}
-            _ => return Err(not_plain("not a plain relative path")),
-        }
-    }
-    let Some((name, dirs)) = parts.split_last() else {
-        return Err(not_plain("no file name"));
-    };
-    let mut dir = root.try_clone()?;
-    for part in dirs {
-        let seen = dir.symlink_metadata(part)?;
-        if !seen.is_dir() {
-            return Err(not_plain("a part of the path is not a folder"));
-        }
-        let next = dir.open_dir(part)?;
-        same_file(&seen, &next.dir_metadata()?)?;
-        dir = next;
-    }
-    let seen = dir.symlink_metadata(name)?;
-    if !seen.is_file() {
-        return Err(not_plain("not a regular file"));
-    }
-    let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true);
-    // A file swapped for a FIFO after the check would block the open forever.
-    #[cfg(unix)]
-    cap_std::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = dir.open_with(name, &options)?;
-    same_file(&seen, &file.metadata()?)?;
-    Ok(file)
-}
-
-/// Whether what was opened is what was checked before: a symlink swapped in between (which the open would
-/// follow) is a different file. Without a sandbox (Windows) a command can read any file itself, so there is
-/// nothing for this to protect.
-fn same_file(seen: &cap_std::fs::Metadata, opened: &cap_std::fs::Metadata) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use cap_std::fs::MetadataExt;
-        if (seen.dev(), seen.ino()) != (opened.dev(), opened.ino()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the file changed while it was being opened",
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (seen, opened);
-    Ok(())
+    let root = nofollow::open_root(&root)?;
+    let bytes = nofollow::read(&root, &path, MAX_FILE_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| io::Error::other("not valid UTF-8 text"))
 }
 
 /// The skill's files other than SKILL.md, relative to its folder (two levels deep, at most 50).

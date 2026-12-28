@@ -8,6 +8,8 @@ use smith_core::{
 use tokio::sync::mpsc;
 
 use crate::mentions::{attach_mentions, listed_paths};
+use smith_core::blocking;
+
 use crate::{Choice, Entry, Host, Mode, WorktreeCommand, shell, transcript};
 
 /// Work for the task that owns the session.
@@ -156,7 +158,7 @@ pub(crate) async fn worker(
     // Saving is reported once, not after every prompt.
     let mut save_failed = false;
     let mut shells = 0u32;
-    let _ = out.send(Report::Commands(session.custom_commands()));
+    let _ = out.send(Report::Commands(blocking(|| session.custom_commands())));
     while let Some(job) = jobs.recv().await {
         let prompt = matches!(
             job,
@@ -208,7 +210,7 @@ pub(crate) async fn worker(
             }
             Job::Commands => {}
             Job::Undo => {
-                let _ = out.send(undo(&session));
+                let _ = out.send(blocking(|| undo(&session)));
             }
             Job::Clear => {
                 session.clear();
@@ -243,7 +245,7 @@ pub(crate) async fn worker(
             Job::Sessions => {
                 let list = models
                     .as_ref()
-                    .map(|h| h.saved_sessions())
+                    .map(|h| blocking(|| h.saved_sessions()))
                     .unwrap_or_default();
                 let _ = out.send(Report::Sessions(list));
             }
@@ -282,7 +284,7 @@ pub(crate) async fn worker(
         // What fills the context window follows the conversation too, for the side panel.
         let _ = out.send(Report::Breakdown(Box::new(session.context_breakdown())));
         // Custom commands are read again after every job, so new and changed files show up.
-        let _ = out.send(Report::Commands(session.custom_commands()));
+        let _ = out.send(Report::Commands(blocking(|| session.custom_commands())));
         if !prompt {
             let _ = out.send(Report::JobDone);
         }
@@ -300,7 +302,7 @@ fn save_session_once(
     out: &mpsc::UnboundedSender<Report>,
 ) {
     if let Some(host) = models
-        && let Err(e) = host.save_session(session)
+        && let Err(e) = blocking(|| host.save_session(session))
         && !*save_failed
     {
         *save_failed = true;
@@ -326,7 +328,7 @@ async fn handle_set_mode_and_send(
 ) {
     let result = match models {
         None => Err("changing modes isn't available here".to_owned()),
-        Some(host) => host.set_mode(mode, session),
+        Some(host) => blocking(|| host.set_mode(mode, session)),
     };
     match result {
         Ok(()) => {
@@ -482,10 +484,10 @@ fn handle_rewind(
     files: bool,
     out: &mpsc::UnboundedSender<Report>,
 ) {
-    let report = match session.rewind(index, conversation, files) {
+    let report = match blocking(|| session.rewind(index, conversation, files)) {
         Ok(rewound) => {
             if let Some(host) = models
-                && let Err(e) = host.save_session(session)
+                && let Err(e) = blocking(|| host.save_session(session))
             {
                 let _ = out.send(Report::Failed(format!(
                     "couldn't save the conversation: {e}"
@@ -509,7 +511,7 @@ fn handle_delete_session(
         Some(host) if host.conversation().as_deref() == Some(id) => Report::Failed(format!(
             "{id} is this chat's conversation; start a new one with /new, then delete it"
         )),
-        Some(host) => match host.delete_session(id) {
+        Some(host) => match blocking(|| host.delete_session(id)) {
             Ok(()) => Report::Note(format!("deleted conversation {id}")),
             Err(e) => Report::Failed(format!("can't delete {id}: {e}")),
         },
@@ -518,7 +520,7 @@ fn handle_delete_session(
     // Show the list again without the deleted conversation.
     let list = models
         .as_ref()
-        .map(|h| h.saved_sessions())
+        .map(|h| blocking(|| h.saved_sessions()))
         .unwrap_or_default();
     let _ = out.send(Report::Sessions(list));
 }
@@ -531,7 +533,7 @@ fn handle_resume(
 ) {
     let report = match models {
         None => Report::Failed("saved conversations aren't available here".into()),
-        Some(host) => match host.resume_session(id, session) {
+        Some(host) => match blocking(|| host.resume_session(id, session)) {
             Ok(note) => Report::Resumed(transcript(session), note),
             Err(e) => Report::Failed(format!("can't resume {id}: {e}")),
         },
@@ -569,7 +571,7 @@ fn handle_diff(
 ) {
     let report = match models {
         None => Report::Failed("diffs aren't available here".into()),
-        Some(host) => match host.diff(session) {
+        Some(host) => match blocking(|| host.diff(session)) {
             Ok(diff) if diff.trim().is_empty() => {
                 Report::Note("no changes in the workspace".into())
             }
@@ -589,7 +591,7 @@ fn handle_set_mode(
 ) {
     let result = match models {
         None => Err("changing modes isn't available here".to_owned()),
-        Some(host) => host.set_mode(mode, session),
+        Some(host) => blocking(|| host.set_mode(mode, session)),
     };
     match result {
         Ok(()) => {
@@ -611,30 +613,23 @@ async fn run_prompt_job(
     out: &mpsc::UnboundedSender<Report>,
 ) {
     // A custom command: its template, filled in; rewinding brings back what was typed.
-    let commands = session.custom_commands();
-    let (prompt, typed) = match commands.expand(&prompt) {
-        Some(expanded) => {
-            if let Some(command) = prompt
-                .trim_start()
-                .strip_prefix('/')
-                .and_then(|r| r.split_whitespace().next())
-                .and_then(|name| commands.get(name))
-                .filter(|c| c.source != smith_core::CommandSource::Builtin)
-            {
-                let _ = out.send(Report::Note(format!(
-                    "/{}: the prompt from {}",
-                    command.name,
-                    command.path.display()
-                )));
-            }
-            (expanded, Some(prompt))
-        }
-        None => (prompt, None),
-    };
+    let commands = blocking(|| session.custom_commands());
+    let smith_core::ExpandedPrompt {
+        prompt,
+        command,
+        typed,
+    } = commands.prompt_for(prompt);
+    if let Some(command) = command.filter(|c| c.source != smith_core::CommandSource::Builtin) {
+        let _ = out.send(Report::Note(format!(
+            "/{}: the prompt from {}",
+            command.name,
+            command.path.display()
+        )));
+    }
     // Expand `@mentions` only from what the user actually typed, never from an untrusted custom
     // command template.
     let mentions_source = typed.as_deref().unwrap_or(&prompt);
-    let (sent, attached, images) = attach_mentions(session, &prompt, mentions_source);
+    let (sent, attached, images) = blocking(|| attach_mentions(session, &prompt, mentions_source));
     if let Some(typed) = &typed {
         session.label_next_prompt(typed);
     } else if !attached.is_empty() {
@@ -668,7 +663,7 @@ fn switch_model(
             "switching models isn't available here".into(),
         )];
     };
-    if let Err(e) = host.switch_model(id, session) {
+    if let Err(e) = blocking(|| host.switch_model(id, session)) {
         return vec![Report::Failed(format!("can't switch to {id}: {e}"))];
     }
     let config = session.config();
@@ -679,7 +674,7 @@ fn switch_model(
     )];
     let mut note = format!("now using {id}");
     if save {
-        match host.save_default_model(id) {
+        match blocking(|| host.save_default_model(id)) {
             Ok(saved) => note = format!("{note}; {saved}"),
             Err(e) => reports.push(Report::Failed(format!("not saved as the default: {e}"))),
         }

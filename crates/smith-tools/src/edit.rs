@@ -230,9 +230,10 @@ fn edit_file(ws: &Workspace, args: EditArgs) -> ToolResult {
         .iter()
         .map(|&start| {
             let first = current[..start].matches('\n').count() + 1;
+            // A trailing newline ends the replaced text on its line rather than starting the next one.
             crate::LineMove {
                 first,
-                last: first + edit.old_breaks,
+                last: first + edit.old_breaks - usize::from(edit.old_ends_line),
                 delta,
             }
         })
@@ -277,6 +278,8 @@ struct Replaced {
     /// Line breaks in the replaced text and in what replaced it.
     old_breaks: usize,
     new_breaks: usize,
+    /// Whether the replaced text ends with a line break.
+    old_ends_line: bool,
     /// The line the model asked for and where that line is now, when earlier edits had moved it.
     moved_line: Option<(usize, usize)>,
 }
@@ -419,6 +422,7 @@ fn applied(
         reindented,
         old_breaks: old.matches('\n').count(),
         new_breaks: new.matches('\n').count(),
+        old_ends_line: old.ends_with('\n'),
         moved_line: None,
     }
 }

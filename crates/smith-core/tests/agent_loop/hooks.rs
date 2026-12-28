@@ -125,3 +125,122 @@ async fn hooks_run_around_edits_commands_and_the_prompt_end() {
         |e| matches!(e, AgentEvent::ToolCall { title, .. } if title == "after_edit hook: echo formatted>> 'notes.txt'" || title == "after_edit hook: echo formatted>> \"notes.txt\"")
     ));
 }
+
+/// A stand-in for `shell` that says which commands it was asked to run.
+#[derive(Debug)]
+struct Recorder(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl smith_tools::Tool for Recorder {
+    fn name(&self) -> &str {
+        "shell"
+    }
+    fn description(&self) -> &str {
+        "runs a command"
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn kind(&self) -> smith_policy::ToolKind {
+        smith_policy::ToolKind::Execute
+    }
+    fn action(
+        &self,
+        _: &smith_tools::Workspace,
+        _: &serde_json::Value,
+    ) -> Result<smith_policy::Action, smith_tools::ToolError> {
+        Ok(smith_policy::Action::new(smith_policy::ToolKind::Execute)
+            .running(vec!["recorded".into()]))
+    }
+    fn call(
+        &self,
+        _: Arc<smith_tools::Workspace>,
+        input: serde_json::Value,
+    ) -> futures_util::future::BoxFuture<'static, smith_tools::ToolResult> {
+        let command = input["command"].as_str().unwrap_or_default().to_owned();
+        self.0.lock().expect("lock").push(command);
+        Box::pin(async { Ok("[exit code 0]".to_owned()) })
+    }
+}
+
+/// Cancelling while a `before_command` hook starts must not let the command it guards through.
+#[tokio::test]
+async fn a_cancelled_before_command_hook_blocks_the_command() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("c1", "shell", json!({"command": "guarded"})),
+        Step::text("done"),
+    ]));
+    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = session_with(
+        &fx,
+        provider,
+        Limits::default(),
+        vec![Arc::new(Recorder(ran.clone()))],
+        Arc::new(ApproveAll),
+        None,
+    )
+    .with_hooks(
+        smith_core::Hooks::new(&[hook(smith_config::HookEvent::BeforeCommand, "check", &[])])
+            .expect("hooks"),
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let token = cancel.clone();
+    let mut on_event = move |event: AgentEvent| {
+        if matches!(&event, AgentEvent::ToolCall { title, .. } if title.starts_with("before_command hook"))
+        {
+            token.cancel();
+        }
+    };
+    let report = s.run("go", &mut on_event, &cancel).await.expect("run");
+    assert_eq!(report.stop, smith_core::StopReason::Cancelled);
+    assert!(
+        !ran.lock().expect("lock").iter().any(|c| c == "guarded"),
+        "{report:?}"
+    );
+}
+
+/// Cancelled while an `after_edit` hook runs: the model's next call isn't even announced.
+#[tokio::test]
+async fn cancelling_an_after_edit_hook_stops_the_turn() {
+    let fx = fixture(ApprovalMode::AutoEdit);
+    let provider = Arc::new(ScriptedProvider::new([Step::tools(&[
+        ("w1", "write_file", json!({"path": "a.txt", "content": "a"})),
+        ("w2", "write_file", json!({"path": "b.txt", "content": "b"})),
+    ])]));
+    let mut s = session_with(
+        &fx,
+        provider,
+        Limits::default(),
+        vec![
+            Arc::new(smith_tools::WriteFile),
+            Arc::new(Recorder(Arc::default())),
+        ],
+        Arc::new(ApproveAll),
+        None,
+    )
+    .with_hooks(
+        smith_core::Hooks::new(&[hook(smith_config::HookEvent::AfterEdit, "fmt", &[])])
+            .expect("hooks"),
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let token = cancel.clone();
+    let mut calls = Vec::new();
+    let report = s
+        .run(
+            "go",
+            &mut |event| {
+                if let AgentEvent::ToolCall { title, .. } = event {
+                    if title.starts_with("after_edit hook") {
+                        token.cancel();
+                    }
+                    calls.push(title);
+                }
+            },
+            &cancel,
+        )
+        .await
+        .expect("run");
+    assert_eq!(report.stop, smith_core::StopReason::Cancelled);
+    assert_eq!(calls.len(), 2, "the edit and its hook: {calls:?}");
+    assert!(!fx.ws.root().join("b.txt").exists());
+}

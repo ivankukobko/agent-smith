@@ -208,7 +208,10 @@ pub(crate) fn pack(
                             let entry = match (offset, limit) {
                                 (None, None) => path,
                                 (Some(o), Some(l)) => {
-                                    format!("{path} (lines {o}–{})", o + l.saturating_sub(1))
+                                    format!(
+                                        "{path} (lines {o}–{})",
+                                        o.saturating_add(l.saturating_sub(1))
+                                    )
                                 }
                                 (Some(o), None) => format!("{path} (from line {o})"),
                                 (None, Some(l)) => format!("{path} (lines 1–{l})"),
@@ -474,5 +477,14 @@ mod tests {
             cut,
             "[…the start of the conversation is left out…]\nthree\n"
         );
+    }
+
+    #[test]
+    fn a_huge_range_from_the_model_is_packed() {
+        use serde_json::json;
+        let input = json!({"path": "a.txt", "offset": u64::MAX, "limit": u64::MAX});
+        let earlier = [call("1", "read_file", input), result("1", "", false)];
+        let notes = pack(&earlier, None, 10_000);
+        assert!(notes.contains("a.txt"), "{notes}");
     }
 }

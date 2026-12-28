@@ -45,6 +45,9 @@ const MAX_SMALL: usize = 8 << 20;
 /// Largest binary unpacked.
 #[cfg(not(windows))]
 const MAX_BINARY: u64 = 512 << 20;
+/// What a release archive may hold besides the binary (README, license, tar headers).
+#[cfg(not(windows))]
+const MAX_BESIDES: u64 = 16 << 20;
 
 /// What `smith update` was asked.
 #[derive(Debug, Default)]
@@ -449,12 +452,42 @@ async fn signed_sums(
 /// Unpacks the binary from a release archive into `dir`; returns its path.
 #[cfg(not(windows))]
 fn unpack(archive: &[u8], dir: &Path) -> Result<PathBuf> {
-    use std::io::Read;
+    unpack_within(archive, dir, MAX_BINARY)
+}
+
+/// Collects at most `left` more bytes; one more is an error, so a small archive can't unpack to fill the memory.
+#[cfg(not(windows))]
+struct Capped {
+    bytes: Vec<u8>,
+    left: u64,
+}
+
+#[cfg(not(windows))]
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.left = self
+            .left
+            .checked_sub(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::other("it unpacks to more than a release holds"))?;
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`unpack`] for a binary of at most `max` bytes.
+#[cfg(not(windows))]
+fn unpack_within(archive: &[u8], dir: &Path, max: u64) -> Result<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut tar_bytes = Vec::new();
-    lzma_rs::xz_decompress(&mut std::io::BufReader::new(archive), &mut tar_bytes)
+    let mut unpacked = Capped {
+        bytes: Vec::new(),
+        left: max.saturating_add(MAX_BESIDES),
+    };
+    lzma_rs::xz_decompress(&mut std::io::BufReader::new(archive), &mut unpacked)
         .map_err(|e| anyhow!("can't unpack the archive: {e:?}"))?;
-    let mut tar = tar::Archive::new(&tar_bytes[..]);
+    let mut tar = tar::Archive::new(&unpacked.bytes[..]);
     for entry in tar.entries()? {
         let mut entry = entry?;
         let is_smith = entry.header().entry_type().is_file()
@@ -462,13 +495,20 @@ fn unpack(archive: &[u8], dir: &Path) -> Result<PathBuf> {
         if !is_smith {
             continue;
         }
+        if entry.size() > max {
+            bail!(
+                "the archive's {} is larger than {} MiB",
+                exe_name(),
+                max >> 20
+            );
+        }
         let out = dir.join(format!("{}.new", exe_name()));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o755)
             .open(&out)?;
-        std::io::copy(&mut (&mut entry).take(MAX_BINARY), &mut file)?;
+        std::io::copy(&mut entry, &mut file)?;
         file.sync_all()?;
         return Ok(out);
     }
@@ -993,6 +1033,24 @@ mod tests {
         let mut xz = Vec::new();
         lzma_rs::xz_compress(&mut &tar[..], &mut xz).expect("xz");
         xz
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_that_unpacks_to_too_much_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = release_archive("#!/bin/sh\n");
+        let err = unpack_within(&archive, dir.path(), 5).expect_err("a bigger binary");
+        assert!(err.to_string().contains("larger than"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("ls").count(),
+            0,
+            "nothing cut short is left"
+        );
+        // Zeros compress to nearly nothing.
+        let bomb = release_archive(&"\0".repeat(MAX_BESIDES as usize + 4096));
+        let err = unpack_within(&bomb, dir.path(), 5).expect_err("too much in all");
+        assert!(err.to_string().contains("unpack"), "{err}");
     }
 
     #[cfg(unix)]

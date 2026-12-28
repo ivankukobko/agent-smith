@@ -10,6 +10,7 @@ impl Session {
     pub fn clear(&mut self) {
         self.messages.clear();
         self.view = None;
+        self.last_context_tokens = 0;
         self.marks.clear();
     }
 
@@ -95,6 +96,8 @@ impl Session {
         }
         if conversation {
             self.roll_back((mark.messages, mark.blocks));
+            // Measured with the prompts that are gone; the next answer says anew.
+            self.last_context_tokens = 0;
             // Changes made by the prompts dropped here came after the prompt before them: rewinding to that one
             // later still puts them back.
             let dropped: Vec<String> = self
@@ -116,8 +119,18 @@ impl Session {
         let len = messages.len();
         self.messages = messages;
         self.view = None;
+        self.last_context_tokens = 0;
         // Marks past the conversation (a file edited by hand) can't be gone back to.
         self.marks = marks.into_iter().filter(|m| m.messages <= len).collect();
+    }
+
+    /// Continues the saved conversation `saved` on `model`, the one this session uses.
+    pub fn resume(&mut self, saved: crate::SavedSession, model: &str) {
+        self.restore(saved.messages, saved.marks);
+        // What was sent fits the model it was made for.
+        if saved.model == model {
+            self.restore_view(saved.view);
+        }
     }
 
     /// Sends `view` in place of the start of the restored conversation, as was sent when it was saved, so a server

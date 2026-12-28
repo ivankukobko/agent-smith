@@ -14,10 +14,11 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use smith_util::lock;
 
 /// The protocol revision requested; the server may answer with another one it supports.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -103,12 +104,9 @@ pub struct Client {
     transport: Box<dyn Transport>,
     /// `serverInfo.name` and `.version` from `initialize`.
     pub server_info: String,
-    /// The server's `instructions`, if any.
-    pub instructions: Option<String>,
-}
-
-pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
+    /// How many sessions the server ended. Held while a new one is started, so of the calls that find theirs ended
+    /// at the same time only the first starts another.
+    expired: Mutex<u64>,
 }
 
 impl Client {
@@ -125,7 +123,7 @@ impl Client {
         let mut client = Self {
             transport,
             server_info: String::new(),
-            instructions: None,
+            expired: Mutex::new(0),
         };
         let init = client.handshake(timeout)?;
         let info = &init["serverInfo"];
@@ -136,7 +134,6 @@ impl Client {
         )
         .trim()
         .to_owned();
-        client.instructions = init["instructions"].as_str().map(str::to_owned);
         Ok(client)
     }
 
@@ -164,10 +161,16 @@ impl Client {
 
     /// A request; if the server ended the session, one new session and one retry.
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, McpError> {
+        let seen = *lock(&self.expired);
         match self.transport.request(method, params.clone(), timeout) {
             Err(McpError::SessionExpired) => {
-                self.transport.reset();
-                self.handshake(timeout)?;
+                let mut expired = lock(&self.expired);
+                if *expired == seen {
+                    self.transport.reset();
+                    self.handshake(timeout)?;
+                    *expired += 1;
+                }
+                drop(expired);
                 self.transport.request(method, params, timeout)
             }
             other => other,
@@ -428,7 +431,7 @@ fn spawn_reader(
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
+        let mut line = Vec::new();
         let mut protocol_error: Option<McpError> = None;
         loop {
             line.clear();
@@ -437,11 +440,11 @@ fn spawn_reader(
             }
             match (&mut reader)
                 .take(MAX_MESSAGE_BYTES as u64)
-                .read_line(&mut line)
+                .read_until(b'\n', &mut line)
             {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if n >= MAX_MESSAGE_BYTES && !line.ends_with('\n') {
+                    if n >= MAX_MESSAGE_BYTES && !line.ends_with(b"\n") {
                         protocol_error = Some(McpError::Protocol(
                             "server message exceeded 16 MiB limit".into(),
                         ));
@@ -449,7 +452,9 @@ fn spawn_reader(
                     }
                 }
             }
-            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            // A byte that isn't UTF-8 (a log line, or text a tool passed on) spoils that text, not the connection.
+            let text = String::from_utf8_lossy(&line);
+            let Ok(message) = serde_json::from_str::<Value>(text.trim()) else {
                 continue;
             };
             let id = message.get("id").and_then(Value::as_u64);
@@ -494,5 +499,95 @@ pub(crate) fn response_result(message: &Value) -> Result<Value, McpError> {
     match message.get("result") {
         Some(r) => Ok(r.clone()),
         None => Err(McpError::Protocol("neither result nor error".into())),
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// A server that ended session 1: calls made in it fail, however late they do.
+    #[derive(Debug)]
+    struct Restarted {
+        session: Mutex<u64>,
+        started: AtomicU64,
+        both_sent: Barrier,
+    }
+
+    impl Transport for Restarted {
+        fn request(&self, method: &str, _: Value, _: Duration) -> Result<Value, McpError> {
+            if method == "initialize" {
+                *lock(&self.session) = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+                return Ok(json!({"capabilities": {"tools": {}}}));
+            }
+            let session = *lock(&self.session);
+            if session == 1 {
+                self.both_sent.wait();
+                return Err(McpError::SessionExpired);
+            }
+            assert_ne!(session, 0, "a request without a session");
+            Ok(json!({}))
+        }
+        fn notify(&self, _: &str, _: Value) -> Result<(), McpError> {
+            Ok(())
+        }
+        fn reset(&self) {
+            *lock(&self.session) = 0;
+        }
+    }
+
+    #[test]
+    fn calls_that_find_the_session_ended_together_start_one_new_one() {
+        let transport = Arc::new(Restarted {
+            session: Mutex::new(0),
+            started: AtomicU64::new(0),
+            both_sent: Barrier::new(2),
+        });
+        #[derive(Debug)]
+        struct Shared(Arc<Restarted>);
+        impl Transport for Shared {
+            fn request(&self, m: &str, p: Value, t: Duration) -> Result<Value, McpError> {
+                self.0.request(m, p, t)
+            }
+            fn notify(&self, m: &str, p: Value) -> Result<(), McpError> {
+                self.0.notify(m, p)
+            }
+            fn reset(&self) {
+                self.0.reset();
+            }
+        }
+        let timeout = Duration::from_secs(5);
+        let client =
+            Client::connect(Box::new(Shared(transport.clone())), timeout).expect("connect");
+        std::thread::scope(|s| {
+            let calls =
+                [(); 2].map(|()| s.spawn(|| client.request("tools/call", json!({}), timeout)));
+            for call in calls {
+                call.join().expect("thread").expect("answered");
+            }
+        });
+        assert_eq!(transport.started.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_that_is_not_utf8_does_not_end_the_connection() {
+        let script = r#"printf 'log \377 line\n'; read -r l; printf '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"serverInfo":{"name":"x\377"}}}\n'; read -r l; sleep 5"#;
+        let client = Client::start(
+            &Launch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: Vec::new(),
+                cwd: "/".into(),
+            },
+            Duration::from_secs(5),
+        )
+        .expect("the handshake works");
+        assert!(
+            client.server_info.starts_with('x'),
+            "{}",
+            client.server_info
+        );
     }
 }

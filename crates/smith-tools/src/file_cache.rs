@@ -11,11 +11,20 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use smith_util::nofollow::{self, Dir};
 
 /// Files bigger than this are not cached; a command that changes one says it can't be undone.
 pub const MAX_CACHED_BYTES: u64 = 8 * 1024 * 1024;
 /// Workspaces with more files than this get no command checkpoints (each command would stat them all).
 pub const MAX_FILES: usize = 100_000;
+
+/// How long a blob no file refers to any more is kept: another command (of another chat, or of another smith on
+/// the same workspace) may have started before and still need it. Longer than any command may run.
+const PRUNE_AFTER: Duration = Duration::from_secs(60 * 60);
+/// Added to the name of a blob waiting to be removed; the file's modification time says since when.
+const DEAD: &str = "dead";
 
 /// How a file looked: enough to tell it changed without reading it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +91,15 @@ impl FileCache {
 
     /// Brings the cache up to date with `files` (relative to `root`) and returns the state to compare with
     /// after the command. `None` when there are too many files to track.
-    pub fn before(&mut self, root: &Path, files: &[PathBuf]) -> io::Result<Option<Before>> {
+    ///
+    /// Contents are read through `dir` (the open `root`) without following links: a command left running can
+    /// swap a file for a symlink to one that commands may not read, and the cache is readable to them.
+    pub fn before(
+        &mut self,
+        root: &Path,
+        dir: &Dir,
+        files: &[PathBuf],
+    ) -> io::Result<Option<Before>> {
         if files.len() > MAX_FILES {
             return Ok(None);
         }
@@ -103,7 +120,7 @@ impl FileCache {
                     stored = true;
                     Cached {
                         stamp,
-                        hash: self.store(&root.join(rel), stamp.len),
+                        hash: self.store(dir, rel),
                     }
                 }
             };
@@ -111,7 +128,7 @@ impl FileCache {
         }
         self.files = current;
         if stored {
-            self.prune();
+            self.prune(PRUNE_AFTER);
         }
         Ok(Some(Before {
             files: self.files.clone(),
@@ -146,25 +163,26 @@ impl FileCache {
     }
 
     fn original(&self, cached: &Cached) -> Option<Vec<u8>> {
-        fs::read(self.dir.join(cached.hash.as_ref()?)).ok()
+        let blob = self.dir.join(cached.hash.as_ref()?);
+        fs::read(&blob)
+            .or_else(|_| fs::read(blob.with_extension(DEAD)))
+            .ok()
     }
 
-    /// Stores the content of `path` under its hash; `None` if too big or unreadable.
-    fn store(&self, path: &Path, len: u64) -> Option<String> {
-        if len > MAX_CACHED_BYTES {
-            return None;
-        }
-        let bytes = fs::read(path).ok()?;
+    /// Stores the content of `rel` under its hash; `None` if too big or unreadable.
+    fn store(&self, dir: &Dir, rel: &Path) -> Option<String> {
+        let bytes = nofollow::read(dir, rel, MAX_CACHED_BYTES).ok()?;
         let hash = smith_util::sha256_hex(&bytes);
         let blob = self.dir.join(&hash);
         if !blob.exists() {
-            crate::checkpoint::write_private_atomic(&blob, &bytes).ok()?;
+            smith_util::private::write_atomic(&blob, &bytes).ok()?;
         }
         Some(hash)
     }
 
-    /// Removes blobs no file refers to any more (checkpoints keep their own copies).
-    fn prune(&self) {
+    /// Removes blobs no file has referred to for `after` (checkpoints keep their own copies), and temporary
+    /// files as old, left by a smith that was killed.
+    fn prune(&self, after: Duration) {
         let live: HashSet<&str> = self
             .files
             .values()
@@ -173,10 +191,30 @@ impl FileCache {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
+        let now = SystemTime::now();
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(|n| !live.contains(n)) {
-                let _ = fs::remove_file(entry.path());
+            let path = entry.path();
+            if path.extension().is_some() {
+                let old = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= after));
+                if old {
+                    let _ = fs::remove_file(path);
+                }
+            } else if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| !live.contains(n))
+            {
+                // Stamped first, so it is never seen as dead for as long as it has existed.
+                let stamped = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| f.set_modified(now));
+                if stamped.is_ok() {
+                    let _ = fs::rename(&path, path.with_extension(DEAD));
+                }
             }
         }
     }
@@ -215,6 +253,18 @@ mod tests {
         out
     }
 
+    fn open(root: &Path) -> Dir {
+        nofollow::open_root(root).expect("open")
+    }
+
+    fn blobs(dir: &Path, dead: bool) -> usize {
+        fs::read_dir(dir)
+            .expect("ls")
+            .flatten()
+            .filter(|e| e.path().extension().is_some() == dead)
+            .count()
+    }
+
     #[test]
     fn changes_come_with_their_originals() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -225,7 +275,7 @@ mod tests {
         fs::write(root.join("same.txt"), "same").expect("write");
         let mut cache = FileCache::new(cache_dir.clone());
         let before = cache
-            .before(&root, &files(&root))
+            .before(&root, &open(&root), &files(&root))
             .expect("io")
             .expect("some");
 
@@ -246,18 +296,68 @@ mod tests {
 
         // The next command starts from the new state; blobs of files that changed are pruned.
         let before = cache
-            .before(&root, &files(&root))
+            .before(&root, &open(&root), &files(&root))
             .expect("io")
             .expect("some");
         assert_eq!(
             cache.changes(&root, &before, &files(&root)),
             Changes::default()
         );
+        assert_eq!(blobs(&cache_dir, false), 3, "same, changed, new");
+        assert_eq!(blobs(&cache_dir, true), 2, "a and b, kept for a while");
+        cache.prune(Duration::ZERO);
+        assert_eq!(blobs(&cache_dir, false), 3);
+        assert_eq!(blobs(&cache_dir, true), 0);
+    }
+
+    #[test]
+    fn another_command_keeps_the_originals_of_one_still_running() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (root, cache_dir) = (tmp.path().join("ws"), tmp.path().join("cache"));
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("a"), "original").expect("write");
+        let mut one = FileCache::new(cache_dir.clone());
+        let before = one
+            .before(&root, &open(&root), &files(&root))
+            .expect("io")
+            .expect("some");
+        fs::write(root.join("a"), "changed").expect("write");
+        // A second smith on the same workspace starts a command meanwhile.
+        FileCache::new(cache_dir)
+            .before(&root, &open(&root), &files(&root))
+            .expect("io")
+            .expect("some");
         assert_eq!(
-            fs::read_dir(&cache_dir).expect("ls").count(),
-            3,
-            "same, changed, new"
+            one.changes(&root, &before, &files(&root)).changed,
+            vec![(PathBuf::from("a"), Some(b"original".to_vec()))]
         );
+    }
+
+    /// A file that was a regular one when it was listed and stat'ed may be a symlink when it is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_symlink_is_not_copied() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (root, cache_dir) = (tmp.path().join("ws"), tmp.path().join("cache"));
+        fs::create_dir_all(root.join("sub")).expect("mkdir");
+        fs::create_dir_all(tmp.path().join("out")).expect("mkdir");
+        fs::create_dir_all(&cache_dir).expect("mkdir");
+        fs::write(tmp.path().join("out/key"), "secret").expect("write");
+        std::os::unix::fs::symlink(tmp.path().join("out/key"), root.join("key")).expect("link");
+        std::os::unix::fs::symlink(tmp.path().join("out"), root.join("dir")).expect("link");
+        fs::write(root.join("sub/ok"), "ok").expect("write");
+        let cache = FileCache::new(cache_dir.clone());
+        assert_eq!(cache.store(&open(&root), Path::new("key")), None);
+        assert_eq!(cache.store(&open(&root), Path::new("dir/key")), None);
+        assert_eq!(blobs(&cache_dir, false), 0);
+        assert!(cache.store(&open(&root), Path::new("sub/ok")).is_some());
+        // The same through `before`: a parent folder that is a link passes the stat, not the read.
+        let mut cache = cache;
+        let before = cache
+            .before(&root, &open(&root), &[PathBuf::from("dir/key")])
+            .expect("io")
+            .expect("some");
+        assert!(before.files.values().all(|c| c.hash.is_none()));
     }
 
     #[test]
@@ -272,7 +372,7 @@ mod tests {
         .expect("write");
         let mut cache = FileCache::new(tmp.path().join("cache"));
         let before = cache
-            .before(&root, &files(&root))
+            .before(&root, &open(&root), &files(&root))
             .expect("io")
             .expect("some");
         fs::write(root.join("big.bin"), "small now").expect("write");
