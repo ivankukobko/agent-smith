@@ -62,6 +62,29 @@ pub struct SessionConfig {
     pub fresh_steps: bool,
 }
 
+/// When a goal's round with fresh steps ends early, on a successful `todo_write`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RoundEnd {
+    /// The planning round: once the list is written.
+    ListWritten,
+    /// A step: once this item is marked completed.
+    ItemDone(String),
+}
+
+impl RoundEnd {
+    fn reached(&self, todo_input: &Value) -> bool {
+        match self {
+            Self::ListWritten => true,
+            Self::ItemDone(item) => smith_tools::parse_todos(todo_input).is_ok_and(|todos| {
+                todos.iter().any(|t| {
+                    crate::goal::same_item(&t.content, item)
+                        && t.status == smith_tools::TodoStatus::Completed
+                })
+            }),
+        }
+    }
+}
+
 /// Times one prompt may compact because the conversation stopped fitting (see `compact_when_full`).
 const MAX_FULL_COMPACTIONS: u32 = 3;
 
@@ -129,9 +152,12 @@ pub struct Session {
     call_id_prefix: String,
     /// Upper bound on prompt deadline inherited from a parent session (used by subagents).
     deadline_override: Option<Instant>,
-    /// End the prompt as soon as the model writes its to-do list: a goal's planning round with fresh steps,
-    /// where small models otherwise go on through every item (see [`Session::run_goal`]).
-    end_on_todo_list: bool,
+    /// End the prompt early, when the model has done what a goal's round with fresh steps is for: small
+    /// models otherwise go on through every item (see [`Session::run_goal`]).
+    end_round_on: Option<RoundEnd>,
+    /// During a goal with fresh steps, the to-do list so far: each list the model writes is merged into it,
+    /// because a small model starting an item fresh often writes a list of just that item (see [`Session::todos`]).
+    goal_list: Option<Vec<smith_tools::Todo>>,
     /// Last reported context token count (kept intact while a subagent reports its own usage).
     last_context_tokens: u64,
     /// Model, system prompt and tools of the last request: thinking blocks are valid only while these stay the
@@ -208,7 +234,8 @@ impl SessionTemplate {
             next_label: None,
             call_id_prefix: String::new(),
             deadline_override: None,
-            end_on_todo_list: false,
+            end_round_on: None,
+            goal_list: None,
             last_context_tokens: 0,
             thinking_prefix: None,
         })
@@ -270,7 +297,8 @@ impl Session {
             next_label: None,
             call_id_prefix: String::new(),
             deadline_override: None,
-            end_on_todo_list: false,
+            end_round_on: None,
+            goal_list: None,
             last_context_tokens: 0,
             thinking_prefix: None,
         }
@@ -550,8 +578,23 @@ impl Session {
     }
 
     /// The model's to-do list: from its latest `todo_write` call in this conversation, so it follows resuming
-    /// and rewinding. Empty when it hasn't made one.
+    /// and rewinding. Empty when it hasn't made one. During a goal with fresh steps, that list merged into the
+    /// goal's list, so items the model left out stay on it.
     pub fn todos(&self) -> Vec<smith_tools::Todo> {
+        let latest = self.latest_todos();
+        match &self.goal_list {
+            Some(list) => crate::goal::merge_todos(list, latest),
+            None => latest,
+        }
+    }
+
+    /// The goal's merged to-do list for packed notes, when there is one.
+    pub(crate) fn goal_todos(&self) -> Option<Vec<smith_tools::Todo>> {
+        self.goal_list.is_some().then(|| self.todos())
+    }
+
+    /// The list from the model's latest `todo_write` call, as it wrote it.
+    pub(crate) fn latest_todos(&self) -> Vec<smith_tools::Todo> {
         self.messages
             .iter()
             .rev()
@@ -1230,7 +1273,10 @@ impl Session {
         cancel: &CancellationToken,
     ) -> Option<StopReason> {
         let mut results = Vec::with_capacity(calls.len());
-        let names: Vec<String> = calls.iter().map(|(_, name, _)| name.clone()).collect();
+        let todo_inputs: Vec<Option<Value>> = calls
+            .iter()
+            .map(|(_, name, input)| (name == smith_tools::TODO_TOOL).then(|| input.clone()))
+            .collect();
         let mut state = CallState {
             stuck,
             text_verdict,
@@ -1269,17 +1315,20 @@ impl Session {
                 is_error,
             });
         }
-        let wrote_todos = self.end_on_todo_list
-            && results.iter().zip(&names).any(|(r, name)| {
-                name == smith_tools::TODO_TOOL
-                    && matches!(
-                        r,
-                        ContentBlock::ToolResult {
-                            is_error: false,
-                            ..
-                        }
-                    )
-            });
+        let round_done = self.end_round_on.as_ref().is_some_and(|end| {
+            results.iter().zip(&todo_inputs).any(|(result, input)| {
+                let (
+                    Some(input),
+                    ContentBlock::ToolResult {
+                        is_error: false, ..
+                    },
+                ) = (input, result)
+                else {
+                    return false;
+                };
+                end.reached(input)
+            })
+        });
         // Every tool call gets a result, even when stopping, so the history stays valid for the next prompt.
         self.messages.push(Message {
             role: Role::User,
@@ -1287,7 +1336,7 @@ impl Session {
         });
         state
             .stop_after
-            .or(wrote_todos.then_some(StopReason::EndTurn))
+            .or(round_done.then_some(StopReason::EndTurn))
     }
 
     async fn run_single_tool_call(

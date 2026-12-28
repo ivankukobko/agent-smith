@@ -6,7 +6,7 @@ use smith_tools::AuditEvent;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{EVENT_OUTPUT_CHARS, Keep, Session, redact_and_cut};
+use super::{EVENT_OUTPUT_CHARS, Keep, RoundEnd, Session, redact_and_cut};
 use crate::goal::{Claim, Goal, GoalOutcome, GoalReport, GoalState, check_passed, claim, tail};
 use crate::{AgentEvent, CoreError, StopReason, TurnReport};
 
@@ -17,6 +17,18 @@ impl Session {
     /// when the goal is met, the model says it's blocked, a round stops early (cancel, a limit, stuck),
     /// [`crate::STALL_ROUNDS`] rounds pass without progress, or after `max_goal_rounds`.
     pub async fn run_goal(
+        &mut self,
+        goal: &Goal,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<GoalReport, CoreError> {
+        self.goal_list = None;
+        let done = self.goal_rounds(goal, on_event, cancel).await;
+        self.goal_list = None;
+        done
+    }
+
+    async fn goal_rounds(
         &mut self,
         goal: &Goal,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
@@ -40,6 +52,8 @@ impl Session {
         // The items given to step rounds so far: small models often don't mark an item done, so each round gets
         // the next item it hasn't had, and only then do open ones come round again.
         let mut given: Vec<String> = Vec::new();
+        // The item the current step round is for; `None` in the planning round.
+        let mut current_item: Option<String> = None;
         let mut last_todos = self.todos();
         let mut last_check: Option<String> = None;
         let mut stalled = 0;
@@ -60,11 +74,15 @@ impl Session {
                 format!("(goal, round {round}) {}", goal.text)
             });
             let acted_before = self.acted;
-            // The first round only plans: small models told to stop after the first item go on through all
-            // of them, in one ever longer context.
-            self.end_on_todo_list = steps && round == 1;
+            // The first round only plans, and a step ends when its item is marked done: small models told to
+            // stop there go on through every item, in one ever longer context.
+            self.end_round_on = match (&current_item, steps) {
+                (_, false) => None,
+                (None, true) => Some(RoundEnd::ListWritten),
+                (Some(item), true) => Some(RoundEnd::ItemDone(item.clone())),
+            };
             let report = self.run(&prompt, on_event, cancel).await;
-            self.end_on_todo_list = false;
+            self.end_round_on = None;
             let mut report = report?;
             let mut progressed = self.acted > acted_before;
             let stop = |report: TurnReport, outcome: GoalOutcome, why: String| {
@@ -119,6 +137,9 @@ impl Session {
                     short.push(format!("`{command}` failed"));
                 }
                 check_output = Some(without_digits(&output));
+            }
+            if steps {
+                self.keep_goal_list(on_event);
             }
             let todos = self.todos();
             let open: Vec<&str> = todos
@@ -193,12 +214,28 @@ impl Session {
             prompt = match next {
                 Some(item) if steps => {
                     given.push(item.clone());
+                    current_item = Some(item.clone());
                     self.start_fresh_context(on_event);
                     goal.step_prompt(round + 1, &item, check_failed.as_deref())
                 }
                 _ => goal.next_prompt(round + 1, max_rounds + free_rounds, &reasons.join("\n")),
             };
         }
+    }
+
+    /// Keeps the to-do list so far as the goal's list, which the next lists the model writes are merged into,
+    /// and shows the merged list when it differs from what the model wrote.
+    fn keep_goal_list(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+        let merged = self.todos();
+        if merged.is_empty() {
+            return;
+        }
+        if merged != self.latest_todos() {
+            on_event(AgentEvent::Todos {
+                items: merged.clone(),
+            });
+        }
+        self.goal_list = Some(merged);
     }
 
     /// Runs a goal's `--until` command with the shell tool, in its sandbox, without asking: the user gave it.

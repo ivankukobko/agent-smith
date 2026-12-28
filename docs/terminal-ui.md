@@ -152,7 +152,10 @@ to-do list (it ends as soon as the list is written), and each later round does o
 conversation, the model gets notes smith writes on the work so far (the goal, the to-do list, the files changed
 and read, the last commands) and the item to do. A small model is often sharper that way than in a window full of
 the earlier items' searches and retries. The conversation is still kept whole, for `/rewind` and saving. Each round
-gets an item it hasn't had yet, even if the model didn't mark the last one done. A round that makes progress
+gets an item it hasn't had yet, even if the model didn't mark the last one done, and ends as soon as the model
+marks its item completed, so the next item also starts fresh. A model that writes the list again with only some
+of the items (often just the one it was given) doesn't lose the rest: smith keeps the goal's list and merges
+each new list into it, and the left-out items stay open. A round that makes progress
 doesn't count against `max_goal_rounds` (up to one per item), so a goal of six items takes about seven rounds;
 rounds without progress still end it. Set it for one model with `harness = { step_mode = "goal" }` on its entry.
 
