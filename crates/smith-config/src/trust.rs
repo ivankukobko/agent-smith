@@ -1,7 +1,6 @@
 //! Workspace trust, stored in the *user* config directory and pinned to the project file's hash.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -68,7 +67,6 @@ impl TrustStore {
 
     /// Writes the store atomically (unique temp file + rename), readable only by the user on Unix.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let io = |source| ConfigError::Io {
             path: path.to_owned(),
             source,
@@ -84,31 +82,10 @@ impl TrustStore {
             path: Some(path.to_owned()),
             problems: vec![e.to_string()],
         })?;
-        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp)?;
-            file.write_all(
-                b"# Managed by `smith trust`. Workspaces listed here may widen permissions.\n",
-            )?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(io(e));
-        }
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io(e));
-        }
+        let text = format!(
+            "# Managed by `smith trust`. Workspaces listed here may widen permissions.\n{text}"
+        );
+        smith_util::private::write_atomic(path, text.as_bytes()).map_err(io)?;
         Ok(())
     }
 }

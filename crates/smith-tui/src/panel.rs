@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use smith_core::SessionInfo;
+use smith_core::{LoadedModel, Server, SessionInfo};
 
 use crate::app::{App, Status};
 use crate::appearance::Palette;
@@ -26,31 +26,6 @@ pub const MAX_WIDTH: u16 = 60;
 pub const MIN_WINDOW: u16 = 100;
 /// Samples kept for the history graphs.
 const HISTORY: usize = 20;
-
-/// What a local model server reports.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Server {
-    /// "LM Studio", "Ollama", "llama.cpp" or "local server".
-    pub kind: String,
-    pub url: String,
-    /// The models it has loaded.
-    pub models: Vec<LoadedModel>,
-}
-
-/// A model a local server has loaded.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LoadedModel {
-    pub id: String,
-    /// Its size (on disk for LM Studio, in memory for Ollama).
-    pub size_bytes: Option<u64>,
-    /// How much of it is in GPU memory (Ollama).
-    pub gpu_bytes: Option<u64>,
-    /// The context it was loaded with.
-    pub context: Option<u64>,
-    pub quantization: Option<String>,
-    /// When it unloads if left idle.
-    pub unloads_in_secs: Option<u64>,
-}
 
 /// One reading of the machine.
 #[derive(Debug, Clone, Default, PartialEq)]

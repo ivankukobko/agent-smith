@@ -351,20 +351,23 @@ pub(crate) fn carry_trust(user_dir: Option<&Path>, main_workspace: &Path, worktr
     let Some(file) = user_dir.map(|d| d.join(smith_config::TRUST_FILE)) else {
         return;
     };
-    let (Some((main_root, main_file)), Some((wt_root, wt_file))) = (
+    let (Some((main_root, _)), Some((wt_root, _))) = (
         smith_config::find_project(main_workspace),
         smith_config::find_project(worktree),
     ) else {
         return;
     };
-    let (Ok(main_text), Ok(wt_text)) = (std::fs::read(main_file), std::fs::read(wt_file)) else {
+    let (Ok(main_text), Ok(wt_text)) = (
+        smith_config::read_project_file(&main_root),
+        smith_config::read_project_file(&wt_root),
+    ) else {
         return;
     };
-    let sha = smith_util::sha256_hex(&wt_text);
+    let sha = smith_util::sha256_hex(wt_text.as_bytes());
     let Ok(mut store) = smith_config::TrustStore::load(&file) else {
         return;
     };
-    if smith_util::sha256_hex(&main_text) == sha && store.is_trusted(&main_root, &sha) {
+    if smith_util::sha256_hex(main_text.as_bytes()) == sha && store.is_trusted(&main_root, &sha) {
         store.trust(&wt_root, &sha);
         let _ = store.save(&file);
     }
@@ -375,9 +378,20 @@ pub(crate) fn drop_trust(user_dir: Option<&Path>, worktree: &Worktree) {
     let Some(file) = user_dir.map(|d| d.join(smith_config::TRUST_FILE)) else {
         return;
     };
-    if let Ok(mut store) = smith_config::TrustStore::load(&file)
-        && store.revoke(&worktree.workspace)
+    // The trusted folder is the one with the config, which can be above the workspace when that is a folder
+    // inside the checkout. The worktree may be gone already, so this can't look for the config.
+    let Ok(mut store) = smith_config::TrustStore::load(&file) else {
+        return;
+    };
+    let mut revoked = false;
+    for dir in worktree
+        .workspace
+        .ancestors()
+        .take_while(|dir| dir.starts_with(&worktree.path))
     {
+        revoked |= store.revoke(dir);
+    }
+    if revoked {
         let _ = store.save(&file);
     }
 }
@@ -561,5 +575,42 @@ mod tests {
         std::fs::remove_file(wt.path.join(".git")).expect("remove");
         std::fs::create_dir(wt.path.join(".git")).expect("mkdir");
         assert!(detect(&wt.path, state.path()).is_none());
+    }
+
+    /// Started in a folder of the repository, the config (and so the trust) is the checkout's top.
+    #[test]
+    fn trust_carried_to_a_worktree_goes_with_it() {
+        let repo = repo();
+        let state = tempfile::tempdir().expect("state");
+        let user = tempfile::tempdir().expect("user");
+        let config = repo.path().join(".agent-smith/config.toml");
+        std::fs::create_dir_all(repo.path().join("sub")).expect("mkdir");
+        std::fs::create_dir_all(config.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&config, "approval = \"auto\"\n").expect("write");
+        std::fs::write(repo.path().join("sub/b.txt"), "b\n").expect("write");
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "config"]);
+        let sub = repo.path().join("sub");
+        let (root, _) = smith_config::find_project(&sub).expect("project");
+        let file = user.path().join(smith_config::TRUST_FILE);
+        let sha = smith_util::sha256_hex(&std::fs::read(&config).expect("read"));
+        let mut store = smith_config::TrustStore::default();
+        store.trust(&root, &sha);
+        store.save(&file).expect("save");
+
+        let wt = create(&sub, state.path(), Some("t")).expect("create");
+        assert_ne!(wt.workspace, wt.path);
+        carry_trust(Some(user.path()), &sub, &wt.workspace);
+        let trusted = |root: &Path| {
+            smith_config::TrustStore::load(&file)
+                .expect("load")
+                .is_trusted(root, &sha)
+        };
+        let (wt_root, _) = smith_config::find_project(&wt.workspace).expect("project");
+        assert!(trusted(&wt_root));
+        wt.remove(true).expect("remove");
+        drop_trust(Some(user.path()), &wt);
+        assert!(!trusted(&wt_root));
+        assert!(trusted(&root), "the main checkout keeps its own");
     }
 }

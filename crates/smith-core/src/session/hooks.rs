@@ -52,9 +52,13 @@ impl Session {
                     ));
                 }
             };
-            let (output, passed) = self
+            // A hook that was cancelled hasn't passed, so the command it guards must not run.
+            let Some((output, passed)) = self
                 .run_hook("before_command", &expanded, on_event, cancel)
-                .await?;
+                .await
+            else {
+                return Some("cancelled by the user".into());
+            };
             if !passed {
                 return Some(format!(
                     "blocked by the user's before_command hook `{}`:\n{}",
@@ -85,9 +89,7 @@ impl Session {
             if matched.is_empty() {
                 continue;
             }
-            let read =
-                |f: &String| std::fs::read(self.workspace.absolute(std::path::Path::new(f))).ok();
-            let before: Vec<_> = matched.iter().map(|f| read(f)).collect();
+            let before = self.fingerprints(&matched).await;
             let expanded = match hook.expand(&matched, "") {
                 Ok(cmd) => cmd,
                 Err(why) => {
@@ -111,10 +113,11 @@ impl Session {
                     tail(&output, crate::hooks::FEEDBACK_LINES)
                 ));
             }
+            let after = self.fingerprints(&matched).await;
             let changed: Vec<&str> = matched
                 .iter()
-                .zip(&before)
-                .filter(|(f, was)| read(f) != **was)
+                .zip(before.iter().zip(&after))
+                .filter(|(_, (was, now))| was != now)
                 .map(|(f, _)| f.as_str())
                 .collect();
             if !changed.is_empty() {
@@ -126,6 +129,22 @@ impl Session {
             }
         }
         notes
+    }
+
+    /// What each of `files` holds now, to compare. Read like the tools read: a command left running can swap a
+    /// file for a link or a FIFO, and this runs outside the sandbox.
+    async fn fingerprints(&self, files: &[&String]) -> Vec<Option<String>> {
+        let workspace = self.workspace.clone();
+        let files: Vec<String> = files.iter().map(|f| (*f).clone()).collect();
+        let count = files.len();
+        tokio::task::spawn_blocking(move || {
+            files
+                .iter()
+                .map(|f| workspace.fingerprint(std::path::Path::new(f)))
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|_| vec![None; count])
     }
 
     /// `prompt_end` hooks when the model says it's done: what to send it back to work with, when one fails.

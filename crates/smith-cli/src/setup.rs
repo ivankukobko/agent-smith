@@ -146,7 +146,7 @@ pub(crate) fn build_session_with(
             .user_dir
             .as_ref()
             .map(|d| d.join(smith_config::CONFIG_FILE)),
-        mode: std::sync::Mutex::new(smith_tui::Mode::Approval(config.approval)),
+        mode: std::sync::Mutex::new(smith_core::Mode::Approval(config.approval)),
         model: std::sync::Mutex::new(model_ref.clone()),
         tool_names: tool_names.iter().map(|&n| n.to_owned()).collect(),
         sandbox_note,

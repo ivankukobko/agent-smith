@@ -622,3 +622,58 @@ async fn a_call_with_missing_arguments_gets_an_example_back() {
         "{results:?}"
     );
 }
+
+/// A subagent's answer is cut like any tool's output, its call is in the audit log, and the workspace stays
+/// locked for this prompt while it works.
+#[tokio::test]
+async fn a_subagent_call_is_bounded_audited_and_keeps_the_workspace_lock() {
+    let fx = fixture(ApprovalMode::AutoEdit);
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool("w", "write_file", json!({"path": "a.txt", "content": "a"})),
+        Step::tool(
+            "s",
+            "subagent",
+            json!({"description": "look", "prompt": "look around"}),
+        ),
+        // The subagent's.
+        Step::tool("r", "read_file", json!({"path": "README.md"})),
+        Step::text(&"long answer ".repeat(5000)),
+        Step::text("done"),
+    ]));
+    let state = tempfile::tempdir().expect("state");
+    let audit = Arc::new(smith_tools::AuditLog::new(state.path(), fx.ws.root()));
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let limits = Limits {
+        max_tool_output_bytes: 2000,
+        ..Limits::default()
+    };
+    let mut s = session_with(
+        &fx,
+        provider.clone(),
+        limits,
+        vec![Arc::new(smith_tools::WriteFile)],
+        Arc::new(DenyApprovals),
+        None,
+    )
+    .with_subagents(true)
+    .with_audit(audit.clone())
+    .with_edit_lock(lock.clone());
+    let mut free_during_subagent = None;
+    s.run(
+        "go",
+        &mut |e| {
+            if matches!(&e, AgentEvent::ToolCall { title, .. } if title.starts_with("look › ")) {
+                free_during_subagent = Some(lock.try_lock().is_ok());
+            }
+        },
+        &smith_core::CancellationToken::new(),
+    )
+    .await
+    .expect("run");
+    assert_eq!(free_during_subagent, Some(false));
+    assert!(lock.try_lock().is_ok(), "free after the prompt");
+    let answer = crate::common::sent(&provider, 4);
+    assert!(answer.len() < 2500, "{} bytes", answer.len());
+    let logged = smith_tools::AuditLog::tail(audit.path(), 50).expect("audit");
+    assert_eq!(logged.iter().filter(|e| e.tool == "subagent").count(), 2);
+}

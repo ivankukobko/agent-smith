@@ -101,16 +101,12 @@ pub(crate) struct FakeModels {
     pub(crate) children: usize,
 }
 
-impl smith_tui::Host for FakeModels {
+impl smith_core::SessionHost for FakeModels {
     fn server(
         &self,
     ) -> futures_util::future::BoxFuture<'static, Option<Result<smith_tui::Server, String>>> {
         let down = self.down;
         Box::pin(async move { down.then(|| Err("Connection refused".to_owned())) })
-    }
-
-    fn server_check_every(&self) -> Option<std::time::Duration> {
-        self.down.then(|| std::time::Duration::from_millis(20))
     }
 
     fn models(&self) -> futures_util::future::BoxFuture<'static, Vec<smith_tui::Choice>> {
@@ -121,6 +117,7 @@ impl smith_tui::Host for FakeModels {
             ]
         })
     }
+
     fn switch_model(&self, id: &str, _: &mut Session) -> Result<(), String> {
         if id == "fake/missing" {
             return Err("no such model".into());
@@ -131,6 +128,7 @@ impl smith_tui::Host for FakeModels {
             .push((id.to_owned(), false));
         Ok(())
     }
+
     fn save_default_model(&self, id: &str) -> Result<String, String> {
         self.switched
             .lock()
@@ -138,6 +136,7 @@ impl smith_tui::Host for FakeModels {
             .push((id.to_owned(), true));
         Ok("saved".into())
     }
+
     fn save_session(&self, session: &Session) -> Result<(), String> {
         self.saves
             .lock()
@@ -145,6 +144,7 @@ impl smith_tui::Host for FakeModels {
             .push(session.messages().len());
         Ok(())
     }
+
     fn saved_sessions(&self) -> Vec<smith_core::SessionInfo> {
         vec![smith_core::SessionInfo {
             id: "1-a".into(),
@@ -155,9 +155,11 @@ impl smith_tui::Host for FakeModels {
             prompts: 1,
         }]
     }
+
     fn conversation(&self) -> Option<String> {
         self.conversation.lock().expect("lock").clone()
     }
+
     fn resume_session(&self, id: &str, session: &mut Session) -> Result<String, String> {
         assert_eq!(id, "1-a");
         *self.conversation.lock().expect("lock") = Some(id.to_owned());
@@ -191,9 +193,26 @@ impl smith_tui::Host for FakeModels {
         );
         Ok("resumed it".into())
     }
+
+    fn diff(&self, _: &Session) -> Result<String, String> {
+        Ok("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n".into())
+    }
+
+    fn set_mode(&self, mode: smith_tui::Mode, _: &mut Session) -> Result<(), String> {
+        self.modes.lock().expect("lock").push(mode);
+        Ok(())
+    }
+}
+
+impl smith_tui::Host for FakeModels {
+    fn server_check_every(&self) -> Option<std::time::Duration> {
+        self.down.then(|| std::time::Duration::from_millis(20))
+    }
+
     fn fork(&self) -> Option<Arc<dyn smith_tui::Host>> {
         Some(Arc::new(FakeModels::default()))
     }
+
     fn worktree_chat(
         &self,
         name: Option<String>,
@@ -211,9 +230,11 @@ impl smith_tui::Host for FakeModels {
             }))
         })
     }
+
     fn max_child_sessions(&self) -> usize {
         self.children
     }
+
     fn open_workspace(
         &self,
         path: String,
@@ -241,6 +262,7 @@ impl smith_tui::Host for FakeModels {
             }))
         })
     }
+
     fn worktree(
         &self,
         command: smith_tui::WorktreeCommand,
@@ -253,12 +275,5 @@ impl smith_tui::Host for FakeModels {
                 other => Err(format!("unexpected {other:?}")),
             }
         })
-    }
-    fn diff(&self, _: &Session) -> Result<String, String> {
-        Ok("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n".into())
-    }
-    fn set_mode(&self, mode: smith_tui::Mode, _: &mut Session) -> Result<(), String> {
-        self.modes.lock().expect("lock").push(mode);
-        Ok(())
     }
 }

@@ -3,6 +3,7 @@
 //! set up).
 
 use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -74,7 +75,9 @@ pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
         Resume::No => None,
         Resume::Id(id) => Some(id),
         Resume::Latest => {
-            let latest = smith_tui::Host::saved_sessions(&*models).into_iter().next();
+            let latest = smith_core::SessionHost::saved_sessions(&*models)
+                .into_iter()
+                .next();
             if latest.is_none() {
                 notices.push("no saved conversation to continue in this workspace".into());
             }
@@ -402,10 +405,29 @@ fn save_choice(
 pub(crate) fn shorten_home(path: &str) -> String {
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
     match home {
-        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
-            format!("~{}", &path[home.len()..])
-        }
+        Ok(home) if !home.is_empty() => shorten(path, Path::new(&home)),
         _ => path.to_owned(),
+    }
+}
+
+fn shorten(path: &str, home: &Path) -> String {
+    match Path::new(path).strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) => Path::new("~").join(rest).display().to_string(),
+        Err(_) => path.to_owned(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shorten_tests {
+    use super::*;
+
+    #[test]
+    fn only_paths_in_the_home_directory_are_shortened() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(shorten("/Users/alice/src/app", home), "~/src/app");
+        assert_eq!(shorten("/Users/alice", home), "~");
+        assert_eq!(shorten("/Users/alice2/app", home), "/Users/alice2/app");
     }
 }
 

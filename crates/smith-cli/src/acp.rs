@@ -10,8 +10,7 @@ use anyhow::{Result, anyhow};
 use futures_util::future::BoxFuture;
 use smith_acp::{ClientIo, NewSession, SessionControls, SessionFactory};
 use smith_config::LoadOptions;
-use smith_core::Session;
-use smith_tui::Host;
+use smith_core::{Mode, Session, SessionHost};
 
 use crate::models::{self, Found};
 use crate::setup::build_session_with;
@@ -141,13 +140,13 @@ impl SessionControls for Controls {
     }
 
     fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String> {
-        Host::switch_model(&*self.host, id, session)?;
+        self.host.switch_model(id, session)?;
         if self
             .save_choice
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             // The switch worked either way; saving is a convenience, so a failure is only logged.
-            match Host::save_default_model(&*self.host, id) {
+            match self.host.save_default_model(id) {
                 Ok(saved) => eprintln!("smith acp: {id} {saved}"),
                 Err(e) => eprintln!("smith acp: couldn't save {id} as the default model: {e}"),
             }
@@ -156,8 +155,8 @@ impl SessionControls for Controls {
     }
 
     fn set_mode(&self, mode: &str, session: &mut Session) -> Result<(), String> {
-        let mode = smith_tui::Mode::parse(mode).ok_or_else(|| format!("unknown mode {mode:?}"))?;
-        Host::set_mode(&*self.host, mode, session)
+        let mode = Mode::parse(mode).ok_or_else(|| format!("unknown mode {mode:?}"))?;
+        self.host.set_mode(mode, session)
     }
 }
 

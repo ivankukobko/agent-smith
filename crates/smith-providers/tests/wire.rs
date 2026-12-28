@@ -179,7 +179,7 @@ async fn openai_proper_sends_key_and_max_completion_tokens() {
 
 #[tokio::test]
 async fn openai_missing_done_and_bad_arguments_still_finish() {
-    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"glob\",\"arguments\":\"{oops\"}}]}}]}\n\n";
+    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"glob\",\"arguments\":\"{oops\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
     let server = FakeServer::start(vec![Reply::sse(sse)])
         .await
         .expect("server");
@@ -850,5 +850,20 @@ async fn openai_responses_keep_encrypted_reasoning() {
     assert!(
         matches!(cut.last(), Some(Err(ProviderError::Protocol(_)))),
         "{cut:?}"
+    );
+}
+
+/// Neither `finish_reason` nor `[DONE]`: the server went away in the middle of the answer.
+#[tokio::test]
+async fn an_openai_stream_cut_short_is_an_error() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"half an ans\"}}]}\n\n";
+    let fake = FakeServer::start(vec![Reply::sse(sse)])
+        .await
+        .expect("fake");
+    let provider = provider(ProviderKind::OpenaiCompatible, &fake.url, false);
+    let events: Vec<_> = provider.stream(request()).collect().await;
+    assert!(
+        matches!(events.last(), Some(Err(ProviderError::Protocol(m))) if m.contains("ended before")),
+        "{events:?}"
     );
 }

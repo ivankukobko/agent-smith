@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema as acp;
@@ -26,6 +26,7 @@ use smith_core::{
     StopReason,
 };
 use smith_tools::{Editor, TerminalCommand, TerminalOutput};
+use smith_util::lock;
 
 mod controls;
 mod prompt;
@@ -231,8 +232,8 @@ pub fn agent(factory: Arc<dyn SessionFactory>) -> impl ConnectTo<Client> {
         .on_receive_request(
             async move |req: acp::DeleteSessionRequest,
                         responder: Responder<acp::DeleteSessionResponse>,
-                        _cx: ConnectionTo<Client>| {
-                s9.delete_session(&req.session_id, responder)
+                        cx: ConnectionTo<Client>| {
+                s9.delete_session(&req.session_id, responder, &cx)
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -302,10 +303,6 @@ impl Open {
 /// Saved conversations listed per `session/list` page.
 const LIST_PAGE: usize = 100;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn error(code: ErrorCode, message: impl Into<String>) -> Error {
     Error::new(code, message)
 }
@@ -320,7 +317,7 @@ struct Shared {
 }
 
 struct Slot {
-    session: tokio::sync::Mutex<Session>,
+    session: Arc<tokio::sync::Mutex<Session>>,
     /// The latest prompt's number and token; `None` when idle.
     running: Mutex<Option<(u64, CancellationToken)>>,
     prompts: AtomicU64,
@@ -343,22 +340,39 @@ struct Slot {
 impl Slot {
     /// Sets config option `option` to `value`, once no prompt is running. Returns an update for the client to
     /// have once it has the answer, if the change needs one.
-    async fn choose(&self, option: &str, value: &str) -> Result<Option<acp::SessionUpdate>, Error> {
+    async fn choose(
+        self: &Arc<Self>,
+        option: &str,
+        value: &str,
+    ) -> Result<Option<acp::SessionUpdate>, Error> {
+        let mut session = Arc::clone(&self.session).lock_owned().await;
+        let (slot, option, value) = (Arc::clone(self), option.to_owned(), value.to_owned());
+        // A switch reads the prompt's files, asks the keyring for a key and may save the config.
+        tokio::task::spawn_blocking(move || slot.apply(&mut session, &option, &value))
+            .await
+            .map_err(|e| error(ErrorCode::INTERNAL_ERROR, e.to_string()))?
+    }
+
+    fn apply(
+        &self,
+        session: &mut Session,
+        option: &str,
+        value: &str,
+    ) -> Result<Option<acp::SessionUpdate>, Error> {
         let invalid = |message: String| error(ErrorCode::INVALID_PARAMS, message);
-        let mut session = self.session.lock().await;
         match (option, &self.controls) {
             (controls::MODE, Some(controls)) => {
                 if !MODES.iter().any(|(id, _, _)| *id == value) {
                     return Err(invalid(format!("unknown mode {value:?}")));
                 }
                 controls
-                    .set_mode(value, &mut session)
+                    .set_mode(value, session)
                     .map_err(|e| invalid(format!("cannot switch to {value}: {e}")))?;
                 lock(&self.choices).mode = value.to_owned();
             }
             (controls::MODEL, Some(controls)) => {
                 controls
-                    .switch_model(value, &mut session)
+                    .switch_model(value, session)
                     .map_err(|e| invalid(format!("cannot switch to {value}: {e}")))?;
                 {
                     let mut choices = lock(&self.choices);
@@ -522,15 +536,13 @@ impl Shared {
                         let saved = store.load(&saved_id).map_err(|e| {
                             anyhow::anyhow!("no saved conversation {saved_id} for this workspace ({e})")
                         })?;
-                        created.session.restore(saved.messages, saved.marks);
-                        // What was sent fits the model it was made for.
-                        if saved.model == created.model {
-                            created.session.restore_view(saved.view);
-                        }
-                        Some((saved.created, saved.title))
+                        let known = (saved.created, saved.title.clone());
+                        created.session.resume(saved, &created.model);
+                        Some(known)
                     }
                 };
-                anyhow::Ok((created, saved))
+                let custom = created.session.custom_commands();
+                anyhow::Ok((created, saved, custom))
             })
             .await
             .map_err(|e| anyhow::anyhow!("session startup task failed: {e}"))
@@ -544,6 +556,7 @@ impl Shared {
                     controls,
                 },
                 saved,
+                custom,
             ) = match created {
                 Ok(created) => created,
                 Err(e) => {
@@ -564,7 +577,6 @@ impl Shared {
             if matches!(open, Open::Load(_)) {
                 replay(&session, &updates);
             }
-            let custom = session.custom_commands();
             let (created, title) = saved.unwrap_or_else(|| (smith_core::unix_now(), String::new()));
             let choices = Choices {
                 mode: session.approval().as_str().to_owned(),
@@ -573,7 +585,7 @@ impl Shared {
                 effort: session.config().effort,
             };
             let slot = Arc::new(Slot {
-                session: tokio::sync::Mutex::new(session),
+                session: Arc::new(tokio::sync::Mutex::new(session)),
                 running: Mutex::new(None),
                 prompts: AtomicU64::new(0),
                 terminals,
@@ -620,7 +632,7 @@ impl Shared {
                 custom
                     .commands
                     .iter()
-                    .filter(|c| !matches!(c.name.as_str(), "goal" | "compact" | "context"))
+                    .filter(|c| !BUILTIN_COMMANDS.contains(&c.name.as_str()))
                     .map(|c| {
                         let command = acp::AvailableCommand::new(&c.name, &c.description);
                         match &c.argument_hint {
@@ -743,25 +755,34 @@ impl Shared {
         &self,
         id: &acp::SessionId,
         responder: Responder<acp::DeleteSessionResponse>,
+        cx: &ConnectionTo<Client>,
     ) -> Result<(), Error> {
         let was_open = self.slot(id).is_some();
         self.close(id);
-        let deleted = match self.factory.state_dir() {
-            Some(state) => SessionStore::delete_everywhere(&state, &id.0),
-            None => Ok(false),
-        };
-        match deleted {
-            Ok(true) => responder.respond(acp::DeleteSessionResponse::new()),
-            Ok(false) if was_open => responder.respond(acp::DeleteSessionResponse::new()),
-            Ok(false) => responder.respond_with_error(error(
-                ErrorCode::INVALID_PARAMS,
-                format!("no saved session {}", id.0),
-            )),
-            Err(e) => responder.respond_with_error(error(
-                ErrorCode::INTERNAL_ERROR,
-                format!("cannot delete session {}: {e}", id.0),
-            )),
-        }
+        let (state, id) = (self.factory.state_dir(), id.clone());
+        // Looks through every workspace's saved files: off the dispatch loop.
+        cx.spawn(async move {
+            let name = id.0.clone();
+            let deleted = tokio::task::spawn_blocking(move || match state {
+                Some(state) => SessionStore::delete_everywhere(&state, &name),
+                None => Ok(false),
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            match deleted {
+                Ok(found) if found || was_open => {
+                    responder.respond(acp::DeleteSessionResponse::new())
+                }
+                Ok(_) => responder.respond_with_error(error(
+                    ErrorCode::INVALID_PARAMS,
+                    format!("no saved session {}", id.0),
+                )),
+                Err(e) => responder.respond_with_error(error(
+                    ErrorCode::INTERNAL_ERROR,
+                    format!("cannot delete session {}: {e}", id.0),
+                )),
+            }
+        })
     }
 
     fn list_sessions(
@@ -908,31 +929,47 @@ impl Shared {
     }
 }
 
+/// The commands smith itself answers in an editor; a custom command can't take their names.
+const BUILTIN_COMMANDS: [&str; 3] = ["goal", "compact", "context"];
+
+/// Reads the workspace's custom commands and the user's.
+async fn custom_commands(session: &Session) -> smith_core::Commands {
+    let template = session.commands_reader();
+    tokio::task::spawn_blocking(template)
+        .await
+        .unwrap_or_default()
+}
+
 /// Saves the conversation after a prompt and tells the client its title and when it was last active.
 async fn save(slot: &Slot, session_id: &acp::SessionId, updates: &Updates<'_>) {
-    let Some(store) = &slot.store else {
+    let Some(store) = slot.store.clone() else {
         return;
     };
-    let session = slot.session.lock().await;
+    let session = Arc::clone(&slot.session).lock_owned().await;
     if slot.closed.load(Ordering::Relaxed) || session.messages().is_empty() {
         return;
     }
-    if let Err(e) = store.save(
-        &session_id.0,
-        slot.created,
-        &lock(&slot.choices).model.clone(),
-        session.messages(),
-        session.prompt_marks(),
-        session.context_view(),
-    ) {
-        updates.notice(&format!(
-            "couldn't save the conversation in {}: {e}",
-            store.dir().display()
-        ));
+    let title = smith_core::title_of(session.messages());
+    let dir = store.dir().display().to_string();
+    let (id, created) = (session_id.0.clone(), slot.created);
+    let model = lock(&slot.choices).model.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        store.save(
+            &id,
+            created,
+            &model,
+            session.messages(),
+            session.prompt_marks(),
+            session.context_view(),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    if let Err(e) = saved {
+        updates.notice(&format!("couldn't save the conversation in {dir}: {e}"));
         return;
     }
     let mut info = acp::SessionInfoUpdate::new().updated_at(iso8601(smith_core::unix_now()));
-    let title = smith_core::title_of(session.messages());
     {
         let mut sent = lock(&slot.title);
         if !title.is_empty() && *sent != title {
@@ -1076,26 +1113,15 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
     };
     // Built-in `/goal`, `/compact` and `/context` are parsed strictly from `typed_text` (never from embedded file
     // context) and cannot be shadowed by untrusted project commands.
-    let matches_cmd = |t: &str, cmd: &str| {
-        t.trim_start()
-            .strip_prefix(cmd)
-            .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
-    };
-    let is_builtin = ["/goal", "/compact", "/context"]
-        .iter()
-        .any(|cmd| matches_cmd(typed_text, cmd));
-    let expanded = if is_builtin {
-        None
-    } else {
-        session.custom_commands().expand(typed_text)
+    let builtin =
+        smith_core::split_command(typed_text).filter(|(name, _)| BUILTIN_COMMANDS.contains(name));
+    let expanded = match builtin {
+        Some(_) => None,
+        None => custom_commands(&session).await.expand(typed_text),
     };
     // A custom command's prompt runs as a prompt, even if it starts with "/goal" (as in the TUI and exec).
-    let goal = match expanded
-        .is_none()
-        .then(|| typed_text.trim_start().strip_prefix("/goal"))
-        .flatten()
-    {
-        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+    let goal = match builtin {
+        Some(("goal", rest)) => {
             // A file name in an @-mention may contain `--until`: it mustn't become the check command.
             let offset = typed_text.len() - rest.len();
             let mentions: Vec<std::ops::Range<usize>> = parts
@@ -1115,12 +1141,7 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
     };
     let mut on_event = |event| updates.event(event);
     // `/compact [what to keep]`: the conversation replaced by its summary.
-    if expanded.is_none()
-        && let Some(focus) = typed_text
-            .trim_start()
-            .strip_prefix("/compact")
-            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
-    {
+    if let Some(("compact", focus)) = builtin {
         let message = match session.compact(focus, &mut on_event, cancel).await {
             Ok(done) => format!(
                 "Compacted the conversation (~{} → ~{} tokens). What the model now has:\n\n{}",
@@ -1137,12 +1158,7 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
     }
     // `/context [all]`: what fills the window, from what the session holds (no model call). A code block keeps
     // the bar and columns as they are; no line of the report starts with a fence.
-    if expanded.is_none()
-        && let Some(arg) = typed_text
-            .trim_start()
-            .strip_prefix("/context")
-            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
-    {
+    if let Some(("context", arg)) = builtin {
         let message = match arg.trim() {
             "" | "all" => format!(
                 "```text\n{}\n```\n",

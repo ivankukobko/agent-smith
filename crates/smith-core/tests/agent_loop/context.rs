@@ -754,3 +754,61 @@ async fn a_conversation_that_stops_fitting_midway_is_compacted_and_goes_on() {
         "the work goes on from the summary"
     );
 }
+
+fn counted(text: &str, thinking: usize, input_tokens: u64) -> Step {
+    use smith_providers::{FinishReason, StreamEvent, Usage};
+    let mut events = vec![StreamEvent::TextDelta(text.into())];
+    if thinking > 0 {
+        events.insert(
+            0,
+            StreamEvent::Thinking(ContentBlock::Thinking {
+                thinking: "hm ".repeat(thinking / 3),
+                signature: "s".into(),
+            }),
+        );
+    }
+    events.push(StreamEvent::Usage(Usage {
+        input_tokens,
+        output_tokens: 5,
+        ..Usage::default()
+    }));
+    events.push(StreamEvent::Finish(FinishReason::EndTurn));
+    Step::Events(events)
+}
+
+/// The reasoning dropped when the conversation is trimmed isn't sent, so it doesn't count when the estimate is
+/// fitted to the server's own figure.
+#[tokio::test]
+async fn the_estimate_is_learned_from_what_was_sent() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new([
+        counted("one", 9000, 0),
+        counted("two", 0, 1000),
+    ]));
+    let mut s = windowed(&fx, provider);
+    run(&mut s, &"long request ".repeat(900)).await;
+    run(&mut s, "2").await;
+    assert!(s.context_view().is_some(), "trimmed");
+    let used = s.context_breakdown().used;
+    assert!((900..=1100).contains(&used), "{used} of 1000");
+}
+
+/// A model loaded again with a larger context gets back what was trimmed for the smaller one.
+#[tokio::test]
+async fn a_larger_loaded_context_brings_back_what_was_trimmed() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new(
+        ["1", "2", "3", "4", "5"].map(Step::text),
+    ));
+    let answers = [6000, 6000, 6000, 6000, 64_000].map(Some);
+    let probe = Loaded(std::sync::Mutex::new(answers.into()));
+    let mut s = windowed(&fx, provider.clone()).with_context_probe(Arc::new(probe), None);
+    let long = "long request ".repeat(600);
+    for _ in 0..4 {
+        run(&mut s, &long).await;
+    }
+    assert!(s.context_view().is_some(), "trimmed to 6000");
+    run(&mut s, "last").await;
+    let sent = provider.requests()[4].messages[0].text();
+    assert_eq!(sent, long);
+}

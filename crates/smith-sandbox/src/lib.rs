@@ -605,10 +605,17 @@ pub fn literal_prefix(pattern: &str) -> Option<PathBuf> {
     }
     let mut prefix = PathBuf::from("/");
     for part in pattern.split('/').filter(|p| !p.is_empty()) {
-        if part.contains(['*', '?', '[', '{']) {
-            break;
+        // `\[` is the character itself: a home directory can have one in its name.
+        let mut literal = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' | '?' | '[' | '{' => return Some(prefix),
+                '\\' => literal.push(chars.next().unwrap_or(c)),
+                c => literal.push(c),
+            }
         }
-        prefix.push(part);
+        prefix.push(literal);
     }
     Some(prefix)
 }
@@ -670,6 +677,10 @@ mod tests {
         );
         assert_eq!(literal_prefix("/home/*/x"), Some(PathBuf::from("/home")));
         assert_eq!(literal_prefix("**/.env"), None);
+        assert_eq!(
+            literal_prefix(r"/home/dev\[1\]/.ssh/**"),
+            Some(PathBuf::from("/home/dev[1]/.ssh"))
+        );
     }
 
     #[test]

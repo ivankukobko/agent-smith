@@ -275,6 +275,15 @@ fn metadata_for_another_server_or_issuer_is_refused() {
     assert!(error.contains("other.example"), "{error}");
     assert_eq!(paths, ["/mcp", "/.well-known/oauth-protected-resource/mcp"]);
 
+    // A sign-in page that isn't https: the browser doesn't go there.
+    let mut plain = server.clone();
+    plain["authorization_endpoint"] = json!("http://192.168.0.9/authorize");
+    let (error, _) = sign_in_refused([
+        json!({"resource": "{{url}}/mcp", "authorization_servers": ["{{url}}"]}),
+        plain,
+    ]);
+    assert!(error.contains("192.168.0.9"), "{error}");
+
     // Authorization server metadata that names another issuer (RFC 8414 §3.3).
     let mut posing = server;
     posing["issuer"] = json!("https://auth.other.example");

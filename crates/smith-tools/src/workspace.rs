@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use cap_std::fs::Dir;
 use smith_policy::PathGuard;
+use smith_util::{lock, nofollow};
 
 use crate::ToolError;
 use crate::checkpoint::{CheckpointStore, Recorder};
@@ -18,8 +19,6 @@ use crate::file_cache::{Before, FileCache};
 /// Files larger than this are refused by `read_file` and skipped by `grep`.
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The directory the agent works in. All built-in file access goes through a `cap_std::fs::Dir`, so `..`,
-/// absolute paths and symlinks cannot reach outside it, plus the read/write deny globs from policy.
 /// One replacement by `edit_file`, in 1-based lines of the file as it was before the edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineMove {
@@ -30,6 +29,8 @@ pub struct LineMove {
     pub delta: isize,
 }
 
+/// The directory the agent works in. All built-in file access goes through a `cap_std::fs::Dir`, so `..`,
+/// absolute paths and symlinks cannot reach outside it, plus the read/write deny globs from policy.
 #[derive(Debug)]
 pub struct Workspace {
     root: PathBuf,
@@ -146,7 +147,6 @@ impl Workspace {
         Some(id)
     }
 
-    /// Canonical absolute root.
     /// Before a command: brings the cache of file contents up to date, so [`Workspace::after_command`] can
     /// checkpoint what the command changes. `None` when nothing is being checkpointed (no store, or no prompt
     /// started one) or the workspace has too many files.
@@ -156,7 +156,7 @@ impl Workspace {
         let files = self.walk_files(&self.root);
         let mut cache = lock(&self.file_cache);
         let cache = cache.get_or_insert_with(|| FileCache::new(store.dir().join("files")));
-        cache.before(&self.root, &files).ok().flatten()
+        cache.before(&self.root, &self.dir, &files).ok().flatten()
     }
 
     /// After a command: saves the original of every file it changed, removed or created in the prompt's
@@ -203,6 +203,7 @@ impl Workspace {
         notes
     }
 
+    /// Canonical absolute root.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -257,6 +258,8 @@ impl Workspace {
             return Ok(self.root.clone());
         };
         let rel = self.relative(input)?;
+        // Before anything touches it: whether a denied path exists isn't told either.
+        self.check_read(&rel)?;
         let shown = Self::display(&rel);
         let io_err = |e: io::Error| match e.kind() {
             io::ErrorKind::NotFound => ToolError::NotFound(shown.clone()),
@@ -539,7 +542,7 @@ impl Workspace {
         let Some(recorder) = recorder.as_mut() else {
             return Ok(());
         };
-        let original = match self.dir.read(resolved) {
+        let original = match nofollow::read(&self.dir, resolved, MAX_FILE_BYTES) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -675,6 +678,14 @@ impl Workspace {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// A hash of what the file `rel` holds now, to tell whether something changed it; `None` when it can't be
+    /// read (see [`Workspace::read_text`]).
+    pub fn fingerprint(&self, rel: &Path) -> Option<String> {
+        let resolved = self.resolve_readable_file(rel).ok()?;
+        let bytes = nofollow::read(&self.dir, &resolved, MAX_FILE_BYTES).ok()?;
+        Some(smith_util::sha256_hex(&bytes))
+    }
+
     /// A directory to walk, checked to be inside the workspace after resolving symlinks.
     pub fn walk_base(&self, rel: &Path) -> Result<PathBuf, ToolError> {
         let shown = Self::display(rel);
@@ -731,10 +742,6 @@ fn io_error(shown: &str, e: io::Error) -> ToolError {
     } else {
         ToolError::Io(format!("{shown}: {e}"))
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn content_hash(text: &str) -> u64 {

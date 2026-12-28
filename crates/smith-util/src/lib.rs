@@ -1,8 +1,17 @@
-//! Small shared helpers (time, hex formatting, SHA-256, UTF-8 truncation) used across crates.
+//! Small shared helpers (time, hex formatting, SHA-256, UTF-8 truncation, careful file access) used across crates.
 
+pub mod nofollow;
+pub mod private;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+
+/// Locks `m`, also after a thread panicked while holding it: the data is still the last state written.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Lowercase hexadecimal encoding of `bytes`.
 pub fn hex_encode(bytes: &[u8]) -> String {

@@ -161,8 +161,9 @@ struct Word {
     quoted: bool,
     /// Length of `text` when the first quoted or escaped part began.
     first_quote: Option<usize>,
-    /// Where in `text` the last unquoted `{` (not `${`) is, for spotting brace expansion.
-    brace: Option<usize>,
+    /// Where in `text` each unquoted `{` still open is, innermost last, for spotting brace expansion; `None` for
+    /// a `${`, which closes with a `}` too.
+    braces: Vec<Option<usize>>,
 }
 
 impl Word {
@@ -449,6 +450,45 @@ const INLINE_CODE: &[(&str, &[&str])] = &[
     ("tclsh", &[]),
 ];
 
+/// Options of those interpreters whose value is the next argument, so it isn't the script yet
+/// (`python -W ignore -c …`, `node -r ./setup -e …`).
+const VALUE_BEFORE_CODE: &[(&str, &[&str])] = &[
+    ("python", &["-W", "-X", "--check-hash-based-pycs"]),
+    (
+        "node",
+        &[
+            "-r",
+            "--require",
+            "--import",
+            "--loader",
+            "--experimental-loader",
+            "-C",
+            "--conditions",
+            "--env-file",
+            "--input-type",
+            "--title",
+        ],
+    ),
+    (
+        "bun",
+        &[
+            "-r",
+            "--preload",
+            "--require",
+            "--import",
+            "--cwd",
+            "-c",
+            "--config",
+            "--env-file",
+        ],
+    ),
+    ("ruby", &["-r", "-I", "-C", "-E", "--encoding"]),
+    ("perl", &["-I"]),
+    ("php", &["-c", "-d", "-z"]),
+    ("lua", &["-l"]),
+    ("expect", &["-f"]),
+];
+
 /// Why `argv` runs code given on the command line, if it does: `python -c`, `node -e`, `perl -ne`, `deno eval`,
 /// or an `awk` program that runs commands or writes files.
 fn inline_code(program: &str, argv: &[Word]) -> Option<String> {
@@ -478,20 +518,34 @@ fn inline_code(program: &str, argv: &[Word]) -> Option<String> {
     if flags.is_empty() {
         return Some(format!("{name} runs inline code"));
     }
-    let inline = args()
-        // Options come before the script; `python x.py -c` passes `-c` to the script.
-        .take_while(|a| a.starts_with('-'))
-        .any(|a| {
-            flags.contains(&a)
-                || flags.iter().any(|f| f.starts_with("--") && a.starts_with(&format!("{f}=")))
-                // Short options cluster: `perl -ne`, `python -Bc`, `node -pe`.
-                || (!a.starts_with("--")
-                    && a.len() > 2
-                    && flags
-                        .iter()
-                        .filter(|f| f.len() == 2)
-                        .any(|f| a[1..].contains(&f[1..])))
-        });
+    let takes_value = VALUE_BEFORE_CODE
+        .iter()
+        .find(|(name, _)| *name == family)
+        .map_or(&[][..], |(_, options)| *options);
+    // Options, with their values, come before the script; `python x.py -c` passes `-c` to the script.
+    let mut before_script = Vec::new();
+    let mut rest = args();
+    while let Some(a) = rest.next().filter(|a| a.starts_with('-')) {
+        before_script.push(a);
+        // In a cluster (`-BW ignore`) the last letter is the one that takes the next argument.
+        if takes_value
+            .iter()
+            .any(|o| a == *o || (o.len() == 2 && !a.starts_with("--") && a.ends_with(&o[1..])))
+        {
+            rest.next();
+        }
+    }
+    let inline = before_script.into_iter().any(|a| {
+        flags.contains(&a)
+            || flags.iter().any(|f| f.starts_with("--") && a.starts_with(&format!("{f}=")))
+            // Short options cluster: `perl -ne`, `python -Bc`, `node -pe`.
+            || (!a.starts_with("--")
+                && a.len() > 2
+                && flags
+                    .iter()
+                    .filter(|f| f.len() == 2)
+                    .any(|f| a[1..].contains(&f[1..])))
+    });
     inline.then(|| format!("{program} runs inline code"))
 }
 
@@ -787,9 +841,7 @@ impl<'a> PosixLexer<'a> {
         let parameter = self.i > 0
             && self.chars[self.i - 1] == '$'
             && (self.i < 2 || self.chars[self.i - 2] != '\\');
-        if !parameter {
-            w.brace = Some(w.text.len());
-        }
+        w.braces.push((!parameter).then_some(w.text.len()));
         w.text.push('{');
         self.i += 1;
     }
@@ -798,7 +850,7 @@ impl<'a> PosixLexer<'a> {
         let w = self.cur.get_or_insert_with(Word::default);
         // `{a,b}` and `{1..3}` become several words, so the argv seen here isn't what runs
         // (`{rm,-rf}`, `git {push,origin}`); `{}` and `{x}` stay as they are.
-        if let Some(start) = w.brace.take() {
+        if let Some(Some(start)) = w.braces.pop() {
             let inner = &w.text[start + 1..];
             if inner.contains(',') || inner.contains("..") {
                 set(self.opaque, "it uses brace expansion");
@@ -1092,6 +1144,9 @@ mod tests {
             "touch f{1..3}",
             "echo x > {a,b}",
             "echo \\${a,b}",
+            "git {push,{x}}",
+            "git {{x},push}",
+            "git {${X},push}",
         ] {
             assert!(opaque(line).contains("brace"), "{line}");
         }
@@ -1145,6 +1200,11 @@ mod tests {
             "python3.12 -Bc 'print(1)'",
             "node --eval=1",
             "perl -ne 'print' f",
+            "python3 -W ignore -c 'print(1)'",
+            "python3 -BW ignore -c 'print(1)'",
+            "node -r ./setup.js -e 'process.exit()'",
+            "ruby -r json -e 'p 1'",
+            "php -d x=1 -r 'echo 1;'",
             "deno eval 'Deno.exit()'",
             "awk 'BEGIN { system(\"id\") }'",
             "ls | awk '{ print > \"out\" }'",
@@ -1167,6 +1227,9 @@ mod tests {
             "bun test",
             "deno test",
             "ruby -Ilib test.rb",
+            "ruby -I lib test.rb -e",
+            "python3 -W ignore script.py -c x",
+            "node -r ./setup.js build.js -e production",
             "ps aux | awk '{print $2}'",
             "awk -F, '$3 > 100' data.csv",
             "export RUST_LOG=debug && cargo run",

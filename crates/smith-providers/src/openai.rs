@@ -370,7 +370,18 @@ impl Decoder for OpenAiDecoder {
     }
 
     fn finish(&mut self, out: &mut VecDeque<Result<StreamEvent, ProviderError>>) {
-        // Servers that omit `[DONE]` still end cleanly.
+        // Servers that omit `[DONE]` still end cleanly, after a `finish_reason`. With neither, the connection was
+        // closed in the middle of the answer: half an answer, or half a tool call, must not pass for a whole one.
+        if !self.flushed && self.finish.is_none() {
+            self.flushed = true;
+            if let Some(usage) = self.last_usage.take() {
+                out.push_back(Ok(StreamEvent::Usage(usage)));
+            }
+            out.push_back(Err(ProviderError::Protocol(
+                "the stream ended before the response was complete".into(),
+            )));
+            return;
+        }
         self.flush(out);
     }
 }

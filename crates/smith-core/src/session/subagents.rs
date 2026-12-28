@@ -6,14 +6,16 @@ use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::Session;
+use smith_tools::AuditEvent;
+
+use super::{Keep, Session, record, redact_and_cut};
 use crate::{AgentEvent, StopReason};
 
 impl Session {
     /// Runs a `subagent` call: a fresh session with this one's settings (no subagents of its own) does the
     /// task; its final answer is the result. Its usage and tool calls count towards this session's, its edits
     /// join this prompt's checkpoints (so `/undo` and `/rewind` cover them), and its tool calls are shown.
-    pub(super) fn run_subagent<'a>(
+    fn run_subagent<'a>(
         &'a mut self,
         id: &'a str,
         input: &'a Value,
@@ -45,8 +47,9 @@ impl Session {
             sub.cost = self.cost;
             sub.tool_calls = self.tool_calls;
             sub.acted = self.acted;
-            // The subagent takes the workspace lock itself when it changes something.
-            self.edit_guard = None;
+            // The workspace lock goes along if this prompt holds it, and comes back with whatever the subagent
+            // took: no other chat changes the workspace in the middle of a prompt.
+            sub.edit_guard = self.edit_guard.take();
             let parent_context_tokens = self.last_context_tokens;
             let mut forward = |event: AgentEvent| match event {
                 AgentEvent::ToolCall {
@@ -89,7 +92,11 @@ impl Session {
                 // Its text, thinking and to-do list stay its own.
                 _ => {}
             };
-            let result = sub.run(&prompt, &mut forward, cancel).await;
+            // Not `run`, which would let go of the lock at the end.
+            let result = sub
+                .run_prompt(&prompt, Vec::new(), &mut forward, cancel)
+                .await;
+            self.edit_guard = sub.edit_guard.take();
             self.usage = sub.usage;
             self.cost = sub.cost;
             self.tool_calls = sub.tool_calls;
@@ -99,12 +106,13 @@ impl Session {
                 .iter()
                 .flat_map(|m| m.checkpoints.clone())
                 .collect();
-            if let Some(mark) = self.marks.last_mut() {
-                mark.checkpoints.extend(checkpoints);
+            if let Some(label) = self.marks.last().map(|m| m.text.clone()) {
                 // Start a fresh parent checkpoint so any subsequent parent edits record *after*
                 // the subagent's checkpoints in chronological order for rewind.
-                if let Some(next_cp) = self.workspace.begin_checkpoint(&mark.text) {
-                    mark.checkpoints.push(next_cp);
+                let next = self.begin_checkpoint(&label).await;
+                if let Some(mark) = self.marks.last_mut() {
+                    mark.checkpoints.extend(checkpoints);
+                    mark.checkpoints.extend(next);
                 }
             }
             match result {
@@ -127,5 +135,58 @@ impl Session {
                 Err(e) => (format!("the subagent failed: {e}"), true),
             }
         })
+    }
+
+    /// A `subagent` call with what every other call gets: a line in the audit log before and after, and its
+    /// output within `cap`. (Its own tool calls go through the policy and the audit log one by one.)
+    pub(super) async fn audited_subagent(
+        &mut self,
+        id: &str,
+        input: &Value,
+        deadline: Instant,
+        cap: usize,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> (String, bool) {
+        let event_id = self.scoped_id(id);
+        let name = crate::SUBAGENT_TOOL;
+        if let Some(audit) = &self.audit {
+            let event = AuditEvent::Decision {
+                input: input.clone(),
+                decision: "allow".into(),
+                reason: "a subagent changes nothing itself; its calls are checked one by one"
+                    .into(),
+                approved: None,
+            };
+            if let Err(e) = record(audit, &event_id, name, event).await {
+                return (
+                    format!(
+                        "not run: cannot write the audit log {}: {e}",
+                        audit.path().display()
+                    ),
+                    true,
+                );
+            }
+        }
+        let started = Instant::now();
+        let (output, is_error) = self
+            .run_subagent(id, input, deadline, on_event, cancel)
+            .await;
+        let output = redact_and_cut(&self.redactor, output, cap, Keep::MostlyHead);
+        if let Some(audit) = &self.audit {
+            let event = AuditEvent::Result {
+                ok: !is_error,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                output_bytes: output.len(),
+                error: is_error.then(|| smith_tools::error_head(&output)),
+            };
+            if let Err(e) = record(audit, &event_id, name, event).await {
+                eprintln!(
+                    "smith: cannot write the audit log {}: {e}",
+                    audit.path().display()
+                );
+            }
+        }
+        (output, is_error)
     }
 }

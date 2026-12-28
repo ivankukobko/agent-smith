@@ -167,6 +167,9 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
 pub(crate) struct ResponsesDecoder {
     /// Message items whose text came as deltas (so it isn't sent again when the item is done).
     streamed: HashSet<String>,
+    /// Whether the message item being streamed sends its deltas without saying which item they belong to, as
+    /// some OpenAI-compatible servers do.
+    streamed_unnamed: bool,
     called: bool,
     finished: bool,
 }
@@ -198,8 +201,11 @@ impl Decoder for ResponsesDecoder {
         match kind {
             "response.output_text.delta" => {
                 if let Some(delta) = text("delta") {
-                    if let Some(item) = text("item_id") {
-                        self.streamed.insert(item.to_owned());
+                    match text("item_id") {
+                        Some(item) => {
+                            self.streamed.insert(item.to_owned());
+                        }
+                        None => self.streamed_unnamed = true,
                     }
                     out.push_back(Ok(StreamEvent::TextDelta(delta.to_owned())));
                 }
@@ -299,7 +305,11 @@ impl ResponsesDecoder {
                 }
             }
             // Text that wasn't streamed as deltas.
-            "message" if !self.streamed.contains(s("id")) => {
+            "message" => {
+                let unnamed = std::mem::take(&mut self.streamed_unnamed);
+                if unnamed || self.streamed.contains(s("id")) {
+                    return;
+                }
                 for part in item["content"].as_array().into_iter().flatten() {
                     if let Some(text) = part
                         .get("text")
@@ -333,5 +343,32 @@ mod tests {
         ] {
             assert_eq!(reasons(model), reasoning, "{model}");
         }
+    }
+
+    #[test]
+    fn text_streamed_without_an_item_id_is_not_repeated() {
+        let mut decoder = ResponsesDecoder::default();
+        let mut out = VecDeque::new();
+        for data in [
+            r#"{"type":"response.output_text.delta","delta":"one"}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"message","id":"m1","content":[{"type":"output_text","text":"one"}]}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"message","id":"m2","content":[{"type":"output_text","text":"two"}]}}"#,
+        ] {
+            decoder.on_event(
+                SseEvent {
+                    event: None,
+                    data: data.into(),
+                },
+                &mut out,
+            );
+        }
+        let text: Vec<String> = out
+            .into_iter()
+            .filter_map(|e| match e {
+                Ok(StreamEvent::TextDelta(t)) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, ["one", "two"]);
     }
 }

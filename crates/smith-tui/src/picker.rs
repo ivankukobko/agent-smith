@@ -2,23 +2,9 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use smith_core::Choice;
+
 use crate::complete;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Choice {
-    pub label: String,
-    /// Shown dimmed after the label.
-    pub detail: String,
-}
-
-impl Choice {
-    pub fn new(label: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            detail: detail.into(),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Picker {

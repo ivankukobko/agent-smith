@@ -108,7 +108,6 @@ struct AuthFile {
 }
 
 static AUTH_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static AUTH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl AuthStore {
@@ -123,16 +122,12 @@ impl AuthStore {
     }
 
     pub fn get(&self, target: &OAuthTarget) -> io::Result<Option<Credentials>> {
-        let _lock = AUTH_FILE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = smith_util::lock(&AUTH_FILE_LOCK);
         Ok(self.load()?.servers.remove(&target.key()))
     }
 
     pub fn put(&self, target: &OAuthTarget, credentials: Credentials) -> io::Result<()> {
-        let _lock = AUTH_FILE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = smith_util::lock(&AUTH_FILE_LOCK);
         let mut file = self.load()?;
         file.servers.insert(target.key(), credentials);
         self.save(&file)
@@ -140,9 +135,7 @@ impl AuthStore {
 
     /// Forgets the server's tokens; whether there were any.
     pub fn remove(&self, target: &OAuthTarget) -> io::Result<bool> {
-        let _lock = AUTH_FILE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = smith_util::lock(&AUTH_FILE_LOCK);
         let mut file = self.load()?;
         let had = file.servers.remove(&target.key()).is_some();
         if had {
@@ -168,32 +161,8 @@ impl AuthStore {
                 let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
             }
         }
-        let seq = AUTH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self
-            .path
-            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         let bytes = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
-        let write = (|| -> io::Result<()> {
-            let mut out = options.open(&tmp)?;
-            out.write_all(&bytes)?;
-            out.sync_all()
-        })();
-        if let Err(e) = write {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = fs::rename(&tmp, &self.path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+        smith_util::private::write_atomic(&self.path, &bytes)
     }
 }
 
@@ -269,8 +238,17 @@ pub fn login(
     } else {
         target.scopes.join(" ")
     };
-    let mut authorize = Url::parse(&server.authorization_endpoint)
-        .map_err(|e| McpError::Protocol(format!("bad authorization endpoint: {e}")))?;
+    // A server on the internet mustn't send the browser to this machine or the local network, even by a name that
+    // leads there.
+    let mut authorize = runtime()
+        .block_on(async {
+            tokio::time::timeout(
+                OAUTH_HTTP_TIMEOUT,
+                client.checked_page(&server.authorization_endpoint),
+            )
+            .await
+        })
+        .map_err(|_| McpError::Timeout(OAUTH_HTTP_TIMEOUT))??;
     {
         let mut query = authorize.query_pairs_mut();
         query
@@ -829,6 +807,17 @@ impl OAuthTokens {
         })
     }
 
+    /// Runs `f`, which reads or writes the token file, away from the runtime's few worker threads.
+    async fn stored<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&AuthStore, &OAuthTarget) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let (store, target) = (self.store.clone(), self.target.clone());
+        tokio::task::spawn_blocking(move || f(&store, &target))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e)))
+    }
+
     fn hint(&self, what: &str) -> String {
         format!(
             "{what}; sign in again with `smith mcp login {}`",
@@ -842,8 +831,8 @@ impl TokenSource for OAuthTokens {
         Box::pin(async move {
             let _one = self.refreshing.lock().await;
             let credentials = self
-                .store
-                .get(&self.target)
+                .stored(|store, target| store.get(target))
+                .await
                 .map_err(|e| format!("cannot read {}: {e}", self.store.path().display()))?
                 .ok_or_else(|| self.hint("not signed in"))?;
             let fresh = credentials
@@ -887,8 +876,8 @@ impl TokenSource for OAuthTokens {
                 expires_at: tokens.expires_at,
                 ..credentials
             };
-            self.store
-                .put(&self.target, updated)
+            self.stored(move |store, target| store.put(target, updated))
+                .await
                 .map_err(|e| format!("cannot save the refreshed tokens: {e}"))?;
             Ok(access_token)
         })
@@ -1000,5 +989,30 @@ mod tests {
         let a = random_token(32).expect("random");
         assert_eq!(a.len(), 43);
         assert_ne!(a, random_token(32).expect("random"));
+    }
+
+    #[tokio::test]
+    async fn the_browser_is_not_sent_to_the_local_network() {
+        let public: &[std::net::IpAddr] = &["93.184.215.14".parse().expect("ip")];
+        let private: &[std::net::IpAddr] = &["10.0.0.1".parse().expect("ip")];
+        let egress = smith_tools::Egress::with_hosts(
+            false,
+            &[("mcp.example.com", public), ("router.example.com", private)],
+        );
+        let resource = Url::parse("https://mcp.example.com/mcp").expect("url");
+        let client = OAuthHttp::with_egress(&resource, egress)
+            .await
+            .expect("client");
+        assert!(
+            client
+                .checked_page("https://mcp.example.com/authorize")
+                .await
+                .is_ok()
+        );
+        let refused = client
+            .checked_page("https://router.example.com/reboot")
+            .await
+            .expect_err("refused");
+        assert!(refused.to_string().contains("10.0.0.1"));
     }
 }

@@ -6,7 +6,7 @@
 //! by creation time. Nothing here depends on git.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -255,50 +255,14 @@ fn is_valid_blob_name(name: &str) -> bool {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
+    let mut file = smith_util::private::create(path)?;
     file.write_all(bytes)?;
     file.sync_data()
 }
 
-/// Writes `bytes` to `path` (0600) through a temporary file, so a reader never sees half of it.
-pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = write_private(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
-}
-
 fn write_manifest(dir: &Path, manifest: &Manifest) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let tmp = dir.join(format!(
-        "{MANIFEST}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
     let json = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
-    let write_res = (|| -> io::Result<()> {
-        write_private(&tmp, &json)?;
-        fs::rename(&tmp, dir.join(MANIFEST))
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    smith_util::private::write_atomic(&dir.join(MANIFEST), &json)
 }
 
 /// Sortable and unique across processes: milliseconds, zero-padded process id and counter.

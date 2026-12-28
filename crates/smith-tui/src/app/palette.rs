@@ -3,7 +3,8 @@
 use smith_config::ApprovalMode;
 
 use super::{Action, App, Mode, PickerKind, custom_detail};
-use crate::picker::{Choice, Picker};
+use crate::picker::Picker;
+use smith_core::Choice;
 
 /// An item in the `Ctrl+P` command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]

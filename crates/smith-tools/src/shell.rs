@@ -22,6 +22,7 @@ use smith_policy::{
     Action, ShellSyntax, ToolKind, expand_tilde, normalize_program_name, parse_command_line_with,
 };
 use smith_sandbox::Sandbox;
+use smith_util::lock;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::editor::{Editor, TerminalCommand};
@@ -299,7 +300,12 @@ impl Tool for Shell {
             if args.command.trim().is_empty() {
                 return Err(ToolError::InvalidInput("command is empty".into()));
             }
-            let dir = ws.command_dir(args.cwd.as_deref())?;
+            let dir = {
+                let (ws, cwd) = (ws.clone(), args.cwd.clone());
+                tokio::task::spawn_blocking(move || ws.command_dir(cwd.as_deref()))
+                    .await
+                    .map_err(|e| ToolError::Failed(e.to_string()))??
+            };
             let timeout = Duration::from_secs(
                 args.timeout_secs
                     .unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -337,7 +343,12 @@ impl Tool for Shell {
                 }
             };
             // Protected paths first, so a hook the command planted (and smith removed) isn't checkpointed.
-            let mut notes = guard.map(|g| g.restore()).unwrap_or_default();
+            let mut notes = match guard {
+                Some(guard) => tokio::task::spawn_blocking(move || guard.restore())
+                    .await
+                    .unwrap_or_else(|e| vec![format!("could not check the protected paths: {e}")]),
+                None => Vec::new(),
+            };
             if unsandboxed {
                 notes.push("ran outside the sandbox, as the user approved".into());
             } else if escalation
@@ -597,7 +608,18 @@ fn proxy_has_credentials(key: &str, value: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
         "http_proxy" | "https_proxy"
-    ) && url::Url::parse(value).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
+    ) && {
+        // Programs also take a proxy without a scheme (`user:pass@proxy:3128`), as an http one.
+        let url = if value.contains("://") {
+            url::Url::parse(value)
+        } else {
+            url::Url::parse(&format!("http://{value}"))
+        };
+        // What doesn't parse can't be checked, unless it has no place for credentials.
+        url.map_or(value.contains('@'), |u| {
+            !u.username().is_empty() || u.password().is_some()
+        })
+    }
 }
 
 /// The raw command line for `cmd.exe /C <command>`, so quotes in the command reach cmd as written.
@@ -876,10 +898,6 @@ impl Drop for Group {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 #[cfg(test)]
 mod cmd_exe_tests {
     use super::*;
@@ -921,5 +939,25 @@ mod live_tests {
         task.await.expect("reader");
         let text: String = shown.lock().expect("lock").concat();
         assert_eq!(text, "café!\n");
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn credentials_in_a_proxy_are_found_with_and_without_a_scheme() {
+        for value in [
+            "http://user:pass@proxy:3128",
+            "user:pass@proxy:3128",
+            "token@proxy:3128",
+            "http://user:p ss@[bad",
+        ] {
+            assert!(proxy_has_credentials("HTTPS_PROXY", value), "{value}");
+        }
+        for value in ["http://proxy:3128", "proxy:3128", "10.0.0.1:3128"] {
+            assert!(!proxy_has_credentials("http_proxy", value), "{value}");
+        }
     }
 }

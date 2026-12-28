@@ -4,8 +4,8 @@
 //! management rewrites old messages, so appending wouldn't do). Transcripts hold whatever the model read, secrets
 //! included: the directory is 0700 and the files 0600 on Unix, and only the newest `keep` per workspace stay.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -103,7 +103,6 @@ impl SessionStore {
         marks: &[crate::PromptMark],
         view: Option<&crate::ContextView>,
     ) -> io::Result<()> {
-        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
         let path = self.path(id)?;
         if messages.is_empty() {
             return Ok(());
@@ -122,22 +121,7 @@ impl SessionStore {
         };
         let json = serde_json::to_vec(&saved).map_err(io::Error::other)?;
         self.make_dir()?;
-        let tmp = self.dir.join(format!(
-            ".{id}.{}.{}.tmp",
-            std::process::id(),
-            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = (|| -> io::Result<()> {
-            let mut file = private_new_file(&tmp)?;
-            file.write_all(&json)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &path)
-        })();
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+        smith_util::private::write_atomic(&path, &json)?;
         self.prune(id);
         Ok(())
     }
@@ -308,17 +292,6 @@ pub fn title_of(messages: &[Message]) -> String {
         title = "(no prompt)".to_owned();
     }
     title
-}
-
-fn private_new_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
 }
 
 #[cfg(test)]

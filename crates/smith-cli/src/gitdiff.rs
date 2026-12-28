@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use smith_policy::PathGuard;
 use smith_sandbox::Sandbox;
+use smith_util::nofollow;
 
 /// Untracked files shown in full, at most; larger ones are only listed.
 const MAX_UNTRACKED: usize = 20;
@@ -131,28 +132,20 @@ pub(crate) fn workspace_diff(
         sandbox,
     )?;
     let files: Vec<&str> = untracked.split('\0').filter(|f| !f.is_empty()).collect();
+    let dir = nofollow::open_root(root).ok();
     for (i, file) in files.iter().enumerate() {
         let path = root.join(file);
         if guard.is_some_and(|g| g.is_read_denied(&path)) {
             out.push_str(&format!("+++ b/{file} (untracked; read-denied)\n"));
             continue;
         }
-        // Check symlink_metadata (not metadata) so untracked symlinks can never pull in files outside the repo.
-        let regular_small = std::fs::symlink_metadata(&path)
-            .is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_UNTRACKED_BYTES);
-        let text = if i < MAX_UNTRACKED && regular_small {
-            std::fs::File::open(&path).ok().and_then(|f| {
-                let mut bytes = Vec::new();
-                f.take(MAX_UNTRACKED_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                (bytes.len() as u64 <= MAX_UNTRACKED_BYTES)
-                    .then(|| String::from_utf8(bytes).ok())
-                    .flatten()
-            })
-        } else {
-            None
-        };
+        // Without following links, so an untracked symlink (or a file or folder swapped for one meanwhile) can
+        // never pull in files outside the repo.
+        let text = dir
+            .as_ref()
+            .filter(|_| i < MAX_UNTRACKED)
+            .and_then(|dir| nofollow::read(dir, Path::new(file), MAX_UNTRACKED_BYTES).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok());
         match text {
             Some(text) => out.push_str(&smith_tools::unified_diff(file, "", &text)),
             None => out.push_str(&format!("+++ b/{file} (untracked; not shown)\n")),
@@ -230,6 +223,23 @@ mod tests {
             diff.contains("more bytes of git output left out"),
             "{}",
             &diff[diff.len() - 200..]
+        );
+    }
+
+    /// git lists what is in a folder; by the time it is read, the folder can be a link to another one.
+    #[cfg(unix)]
+    #[test]
+    fn untracked_links_are_listed_but_not_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).expect("mkdir");
+        run(&root, &["init", "-q"]);
+        std::fs::write(tmp.path().join("key"), "hunter2\n").expect("write");
+        std::os::unix::fs::symlink(tmp.path().join("key"), root.join("link")).expect("link");
+        let diff = workspace_diff(&root, None, None).expect("diff");
+        assert!(
+            diff.contains("+++ b/link (untracked; not shown)") && !diff.contains("hunter2"),
+            "{diff}"
         );
     }
 }

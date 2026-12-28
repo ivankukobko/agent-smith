@@ -400,7 +400,25 @@ impl Session {
 
     /// The custom slash commands for this workspace, read from disk now (so new files show up at once).
     pub fn custom_commands(&self) -> crate::Commands {
-        crate::load_commands(self.workspace.root(), self.user_commands.as_deref())
+        self.commands_reader()()
+    }
+
+    /// [`Session::custom_commands`], to run on another thread.
+    pub fn commands_reader(&self) -> impl FnOnce() -> crate::Commands + Send + use<> {
+        let (root, user) = (
+            self.workspace.root().to_path_buf(),
+            self.user_commands.clone(),
+        );
+        move || crate::load_commands(&root, user.as_deref())
+    }
+
+    /// Starts a checkpoint of the workspace's files, labelled `label`; its id.
+    async fn begin_checkpoint(&self, label: &str) -> Option<String> {
+        let (workspace, label) = (self.workspace.clone(), label.to_owned());
+        tokio::task::spawn_blocking(move || workspace.begin_checkpoint(&label))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Records every tool call's decision and outcome in `log`. A call whose decision can't be recorded
@@ -549,6 +567,11 @@ impl Session {
         let current = self.config.context_window;
         if current == Some(window) {
             return;
+        }
+        // What this session sent was fitted to the old window. (A view restored with the conversation stays: nothing
+        // was sent yet, and the server may still hold what it computed for it.)
+        if self.last_context_tokens > 0 {
+            self.view = None;
         }
         self.config.context_window = Some(window);
         self.budget = Some(match &self.budget {
@@ -796,7 +819,14 @@ impl Session {
     ) -> Result<TurnReport, CoreError> {
         self.check_loaded_context(on_event).await;
         self.compact_if_full(prompt, on_event, cancel).await;
-        let skills = self.skills();
+        let (root, user) = (
+            self.workspace.root().to_path_buf(),
+            self.user_skills.clone(),
+        );
+        let skills =
+            tokio::task::spawn_blocking(move || crate::load_skills(&root, user.as_deref()))
+                .await
+                .unwrap_or_default();
         for problem in &skills.problems {
             if !self.skills.problems.contains(problem) {
                 on_event(AgentEvent::Notice {
@@ -834,7 +864,7 @@ impl Session {
             self.push_user_block(image);
         }
         self.push_user_text(prompt);
-        let checkpoint = self.workspace.begin_checkpoint(&label);
+        let checkpoint = self.begin_checkpoint(&label).await;
         self.marks.push(PromptMark {
             text: label,
             messages: rollback.0,
@@ -1418,7 +1448,14 @@ impl Session {
         }
         let subagent = if name == crate::SUBAGENT_TOOL && self.subagents {
             let done = self
-                .run_subagent(id, &input, bounds.deadline, on_event, cancel)
+                .audited_subagent(
+                    id,
+                    &input,
+                    bounds.deadline,
+                    bounds.output_cap,
+                    on_event,
+                    cancel,
+                )
                 .await;
             if cancel.is_cancelled() {
                 state.stop_after = Some(StopReason::Cancelled);
@@ -1454,6 +1491,10 @@ impl Session {
                 let notes = self
                     .after_edit_hooks(&summary.paths, on_event, cancel)
                     .await;
+                // The edit is done and keeps its result, but nothing comes after it.
+                if cancel.is_cancelled() {
+                    state.stop_after = Some(StopReason::Cancelled);
+                }
                 Some((output + &notes, false))
             }
             other => other,
@@ -1684,7 +1725,7 @@ impl Session {
                 reason: verdict.reason.clone(),
                 approved,
             };
-            if let Err(e) = audit.record(id, name, event) {
+            if let Err(e) = record(audit, id, name, event).await {
                 return (
                     format!(
                         "not run: cannot write the audit log {}: {e}",
@@ -1777,7 +1818,7 @@ impl Session {
                 error: is_error.then(|| smith_tools::error_head(&output)),
             };
             // The call has already happened; a lost result line is reported but doesn't change the outcome.
-            if let Err(e) = audit.record(id, name, event) {
+            if let Err(e) = record(audit, id, name, event).await {
                 eprintln!(
                     "smith: cannot write the audit log {}: {e}",
                     audit.path().display()
@@ -1786,6 +1827,19 @@ impl Session {
         }
         (output, is_error)
     }
+}
+
+/// Writes `event` to the audit log, away from the runtime's worker threads.
+async fn record(
+    audit: &Arc<AuditLog>,
+    id: &str,
+    name: &str,
+    event: AuditEvent,
+) -> std::io::Result<()> {
+    let (audit, id, name) = (Arc::clone(audit), id.to_owned(), name.to_owned());
+    tokio::task::spawn_blocking(move || audit.record(&id, &name, event))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
 }
 
 struct TurnStream {
@@ -1859,10 +1913,13 @@ fn thinking_prefix(model: &str, system: &str, tools: &[ToolDef]) -> u64 {
 }
 
 /// Whether a provider refused a request because of a reasoning block (Anthropic: "Invalid `signature` in
-/// `thinking` block").
+/// `thinking` block"; OpenAI: code `invalid_encrypted_content`, or a reasoning item "without its required
+/// following item").
 fn is_thinking_rejection(e: &smith_providers::ProviderError) -> bool {
     matches!(e, smith_providers::ProviderError::Http { status: 400, body, .. }
-        if body.contains("thinking") && body.contains("signature"))
+        if (body.contains("thinking") && body.contains("signature"))
+            || body.contains("invalid_encrypted_content")
+            || (body.contains("reasoning") && body.contains("required following item")))
 }
 
 /// Which end of a long tool result to keep more of.
@@ -2030,5 +2087,32 @@ mod tests {
         };
         // 40k plain at 1.0, 20k cached at 0.1, 40k written at 1.25.
         assert!((p.cost(written) - (0.04 + 0.002 + 0.05)).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    #[test]
+    fn refused_reasoning_is_recognized_for_each_provider() {
+        let refused = |status, body: &str| {
+            is_thinking_rejection(&smith_providers::ProviderError::Http {
+                status,
+                body: body.into(),
+                url: "https://api.example".into(),
+            })
+        };
+        assert!(refused(400, "Invalid `signature` in `thinking` block"));
+        assert!(refused(
+            400,
+            r#"{"error":{"message":"The encrypted content could not be verified.","code":"invalid_encrypted_content"}}"#
+        ));
+        assert!(refused(
+            400,
+            "Item 'rs_1' of type 'reasoning' was provided without its required following item."
+        ));
+        assert!(!refused(400, "reasoning_effort is not supported"));
+        assert!(!refused(500, "invalid_encrypted_content"));
     }
 }

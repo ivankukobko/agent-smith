@@ -110,6 +110,17 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("git", &["-D"]),
 ];
 
+/// Programs whose options are words after a single dash (`find -delete`), so letters aren't bundled.
+const SINGLE_DASH_LONG: &[&str] = &[
+    "find",
+    "terraform",
+    "tofu",
+    "go",
+    "java",
+    "openssl",
+    "ffmpeg",
+];
+
 /// The strict form, for `allow`: same program, and the rule's arguments are the first arguments of the command.
 pub(crate) fn prefix_match(rule: &[String], argv: &[String]) -> bool {
     !argv.is_empty()
@@ -132,11 +143,15 @@ pub(crate) fn meaning_match(rule: &[String], argv: &[String]) -> bool {
     if normalize_program_name(rule_program) != program {
         return false;
     }
-    let (words, flags): (Vec<&String>, Vec<&String>) = rule[1..]
+    // `--` is neither: `git checkout --` is about commands that have one, wherever it is.
+    let separator = rule[1..].iter().any(|a| a == "--");
+    let (flags, words): (Vec<&String>, Vec<&String>) = rule[1..]
         .iter()
-        .partition(|a| !is_flag(a) || a.as_str() == "--");
+        .filter(|a| *a != "--")
+        .partition(|a| is_flag(a));
     let parsed = Parsed::new(&program, &argv[1..]);
-    words.len() <= parsed.words.len()
+    (!separator || parsed.separator)
+        && words.len() <= parsed.words.len()
         && words.iter().zip(&parsed.words).all(|(w, a)| w == a)
         && flags.iter().all(|f| parsed.has_flag(&program, f))
 }
@@ -152,6 +167,8 @@ struct Parsed<'a> {
     short: Vec<char>,
     /// Long flags without a value (`--force=x` gives `--force`).
     long: Vec<&'a str>,
+    /// Whether there is a `--`.
+    separator: bool,
 }
 
 impl<'a> Parsed<'a> {
@@ -164,10 +181,12 @@ impl<'a> Parsed<'a> {
             words: Vec::new(),
             short: Vec::new(),
             long: Vec::new(),
+            separator: false,
         };
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             if arg == "--" {
+                out.separator = true;
                 out.words.extend(iter.by_ref());
                 break;
             }
@@ -207,6 +226,10 @@ impl<'a> Parsed<'a> {
         if let Some(long) = flag.strip_prefix("--") {
             let name = &flag[..2 + long.split_once('=').map_or(long.len(), |(n, _)| n.len())];
             return group(program, name).iter().any(|g| self.has_one(g));
+        }
+        // `-delete`, `-chdir=prod`: one option, not letters. Its value isn't compared, as with `--long=value`.
+        if SINGLE_DASH_LONG.contains(&program) || flag.contains('=') {
+            return self.has_one(flag.split_once('=').map_or(flag, |(name, _)| name));
         }
         // A short flag in the rule: every letter must be there (`-rf` = `-r` and `-f`).
         flag[1..].chars().all(|c| {
@@ -302,6 +325,23 @@ mod tests {
         ] {
             assert!(!deny(rule, cmd), "{rule} should not match {cmd}");
         }
+    }
+
+    #[test]
+    fn single_dash_words_and_separators_are_not_letters() {
+        assert!(deny("find -delete", "find . -name x -delete"));
+        assert!(
+            !deny("find -delete", "find . -type l -name x -depth"),
+            "its letters, but not the option"
+        );
+        assert!(deny("terraform -chdir=prod", "terraform -chdir=prod plan"));
+        assert!(deny(
+            "terraform -chdir=prod",
+            "terraform -no-color -chdir=prod plan"
+        ));
+        assert!(!deny("terraform -chdir=prod", "terraform plan"));
+        assert!(deny("git checkout --", "git -C sub checkout HEAD -- a.rs"));
+        assert!(!deny("git checkout --", "git -C sub checkout main"));
     }
 
     #[test]

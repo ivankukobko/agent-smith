@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use smith_config::{Config, ProviderKind};
-use smith_tui::{LoadedModel, Server};
+use smith_core::{LoadedModel, Server};
 
 /// How long loading a model may take.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -178,11 +178,15 @@ pub(crate) async fn reload_model(
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
-    let key = provider
-        .api_key
-        .as_ref()
-        .and_then(|k| k.resolve().ok())
-        .map(|s| s.expose().to_owned());
+    // The keyring may ask the user first.
+    let key = match provider.api_key.clone() {
+        Some(key) => tokio::task::spawn_blocking(move || key.resolve())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|s| s.expose().to_owned()),
+        None => None,
+    };
     let send = |request: reqwest::RequestBuilder| {
         let request = match &key {
             Some(key) => request.bearer_auth(key),

@@ -200,6 +200,18 @@ fn hash_string(s: &str) -> Value {
     Value::String(format!("<{} chars, sha256:{hex}…>", s.chars().count()))
 }
 
+/// Every string in `value`, however deep, as its length and hash.
+fn hash_strings(value: Value) -> Value {
+    match value {
+        Value::String(s) => hash_string(&s),
+        Value::Array(items) => Value::Array(items.into_iter().map(hash_strings).collect()),
+        Value::Object(map) => {
+            Value::Object(map.into_iter().map(|(k, v)| (k, hash_strings(v))).collect())
+        }
+        other => other,
+    }
+}
+
 /// Long strings and sensitive fields become their length and hash, recursively.
 fn redact(value: Value) -> Value {
     match value {
@@ -209,7 +221,7 @@ fn redact(value: Value) -> Value {
             map.into_iter()
                 .map(|(k, v)| {
                     let v = match v {
-                        Value::String(s) if is_sensitive_key(&k) => hash_string(&s),
+                        v if is_sensitive_key(&k) => hash_strings(v),
                         other => redact(other),
                     };
                     (k, v)
@@ -284,5 +296,16 @@ mod tests {
                 .expect("tail")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn everything_under_a_sensitive_key_is_hashed() {
+        let shown = redact(json!({
+            "password": ["hunter2", {"old": "hunter1"}],
+            "path": ["a.txt"],
+        }))
+        .to_string();
+        assert!(!shown.contains("hunter"), "{shown}");
+        assert!(shown.contains("a.txt"), "{shown}");
     }
 }

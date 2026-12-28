@@ -319,7 +319,7 @@ impl Session {
                 reason: reason.into(),
                 approved: None,
             };
-            if let Err(e) = audit.record(&id, "shell", event) {
+            if let Err(e) = super::record(audit, &id, "shell", event).await {
                 let output = format!(
                     "not run: cannot write the audit log {}: {e}",
                     audit.path().display()
@@ -396,7 +396,7 @@ impl Session {
                 output_bytes: output.len(),
                 error: (!passed).then(|| smith_tools::error_head(&output)),
             };
-            if let Err(e) = audit.record(&id, "shell", event) {
+            if let Err(e) = super::record(audit, &id, "shell", event).await {
                 eprintln!(
                     "smith: cannot write the audit log {}: {e}",
                     audit.path().display()

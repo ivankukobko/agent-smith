@@ -19,8 +19,9 @@ use futures_util::future::BoxFuture;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use reqwest::{Response, StatusCode, Url};
 use serde_json::{Value, json};
+use smith_util::lock;
 
-use crate::client::{MAX_MESSAGE_BYTES, McpError, Transport, lock, response_result};
+use crate::client::{MAX_MESSAGE_BYTES, McpError, Transport, response_result};
 
 /// How long a notification may take.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,15 +40,11 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// An HTTP client for MCP servers and their authorization servers: no redirects, smith's user agent.
-pub(crate) fn http_client(redirects: bool) -> Result<reqwest::Client, McpError> {
+/// An HTTP client for MCP servers: no redirects, smith's user agent.
+pub(crate) fn http_client() -> Result<reqwest::Client, McpError> {
     let _runtime = runtime().enter();
     reqwest::Client::builder()
-        .redirect(if redirects {
-            reqwest::redirect::Policy::limited(5)
-        } else {
-            reqwest::redirect::Policy::none()
-        })
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .user_agent(concat!("agent-smith/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -196,6 +193,35 @@ impl OAuthHttp {
         }
         Ok(url)
     }
+
+    /// `endpoint`, if the user's browser may be sent there. smith's own requests check the address as they connect;
+    /// the browser doesn't, so the name is looked up here.
+    pub(crate) async fn checked_page(&self, endpoint: &str) -> Result<Url, McpError> {
+        let url = self.checked(endpoint).await?;
+        // Through a proxy, `checked` has done all that can be done: the name may not resolve on this machine.
+        if let (Some(egress), Some(url::Host::Domain(name))) = (&self.egress, url.host())
+            && egress.proxy_for(&url).is_none()
+        {
+            let refused = |why: String| {
+                McpError::Protocol(format!("refusing the sign-in page {endpoint:?}: {why}"))
+            };
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addrs = egress
+                .lookup(name, port)
+                .await
+                .map_err(|e| refused(format!("cannot look up {name}: {e}")))?;
+            if addrs.is_empty() {
+                return Err(refused(format!("{name} has no address")));
+            }
+            if let Some(addr) = addrs.iter().find(|a| !smith_tools::is_public(a.ip())) {
+                return Err(refused(format!(
+                    "{name} leads to {}, which isn't on the internet",
+                    addr.ip()
+                )));
+            }
+        }
+        Ok(url)
+    }
 }
 
 /// Supplies a bearer token for a server.
@@ -252,7 +278,7 @@ impl HttpServer {
         }
         Ok(Self {
             url,
-            client: http_client(false)?,
+            client: http_client()?,
             headers: map,
             auth,
             token: Mutex::new(None),
