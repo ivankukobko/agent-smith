@@ -79,7 +79,18 @@ impl Session {
             self.end_round_on = match (&current_item, steps) {
                 (_, false) => None,
                 (None, true) => Some(RoundEnd::ListWritten),
-                (Some(item), true) => Some(RoundEnd::ItemDone(item.clone())),
+                (Some(item), true) => Some(RoundEnd::ItemDone {
+                    item: item.clone(),
+                    others: self
+                        .todos()
+                        .into_iter()
+                        .filter(|t| {
+                            t.status != smith_tools::TodoStatus::Completed
+                                && !crate::goal::same_item(&t.content, item)
+                        })
+                        .map(|t| t.content)
+                        .collect(),
+                }),
             };
             let report = self.run(&prompt, on_event, cancel).await;
             self.end_round_on = None;

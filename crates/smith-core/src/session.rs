@@ -67,20 +67,37 @@ pub struct SessionConfig {
 pub(crate) enum RoundEnd {
     /// The planning round: once the list is written.
     ListWritten,
-    /// A step: once this item is marked completed.
-    ItemDone(String),
+    /// A step: once its item is marked completed, or the model moves on to another of the goal's open items
+    /// without it.
+    ItemDone {
+        item: String,
+        /// The goal's other open items.
+        others: Vec<String>,
+    },
 }
 
 impl RoundEnd {
     fn reached(&self, todo_input: &Value) -> bool {
         match self {
             Self::ListWritten => true,
-            Self::ItemDone(item) => smith_tools::parse_todos(todo_input).is_ok_and(|todos| {
-                todos.iter().any(|t| {
-                    crate::goal::same_item(&t.content, item)
-                        && t.status == smith_tools::TodoStatus::Completed
-                })
-            }),
+            Self::ItemDone { item, others } => {
+                let Ok(todos) = smith_tools::parse_todos(todo_input) else {
+                    return false;
+                };
+                let started = |t: &smith_tools::Todo| t.status != smith_tools::TodoStatus::Pending;
+                // A small model often doesn't mark the item done, but writes a list without it that starts the
+                // next one: carried on, the step runs into that item in the same context. The item stays open
+                // on the goal's list, so it comes round again if it isn't done.
+                match todos
+                    .iter()
+                    .find(|t| crate::goal::same_item(&t.content, item))
+                {
+                    Some(t) => t.status == smith_tools::TodoStatus::Completed,
+                    None => todos.iter().any(|t| {
+                        started(t) && others.iter().any(|o| crate::goal::same_item(&t.content, o))
+                    }),
+                }
+            }
         }
     }
 }
