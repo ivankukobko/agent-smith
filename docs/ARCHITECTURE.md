@@ -3,14 +3,15 @@
 ## Shape
 
 ```
- ┌───────────┐  ┌──────┐  ┌────────┐  ┌──────────┐
- │ smith TUI │  │ Zed  │  │ Neovim │  │ VS Code* │      * needs a thin extension (no first-party ACP)
- └─────┬─────┘  └──┬───┘  └───┬────┘  └────┬─────┘
-       │ in-proc   │ ACP (JSON-RPC over stdio)  │
-       └───────────┴─────┬─────┴──────────────┘
-                   ┌─────▼──────┐
-                   │ smith-acp  │  protocol adapter only
-                   └─────┬──────┘
+ ┌───────────┐   ┌──────┐  ┌────────┐  ┌──────────┐
+ │ smith TUI │   │ Zed  │  │ Neovim │  │ VS Code* │   * needs a thin extension (no first-party ACP)
+ └─────┬─────┘   └──┬───┘  └───┬────┘  └────┬─────┘
+       │            └─────┬────┴────────────┘
+       │                  │ ACP (JSON-RPC over stdio)
+       │           ┌──────▼─────┐
+       │ in-proc   │ smith-acp  │  protocol adapter only
+       │           └─────┬──────┘
+       └─────────────────┤
                    ┌─────▼──────┐        ┌──────────────────┐
                    │ smith-core │◄──────►│ smith-providers  │──► Anthropic / OpenAI / Gemini /
                    │ agent loop │        └──────────────────┘    OpenAI-compatible (Ollama, vLLM…)
@@ -26,7 +27,7 @@
        │ smith-tools│          │ smith-mcp │──► MCP servers (stdio / HTTP), themselves sandboxed
        └─────┬──────┘          └───────────┘
        ┌─────▼────────┐
-       │ smith-sandbox│  Landlock+seccomp · Seatbelt · Job objects/AppContainer · container
+       │ smith-sandbox│  Landlock+seccomp · Seatbelt · container (Windows: none yet)
        └──────────────┘
 ```
 
@@ -34,7 +35,12 @@ Rules that hold the shape together:
 
 1. **The core never touches a terminal.** Front ends see the same events (`AgentEvent`) and answer the same
    approvals (`Approver`): ACP maps them to JSON-RPC; the TUI drives a `Session` directly with them. The TUI may
-   later speak ACP over an in-process transport; either way no feature may exist only in the TUI.
+   later speak ACP over an in-process transport. What the *agent* can do may not exist only in the TUI: tools,
+   modes, models, effort, goals, compaction, custom commands and saved sessions work in every front end. What
+   arranges the terminal's own workspace may: several chats and `spawn_session`, `/worktree`, `/open`, `/diff`,
+   `/undo`, `/rewind`, `/reload`. An editor has its own ways to do most of these, and `smith undo` works beside it.
+   What front ends share (`Mode`, `SessionHost`, `Session::resume`, `split_command`, `Commands::prompt_for`) is in
+   `smith-core`, so no front end depends on another.
 2. **One choke point.** Every tool call, built-in or MCP, goes through `smith-policy`, then `smith-sandbox`.
 3. **stdout belongs to the protocol.** In `smith acp` mode, logs go to stderr or a file — never stdout.
 4. **One binary.** `smith` has subcommands; the sandbox helper re-executes the same binary (arg0 dispatch), so
@@ -47,15 +53,16 @@ Rules that hold the shape together:
 | Crate             | Responsibility                                                                     | Phase |
 |-------------------|------------------------------------------------------------------------------------|-------|
 | `smith-config`    | TOML loading, layering, validation, JSON Schema, secret refs, workspace trust      | 0 ✅  |
-| `smith-cli`       | the `smith` binary: the TUI, `config`, `trust`, `exec`, `acp`, `mcp`, `undo`, `secret`, `doctor` | 0–5 ✅ |
+| `smith-cli`       | the `smith` binary: the TUI, `config`, `trust`, `exec`, `eval`, `update`, `acp`, `audit`, `undo`, `sandbox`, `doctor`, `secret`, `sessions`, `mcp` | 0–6 ✅ |
 | `smith-providers` | `LlmProvider` trait (streaming); Anthropic Messages, OpenAI Chat Completions (OpenAI, Gemini, Ollama, LM Studio, llama.cpp, vLLM); scripted mock | 1 ✅ |
 | `smith-core`      | agent loop, sessions, limits, stuck detection, system prompt + `AGENTS.md`          | 1 ✅ |
-| `smith-tools`     | `read_file` / `glob` / `grep` via `cap-std` (Phase 1); edit / write / shell (Phase 3) | 1 ✅, 3 |
-| `smith-policy`    | approval modes × tool kinds, argv allow/ask/deny rules, path deny globs             | 1 ✅, 3 |
+| `smith-tools`     | `read_file` / `glob` / `grep` via `cap-std` (Phase 1); edit / write / shell (Phase 3) | 1 ✅, 3 ✅ |
+| `smith-policy`    | approval modes × tool kinds, argv allow/ask/deny rules, path deny globs             | 1 ✅, 3 ✅ |
 | `smith-testkit`   | fake HTTP/SSE server for provider tests (dev only)                                  | 1 ✅ |
 | `smith-acp`       | ACP v1 agent adapter (`agent-client-protocol` crate): sessions, updates, permissions, cancel | 2 ✅ |
-| `smith-sandbox`   | per-OS backends + container backend; env scrubbing; resource limits; process-tree kill | 3 |
-| `smith-mcp`       | MCP client (its own, JSON-RPC): stdio + streamable HTTP, sandboxed servers, tool pinning | 4 |
+| `smith-sandbox`   | per-OS backends + container backend; env scrubbing; resource limits; process-tree kill | 3 ✅ |
+| `smith-mcp`       | MCP client (its own, JSON-RPC): stdio + streamable HTTP, sandboxed servers, tool pinning | 4 ✅ |
+| `smith-util`      | small helpers without policy: hashing, reading files without following links, private atomic writes, poison-proof locks | – |
 | `smith-tui`       | `ratatui` front end: transcript, prompt, approvals, `/undo`                        | 5 ✅ |
 
 ## Roadmap
@@ -129,7 +136,7 @@ Rules that hold the shape together:
   dropped image paths, ACP the editor's image blocks (`promptCapabilities.image`). The context estimate counts
   an image as ~1,600 tokens, and `make_room` drops old images first.
 - **Phase 3 — acting safely:** edit/write/shell inside the Linux and macOS sandboxes, network off by default, env scrubbing,
-  checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals + Job objects.
+  checkpoints + `/undo`, audit log, adversarial sandbox test suite. Windows: rules + approvals, process trees killed with `taskkill`. *(done)*
   Slices:
   1. *(done)* One policy choke point: each tool describes its call as an `Action` (kind, resolved read/write
      paths, commands) and `Policy::authorize` decides on all of it: path rules, then command rules (every part
@@ -151,7 +158,7 @@ Rules that hold the shape together:
      512 KiB. ACP "always allow" is keyed by program + subcommand and not offered for opaque lines or `ask`
      matches.
   3. *(done)* `smith-sandbox`. Linux: `smith` re-executes itself as `smith __sandbox-exec <spec> program…`,
-     which applies Landlock (ABI 3 file rights: read everywhere except denied paths, found by splitting
+     which applies Landlock (up to ABI 6, as far as the kernel has it: read everywhere except denied paths, found by splitting
      directories that contain them; read/write/execute in the writable roots) and seccomp (no non-Unix
      sockets, no `connect`, no io_uring) to itself, then `exec`s. macOS: `sandbox-exec` with a generated profile
      (`allow default`, then deny writes outside the writable roots, writes to `.git/hooks`/`.git/config`/
@@ -168,7 +175,7 @@ Rules that hold the shape together:
      entry after; a call whose decision can't be recorded doesn't run. `smith audit`. ACP editor I/O through a
      `smith_tools::Editor` the ACP adapter builds from the client's capabilities: the workspace reads and
      writes file text through it after its own checks (blocking tool threads wait on the async request), and
-     `shell` runs the sandbox-wrapped argv through `env -i` in a client terminal, shown in the tool call via
+     `shell` runs `smith __sandbox-exec --b64 <spec>` (`env -i` when no sandbox helper is in use) in a client terminal, shown in the tool call via
      the `CALL_ID` task-local. The terminal is released (killing the command) however the call ends.
   Since: deny and ask rules match a command however it is spelled (`git -C dir push`, `git push -f`, `rm -r
   -f`), allow rules only their exact prefix; tool output is scanned for secrets before the model sees it
@@ -298,6 +305,12 @@ Rules that hold the shape together:
       with shell and PowerShell installers, checksums signed with minisign and GitHub attestations
       ([RELEASING.md](RELEASING.md)).
       Signing, notarization and a Homebrew tap wait for the maintainer's accounts.
+  17. *(done)* Loaded context: `smith_core::ContextProbe`, implemented by the CLI for OpenAI-compatible servers
+      on loopback (the side panel's `server_status`). Before each prompt the session asks what context the
+      model is loaded with and uses it as the window (resizing the budget, keeping the bytes-per-token estimate),
+      with a notice comparing it with the configured `context_window`. `/reload [tokens]` (`Host::reload_model`) loads the model
+      again through LM Studio's `/api/v1/models/unload` and `/load` (unload first, so two copies never share
+      memory) and sets the session's window to the loaded `context_length`.
   18. *(done)* Several projects. `Host::open_workspace` (`/open <path>`) and `Host::worktree_chat` with a
       repository (`/worktree new --repo`) build a session from that folder's own configuration
       (`build_session_with` with its `cwd`: its trust, policy, sandbox, audit log; the opening chat's model is used
@@ -313,12 +326,6 @@ Rules that hold the shape together:
       methods, starts it on its prompt as a tab (the screen stays), and answers the call. A child chat has no
       spawner, so they never chain; the parent gets a note when a child's prompt ends, but the model is never told
       its result.
-  17. *(done)* Loaded context: `smith_core::ContextProbe`, implemented by the CLI for OpenAI-compatible servers
-      on loopback (the side panel's `server_status`). Before each prompt the session asks what context the
-      model is loaded with and uses it as the window (resizing the budget, keeping the bytes-per-token estimate),
-      with a notice comparing it with the configured `context_window`. `/reload [tokens]` (`Host::reload_model`) loads the model
-      again through LM Studio's `/api/v1/models/unload` and `/load` (unload first, so two copies never share
-      memory) and sets the session's window to the loaded `context_length`.
   19. *(done)* Context breakdown. `Session::context_breakdown` sizes what the next request would carry, by
       category (system prompt, `AGENTS.md`, built-in, MCP and skill tool definitions, and the history split into
       prompts, replies, tool calls, tool results and images), from the session's own data: no request, no tool,
@@ -334,7 +341,7 @@ Rules that hold the shape together:
   *(done)* Built-in prices and context windows (`smith_config::known_model`), priced request by request so
   cache reads and long-prompt tiers count; config overrides them field by field.
   *(done)* ACP config options: mode, model (what `/model` lists, through `smith_acp::SessionControls`, which
-  the CLI implements with the TUI's switcher) and effort, plus session modes for older clients.
+  the CLI implements with the `SessionHost` the TUI uses too) and effort, plus session modes for older clients.
   *(done)* `smith eval`: tasks in `evals/` (`task.toml` + `files/`), each run in a fresh temporary git
   repository and judged by a check command run in the sandbox.
   *(done)* `smith update`: the release for this platform from github.com (the tag `releases/latest` redirects
@@ -351,7 +358,7 @@ the rest per session. Every tool call always gets a result (a "not run: …" err
 the conversation stays valid. `max_cost_usd` needs the model's price: built in for current Claude models and
 `gpt-5.2`, otherwise from config.
 `max_turns`, `max_tool_calls`, `max_tokens` (session total), `max_cost_usd`, `max_duration_secs`,
-`tool_timeout_secs`, `max_tool_output_bytes`, `stuck_repeat_threshold`.
+`tool_timeout_secs`, `max_tool_output_bytes`, `stuck_repeat_threshold`, `max_goal_rounds` (prompts per `/goal`).
 
 Stuck-detection signals (`smith-core/src/stuck.rs`), each nudging the model at `stuck_repeat_threshold`
 repetitions and stopping the prompt at twice that: the same tool call with the same arguments; the same two or

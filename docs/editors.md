@@ -77,7 +77,8 @@ finds editor chats too, and the other way round.
 **Files and terminals through the editor.** When the editor offers them, `read_file`, `edit_file` and
 `write_file` see and change the editor's buffers, unsaved changes included, instead of the file behind its back.
 Paths are still checked by smith first. Commands run in the editor's terminal and show there live, still inside
-the sandbox and with the same clean environment (smith starts them as `env -i … <sandbox> bash -c …`).
+the sandbox and with the same clean environment (smith starts them as `smith __sandbox-exec --b64 …`, or through
+`env -i` when no sandbox is in use).
 
 **Pickers.** The editor's pickers switch the mode (ask, auto-edit, auto, plan, read-only), the model (the ones
 `/model` would list: configured providers and what local servers have) and the effort, as ACP config options

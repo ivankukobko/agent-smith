@@ -1,6 +1,6 @@
 # ADR 0004 — OS sandboxing behind a single policy choke point
 
-- Status: accepted
+- Status: accepted, amended 2026-12-28
 - Date: 2026-12-08
 
 ## Context
@@ -26,3 +26,11 @@ Permission prompts and command-string parsing are not a security boundary: `npm 
 ## Consequences
 - Per-OS code and a cross-platform adversarial test suite are required.
 - Windows v1 has weaker guarantees, documented explicitly.
+
+## Amendments
+- 2026-12-28: Linux has no bubblewrap fallback: without Landlock, commands ask, as on Windows.
+- 2026-12-28: Windows has no Job objects: a command's process tree is ended with `taskkill /T`, and there are no
+  resource limits.
+- 2026-12-28: The container backend is for smith running inside a Linux container, not a backend on every OS.
+- 2026-12-28: Checkpoints are a `manifest.json` and the original files' contents per prompt in the state directory,
+  not a shadow git repository. They cover what commands change as well as edits.

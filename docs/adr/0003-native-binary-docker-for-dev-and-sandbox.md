@@ -1,6 +1,6 @@
 # ADR 0003 — Ship a native static binary; use Docker for dev, tests and as an optional sandbox
 
-- Status: accepted
+- Status: accepted, amended 2026-12-28
 - Date: 2026-12-08
 
 ## Context
@@ -22,3 +22,8 @@ Windows is a VM, needs a licence in larger companies, and has no Metal GPU (loca
 ## Consequences
 - Users never need Docker. Contributors may use it or a local toolchain.
 - Signing and notarization need accounts and secrets the project owner must provide before the first release.
+
+## Amendments
+- 2026-12-28: Releases have the shell and PowerShell installers, checksums, a minisign signature and GitHub build
+  attestations. Homebrew, MSI, macOS notarization and Windows Authenticode are still open: they need the
+  maintainer's accounts.

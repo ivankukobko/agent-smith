@@ -30,7 +30,7 @@ MCP servers add more: see [MCP servers](mcp.md).
 The agent works in one folder, the *workspace*, and can't reach outside it. It is found from where you start
 `smith` (or `-C <dir>`), as the first of:
 
-1. the nearest folder above with `.agent-smith/`;
+1. the nearest folder above with `.agent-smith/config.toml` (one with only `commands/` or `skills/` doesn't count);
 2. the nearest with `.git`;
 3. the current directory.
 
@@ -101,9 +101,10 @@ allow = ["docs.rs", "rust-lang.org"]   # fetch without asking; subdomains includ
 deny = ["pastebin.com"]               # never; "*" turns web_fetch off
 ```
 
-- A project can add `deny` entries, but its `allow` entries are ignored.
-- Host names that point to private or local addresses aren't reached (`localhost` and an IP address written in
-  the URL are, after you approve them).
+- A project can add `deny` entries; its `allow` entries are ignored until you trust it (`smith trust`).
+- Private and local addresses aren't reached, whether a host name points there or the URL has the address itself
+  (`10.0.0.1`, `169.254.169.254`). Only this machine is, written as `localhost` or a loopback address, after you
+  approve it.
 - A redirect to another host, another port or from https to http isn't followed: the agent gets the new URL and
   fetches it as a new call.
 

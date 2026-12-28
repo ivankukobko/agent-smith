@@ -16,6 +16,9 @@ A Markdown file becomes a slash command named after the file:
 | `.agent-smith/commands/` | the project's, shared with your team |
 | `~/.config/agent-smith/commands/` (`commands/` of your config directory) | yours, in every project |
 
+A project's commands are read without following symlinks (the `commands` folder included), since they come with
+the repository; yours may be symlinks.
+
 A subdirectory makes a namespace: `git/commit.md` is `/git:commit`.
 
 The file's text is the prompt:

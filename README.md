@@ -117,7 +117,8 @@ smith audit
 
 ## Status
 
-Phase 3 (acting safely), in progress. See the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Usable every day on macOS and Linux; on Windows commands run without a sandbox, so approvals matter more there.
+What is done and what is still open is in the roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## License
 

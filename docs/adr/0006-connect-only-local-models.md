@@ -1,6 +1,6 @@
 # ADR 0006 — Local models are reached over HTTP, not embedded
 
-- Status: accepted
+- Status: accepted, amended 2026-12-28
 - Date: 2026-12-08
 
 ## Context
@@ -17,3 +17,7 @@ binary, and losing the "no runtime dependencies" property. Mature local servers 
 ## Consequences
 - Users install a model server themselves; `smith doctor` will detect common ones.
 - One OpenAI-compatible adapter covers local servers and hosted gateways (OpenRouter, Together, Groq…).
+
+## Amendments
+- 2026-12-28: The fallback tool protocol (`text_tools.rs`) reads tool calls out of the model's text. There is no
+  grammar-constrained decoding.

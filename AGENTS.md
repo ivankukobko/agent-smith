@@ -13,7 +13,8 @@ things are the way they are.
   the shell command-line parser. `smith-sandbox`: Landlock + seccomp (Linux), Seatbelt (macOS), container mode.
 - `smith-config`: layered TOML config, trust store, secrets. `smith-providers`: model APIs. `smith-mcp`: MCP
   client. `smith-acp`: editor protocol. `smith-tui`: terminal UI. `smith-cli`: the `smith` binary and its
-  subcommands. `smith-testkit`: fake model server for tests.
+  subcommands. `smith-testkit`: fake model server for tests. `smith-util`: shared helpers (hashing, reading files
+  without following links, private atomic writes).
 
 ## Rules that keep it safe
 
@@ -25,7 +26,7 @@ things are the way they are.
   `crates/smith-config/src/load.rs`.
 - **Nothing outside the sandbox follows the workspace.** Code that runs in the `smith` process itself (not in a
   sandboxed command) must not trust paths in the workspace: use the `cap-std` `Workspace`, `O_NOFOLLOW` /
-  `create_new`, and check `symlink_metadata`. A command can leave a background process running that swaps a file
+  `create_new`, and check `symlink_metadata`. `smith_util::nofollow` reads files that way. A command can leave a background process running that swaps a file
   for a symlink at any moment.
 - **git run by smith goes through `crates/smith-cli/src/hardgit.rs`**, which turns off hooks, filters, signing,
   editors and credential helpers. Diffs also need `--no-textconv --no-ext-diff`.
@@ -42,7 +43,8 @@ things are the way they are.
 - Comments and doc comments say why, in plain sentences. User-facing messages say what happened and what to do,
   without jargon.
 - In `smith acp`, stdout carries only protocol frames: log to stderr.
-- Blocking work (files, git, keyring) belongs in `spawn_blocking`, not on a Tokio worker.
+- Blocking work (files, git, keyring) belongs in `spawn_blocking`, not on a Tokio worker; when it borrows the
+  session, use `smith_core::blocking`.
 
 ## Before you call it done
 
