@@ -11,7 +11,7 @@ Contributing guidelines, safety rules and the checks to run before calling a cha
 No local Rust toolchain is required; everything runs in the dev container.
 
 ```bash
-docker build -t agent-smith-dev .
+docker build --target dev -t agent-smith-dev .
 ```
 
 ```bash

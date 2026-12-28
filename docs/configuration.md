@@ -60,6 +60,8 @@ A cloned repository can carry `.agent-smith/config.toml`. Until you run `smith t
 can only **narrow** what the agent may do: add deny/ask rules, lower limits, pick a stricter approval mode, turn
 network off. Anything else it sets, `[compaction]` and `[harness]` included, is ignored and reported.
 
+The file must be a regular file of at most 1 MiB: `smith` refuses one that is a symlink.
+
 Trust is pinned to the file's hash, so editing it revokes trust. Why it works this way:
 [ADR 0005](adr/0005-project-rules-only-narrow.md).
 
@@ -83,7 +85,8 @@ max_goal_rounds = 20             # prompts one /goal may take
 
 `max_child_sessions = 3` (a top-level key) is how many sessions the agent may have open at once through its
 `spawn_session` tool in the terminal UI, each started only after you approve it; 0 turns the tool off
-([details](terminal-ui.md#sessions-the-agent-starts)). A project's config can lower it, never raise it.
+([details](terminal-ui.md#sessions-the-agent-starts)). A project's config can lower it, and
+raise it only once you trust the project.
 
 ## Commands
 

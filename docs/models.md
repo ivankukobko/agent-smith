@@ -43,8 +43,8 @@ unload.
 
 **LM Studio reload.** The notice says how to load the model again with your configured size. Or type `/reload`
 in the terminal UI: it unloads the model and loads it again with the model's `context_window` (or
-`/reload 32768`, `/reload 32k`). That needs LM Studio 0.4 or later. It waits while a prompt is running on that
-model, since reloading would cut the prompt off.
+`/reload 32768`, `/reload 32k`). That needs LM Studio 0.4 or later. While a prompt is running it only says so:
+reloading would cut the prompt off, so type it again when the prompt ends.
 
 ## Models without tool calling
 
@@ -109,7 +109,7 @@ Each provider gets its own option:
 
 | Provider | What smith sends |
 |---|---|
-| OpenAI, Ollama, LM Studio, vLLM, Gemini | `reasoning_effort` (`off` is `"none"`) |
+| OpenAI, Ollama, LM Studio, vLLM, Gemini | `reasoning_effort` (`off` is `"none"`); with `api = "responses"`, `reasoning.effort` |
 | Claude 4.6 and later | adaptive thinking with `output_config.effort`; these can't switch thinking off, so `off` asks for `low` |
 | Older Claude models | a thinking budget (none for `off` or `default`) |
 

@@ -1,6 +1,6 @@
 # ADR 0005 — Project config can only narrow permissions until the workspace is trusted
 
-- Status: accepted
+- Status: accepted, amended 2026-12-28
 - Date: 2026-12-08
 
 ## Context
@@ -28,3 +28,10 @@ attacker to collect the API key.
 ## Consequences
 - Cloning and opening a repository is safe by default.
 - A trusted workspace is fully trusted; re-trust is required after every change to its config, which is mildly annoying by design.
+
+## Amendments
+- 2026-12-28: Later settings follow the same rule. Without trust a project may also: turn `subagents` off, lower
+  `max_child_sessions`, narrow `mcp.*`, `sandbox.*` (its limits, `allow_unsandboxed`, `allow_localhost`) and
+  `sessions.*`, turn `policy.redact_secrets` on, and add `policy.web.deny` entries. `apply_untrusted` in
+  `crates/smith-config/src/load.rs` is the full list.
+- 2026-12-28: The project's file is read without following symlinks; one that is a symlink is an error.

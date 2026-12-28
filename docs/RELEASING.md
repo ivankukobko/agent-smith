@@ -39,8 +39,9 @@ The signing job is `.github/workflows/sign-release.yml`, which `release.yml` cal
 
 ### One-time setup (maintainer)
 
-Until this is done, `release-keys.pub` holds only a placeholder comment: the signing job fails, so no release is
-published, and `smith update` refuses every release without `--skip-signature`.
+This is done for this repository: `release-keys.pub` holds the live key. The steps are kept for a fork, which
+starts by replacing that key with the line `# PLACEHOLDER`. Until a fork has a key of its own, the signing job fails,
+so no release is published, and `smith update` refuses every release without `--skip-signature`.
 
 Steps 1, 3, 4 and 6 in one go, from the repository root, with minisign and gh installed (gh signed in as the
 repository's admin). It makes the key in a private temporary directory, never in the repository:

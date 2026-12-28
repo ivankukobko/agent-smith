@@ -1,6 +1,6 @@
 # ADR 0001 — Headless core speaking ACP; TUI is just a client
 
-- Status: accepted
+- Status: accepted, amended 2026-12-28
 - Date: 2026-12-08
 
 ## Context
@@ -23,3 +23,11 @@ Neovim, VS Code). Building a separate integration per editor doesn't scale.
 - No TUI-only features: anything the TUI shows must be expressible in ACP (possibly via extension methods).
 - In ACP mode stdout is reserved for protocol frames; all logging goes to stderr or a file.
 - ACP is young; we pin the protocol version and negotiate capabilities.
+
+## Amendments
+- 2026-12-28: The TUI drives a `smith_core::Session` directly, with the events and approvals the ACP adapter uses,
+  not through ACP over an in-process transport.
+- 2026-12-28: "No TUI-only features" covers what the agent can do. Commands that arrange the terminal's own workspace
+  (several chats and `spawn_session`, `/worktree`, `/open`, `/diff`, `/undo`, `/rewind`, `/reload`) are in the TUI only; see rule 1 in
+  [ARCHITECTURE.md](../ARCHITECTURE.md).
+- 2026-12-28: The VS Code extension is still open after Phase 6.

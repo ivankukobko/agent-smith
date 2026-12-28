@@ -27,8 +27,9 @@ does so in an OS **sandbox**. This page is how to use that. For what is and isn'
 | `plan` | none: the agent reads, then proposes a plan | none |
 | `read-only` | never | never |
 
-Set it with `--approval`, `AGENT_SMITH_APPROVAL`, the config, or Shift+Tab in the terminal UI. `smith exec`
-can't ask anyone, so in `ask` mode it refuses changes.
+Set it with `--approval`, `AGENT_SMITH_APPROVAL`, the config, or Shift+Tab in the terminal UI. `plan` is chosen
+inside a chat only (Shift+Tab, `/mode plan` or the editor's mode picker), not on the command line or in the config:
+there it would be `read-only`. `smith exec` can't ask anyone, so in `ask` mode it refuses changes.
 
 ```bash
 smith --approval auto-edit exec "rename parse_args to parse_cli_args"
