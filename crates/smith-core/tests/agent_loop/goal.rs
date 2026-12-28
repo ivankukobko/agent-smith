@@ -228,8 +228,8 @@ async fn fresh_steps_do_one_item_each_from_notes() {
                 list("in_progress", "pending", "pending"),
             ),
             Step::text("wrote parse_a"),
+            // Marking the round's item done ends the round.
             Step::tool("2", "todo_write", list("completed", "completed", "pending")),
-            Step::text("wrote parse_b"),
             Step::tool(
                 "3",
                 "todo_write",
@@ -248,11 +248,16 @@ async fn fresh_steps_do_one_item_each_from_notes() {
     );
     let (report, events) = goal(&mut s, "write the parsers").await;
     assert_eq!(report.outcome, smith_core::GoalOutcome::Met, "{events:?}");
-    assert_eq!(report.rounds, 4);
+    // Planning, a round for each item, and one to say it's done.
+    assert_eq!(report.rounds, 5);
     assert!(sent(&provider, 0).contains("write a to-do list with todo_write"));
     let requests = provider.requests();
-    assert_eq!(requests.len(), 7, "no request after the list is written");
-    for (i, item) in [(1, "parse_a"), (3, "parse_b"), (5, "parse_c")] {
+    assert_eq!(
+        requests.len(),
+        6,
+        "no request after the list is written or an item is done"
+    );
+    for (i, item) in [(1, "parse_a"), (3, "parse_b"), (4, "parse_c")] {
         let messages = &requests[i].messages;
         assert_eq!(
             messages.len(),
@@ -275,14 +280,99 @@ async fn fresh_steps_do_one_item_each_from_notes() {
         );
     }
     assert!(
-        sent(&provider, 5).contains("- [x] write parse_b"),
+        sent(&provider, 4).contains("- [x] write parse_b"),
         "the notes carry the list"
     );
-    // The planning round's prompt, call and result, then a prompt, a call, a result and an answer a step; the
-    // first step's prompt joins the planning round's result.
+    // Planning: prompt, call, result. parse_a: its prompt joins that result, then a call, a result and an
+    // answer. parse_b: prompt, call, result. parse_c and the last round: each prompt joins the result before
+    // it, then a call and a result, and the answer.
     assert_eq!(
         s.messages().len(),
-        3 + 3 * 4 - 1,
+        3 + 3 + 3 + 2 + 1,
         "the conversation is whole"
     );
+}
+
+/// A step ends as soon as its item is marked completed, so a model that would go on to the next item gets it
+/// in a fresh context instead. Steps are told the other items' failing tests are expected.
+#[tokio::test]
+async fn a_step_ends_when_its_item_is_done() {
+    let fx = fixture(ApprovalMode::Ask);
+    let list = |a: &str, b: &str| {
+        json!({"todos": [
+            {"content": "write parse_a", "status": a},
+            {"content": "write parse_b", "status": b},
+        ]})
+    };
+    let (mut s, provider) = goal_session(
+        &fx,
+        vec![
+            Step::tool("1", "todo_write", list("pending", "pending")),
+            Step::tool("2", "todo_write", list("completed", "pending")),
+            Step::tool("3", "todo_write", list("completed", "completed")),
+            Step::text("both written\n\nGOAL: DONE"),
+        ],
+        2,
+    );
+    s.switch_model(
+        provider.clone(),
+        smith_core::SessionConfig {
+            fresh_steps: true,
+            ..s.config().clone()
+        },
+    );
+    let (report, events) = goal(&mut s, "write the parsers").await;
+    assert_eq!(report.outcome, smith_core::GoalOutcome::Met, "{events:?}");
+    // Planning, a round for each item, and one to say it's done: each of them a single request.
+    assert_eq!(report.rounds, 4);
+    assert_eq!(provider.requests().len(), 4);
+    let step = sent(&provider, 1);
+    assert!(step.contains("only this one: write parse_a"), "{step}");
+    assert!(step.contains("their tests may still fail"), "{step}");
+    assert!(sent(&provider, 2).contains("only this one: write parse_b"));
+}
+
+/// A small model given one item in a fresh context often writes a list of just that item. The items it left out
+/// stay on the goal's list, so the next step still gets the next item, and the notes still show it open.
+#[tokio::test]
+async fn a_list_rewritten_to_one_item_keeps_the_rest() {
+    let fx = fixture(ApprovalMode::Ask);
+    let one = |item: &str| json!({"todos": [{"content": item, "status": "completed"}]});
+    let (mut s, provider) = goal_session(
+        &fx,
+        vec![
+            Step::tool(
+                "1",
+                "todo_write",
+                json!({"todos": ["write parse_a", "write parse_b", "write parse_c"]}),
+            ),
+            Step::tool("2", "todo_write", one("write parse_a")),
+            Step::tool("3", "todo_write", one("Write parse_b ")),
+            Step::tool("4", "todo_write", one("write parse_c")),
+            Step::text("all written\n\nGOAL: DONE"),
+        ],
+        2,
+    );
+    s.switch_model(
+        provider.clone(),
+        smith_core::SessionConfig {
+            fresh_steps: true,
+            ..s.config().clone()
+        },
+    );
+    let (report, events) = goal(&mut s, "write the parsers").await;
+    assert_eq!(report.outcome, smith_core::GoalOutcome::Met, "{events:?}");
+    assert_eq!(report.rounds, 5);
+    let step = sent(&provider, 2);
+    assert!(step.contains("only this one: write parse_b"), "{step}");
+    assert!(step.contains("- [x] write parse_a"), "{step}");
+    assert!(step.contains("- [ ] write parse_c"), "{step}");
+    assert!(sent(&provider, 3).contains("only this one: write parse_c"));
+    // The frontends are shown the merged list, not the one item the model wrote.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        smith_core::AgentEvent::Todos { items } if items.len() == 3
+            && items[0].status == smith_tools::TodoStatus::Completed
+            && items[2].status == smith_tools::TodoStatus::Pending
+    )));
 }

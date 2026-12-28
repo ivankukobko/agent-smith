@@ -133,7 +133,13 @@ const MAX_COMMANDS: usize = 3;
 /// user's requests, the latest to-do list, the files changed and read, the last commands and how they ended, and
 /// the model's own short conclusions. At most about `max_bytes`: the oldest reads, findings and requests go first.
 /// A local model takes minutes to summarize a full window and can lose exact paths; this takes no time.
-pub(crate) fn pack(earlier: &[Message], max_bytes: usize) -> String {
+/// `todos`, when given, is the to-do list to show instead of the latest one in `earlier` (a goal's merged list).
+pub(crate) fn pack(
+    earlier: &[Message],
+    todos: Option<Vec<smith_tools::Todo>>,
+    max_bytes: usize,
+) -> String {
+    let given_todos = todos;
     use std::collections::HashMap;
     let results: HashMap<&str, (&str, bool)> = earlier
         .iter()
@@ -233,6 +239,7 @@ pub(crate) fn pack(earlier: &[Message], max_bytes: usize) -> String {
     let commands = commands.split_off(commands.len().saturating_sub(MAX_COMMANDS));
     let mut findings = findings.split_off(findings.len().saturating_sub(MAX_FINDINGS));
 
+    let todos = given_todos.or(todos);
     let render = |requests: &[String], read: &[String], findings: &[String]| {
         let mut out = String::new();
         let mut section = |title: &str, lines: Vec<String>| {
@@ -404,7 +411,7 @@ mod tests {
                 false,
             ),
         ];
-        let notes = pack(&earlier, 10_000);
+        let notes = pack(&earlier, None, 10_000);
         let expected = "\
 ## What the user asked
 - make the parser accept tabs
@@ -429,7 +436,7 @@ mod tests {
 - The lexer drops tabs in lex().";
         assert_eq!(notes, expected);
         // Short of room, reads and findings go before the requests.
-        let short = pack(&earlier, 200);
+        let short = pack(&earlier, None, 200);
         assert!(short.len() <= 200, "{short}");
         assert!(short.contains("make the parser accept tabs"), "{short}");
         assert!(!short.contains("src/parse.rs"), "{short}");

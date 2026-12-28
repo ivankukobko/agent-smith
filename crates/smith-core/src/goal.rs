@@ -139,8 +139,9 @@ impl Goal {
         format!(
             "[agent-smith goal mode, round {round}] This is a fresh context: the notes above say what was done \
              so far. The goal: {}{why}\n\nNow do this to-do item, and only this one: {item}\nRead the files you \
-             need again before changing them. When the item is done, mark it completed with todo_write and end \
-             your answer. End with \"{DONE_MARK}\" when the whole goal is met, or \"{BLOCKED_MARK}: <why>\" if \
+             need again before changing them. The other items aren't done yet, so their tests may still fail: that \
+             is expected, not a reason to stop or to say you're blocked. When this item is done, mark it \
+             completed with todo_write: that ends this round. End with \"{DONE_MARK}\" when the whole goal is met, or \"{BLOCKED_MARK}: <why>\" if \
              it can't be met without me.",
             self.text
         )
@@ -195,6 +196,31 @@ pub struct GoalReport {
     pub rounds: u64,
     /// The last round's report: usage and cost are session totals.
     pub last: TurnReport,
+}
+
+/// Whether two to-do items are the same: models often change the case or spacing when they write a list again.
+pub(crate) fn same_item(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// `latest`, the list the model just wrote, merged into `list`, a goal's list so far. An item keeps its place and
+/// takes its status from `latest` when it is there; one the model left out stays as it was, so a list rewritten to
+/// hold only the current item doesn't drop the rest; new items go at the end.
+pub(crate) fn merge_todos(
+    list: &[smith_tools::Todo],
+    latest: Vec<smith_tools::Todo>,
+) -> Vec<smith_tools::Todo> {
+    let mut merged: Vec<smith_tools::Todo> = list.to_vec();
+    for todo in latest {
+        match merged
+            .iter_mut()
+            .find(|t| same_item(&t.content, &todo.content))
+        {
+            Some(old) => old.status = todo.status,
+            None => merged.push(todo),
+        }
+    }
+    merged
 }
 
 /// What the model's answer says about the goal: done, blocked (with why), or neither.

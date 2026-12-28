@@ -205,7 +205,7 @@ impl Session {
         let Some(start) = start else {
             return false;
         };
-        let notes = crate::compact::pack(&self.messages[..start], notes_bytes);
+        let notes = crate::compact::pack(&self.messages[..start], self.goal_todos(), notes_bytes);
         let mut sent = vec![Message::user_text(format!(
             "{}\n\n{notes}",
             crate::compact::PACK_HEADER
@@ -239,7 +239,7 @@ impl Session {
         let notes_bytes = self.budget.as_ref().map_or(STEP_NOTES_BYTES, |b| {
             b.bytes_for(b.input_budget() * STEP_NOTES_PERCENT / 100)
         });
-        let notes = crate::compact::pack(&self.messages, notes_bytes);
+        let notes = crate::compact::pack(&self.messages, self.goal_todos(), notes_bytes);
         let sent = vec![Message::user_text(format!(
             "{}\n\n{notes}",
             crate::compact::STEP_HEADER
