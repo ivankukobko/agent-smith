@@ -109,7 +109,7 @@ Rules that hold the shape together:
   `at_percent` again; mid-prompt it is tried before a summary. *(done)* Fresh steps (`[harness] step_mode =
   "goal"`, `SessionConfig::fresh_steps`): a goal's first round ends as soon as the to-do list is written
   (`Session::end_round_on`), then `run_goal` gives each round one open to-do item it hasn't had yet, and the
-  round ends as soon as that item is marked completed. Each list the model writes is merged into the goal's list
+  round ends as soon as that item is marked completed, or a list leaves it out and starts another open item. Each list the model writes is merged into the goal's list
   (`Session::goal_list`, `goal::merge_todos`), so items it leaves out stay open. `Session::start_fresh_context` replaces the view with notes packed from the whole conversation (up to
   25% of the input budget), so the round starts from those notes and its prompt. Rounds that make progress don't
   count against `max_goal_rounds`, up to one per item. The window a local server

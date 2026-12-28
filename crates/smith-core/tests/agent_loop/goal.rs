@@ -376,3 +376,49 @@ async fn a_list_rewritten_to_one_item_keeps_the_rest() {
             && items[2].status == smith_tools::TodoStatus::Pending
     )));
 }
+
+/// A model that writes a list without its item and starts the next one has moved on: the step ends there, so the
+/// next item gets a fresh context, and the left-out item stays open and comes round again.
+#[tokio::test]
+async fn a_step_ends_when_the_model_moves_on() {
+    let fx = fixture(ApprovalMode::Ask);
+    let one = |item: &str| json!({"todos": [{"content": item, "status": "completed"}]});
+    let (mut s, provider) = goal_session(
+        &fx,
+        vec![
+            Step::tool(
+                "1",
+                "todo_write",
+                json!({"todos": ["write parse_a", "write parse_b", "write parse_c"]}),
+            ),
+            Step::tool(
+                "2",
+                "todo_write",
+                json!({"todos": [
+                    {"content": "write parse_b", "status": "in_progress"},
+                    {"content": "write parse_c", "status": "pending"},
+                ]}),
+            ),
+            Step::tool("3", "todo_write", one("write parse_b")),
+            Step::tool("4", "todo_write", one("write parse_c")),
+            Step::tool("5", "todo_write", one("write parse_a")),
+            Step::text("all written\n\nGOAL: DONE"),
+        ],
+        3,
+    );
+    s.switch_model(
+        provider.clone(),
+        smith_core::SessionConfig {
+            fresh_steps: true,
+            ..s.config().clone()
+        },
+    );
+    let (report, events) = goal(&mut s, "write the parsers").await;
+    assert_eq!(report.outcome, smith_core::GoalOutcome::Met, "{events:?}");
+    assert_eq!(report.rounds, 6);
+    assert_eq!(provider.requests().len(), 6);
+    let next = sent(&provider, 2);
+    assert!(next.contains("only this one: write parse_b"), "{next}");
+    assert!(next.contains("- [ ] write parse_a"), "{next}");
+    assert!(sent(&provider, 4).contains("only this one: write parse_a"));
+}
