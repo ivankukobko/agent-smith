@@ -8,6 +8,7 @@
 #   --repeat N      runs per task (default 3)
 #   --minutes N     time cap for each prompt (default 15)
 #   --no-update     don't pull or build; use the smith already built here
+# A copy of the model that is already loaded with that window is used, and left loaded afterwards.
 # With no tasks it runs all of evals/. Results go to ~/smith-evals/<date>-<model>-<context>/ (or $SMITH_EVAL_OUT).
 set -eu
 
@@ -23,7 +24,7 @@ while [ $# -gt 0 ]; do
     --repeat) repeat=$2; shift 2 ;;
     --minutes) minutes=$2; shift 2 ;;
     --no-update) update=0; shift ;;
-    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --*) echo "unknown option $1 (see --help)" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -49,17 +50,33 @@ fi
 smith=$repo/target/release/smith
 [ -x "$smith" ] || { echo "no smith built at $smith: run without --no-update" >&2; exit 1; }
 
+# A second copy would take the memory twice, and requests could go to the first one, whatever window it has. So use
+# a loaded copy with the right window (by its own name, which may end in ":2"), and stop if there are only others.
+loaded=$("$lms" ps --json | python3 -I -c '
+import json, sys
+model, context = sys.argv[1], int(sys.argv[2])
+copies = [m for m in json.load(sys.stdin) if model in (m.get("modelKey"), m.get("identifier"))]
+same = [m for m in copies if m.get("contextLength") == context]
+if same:
+    print(same[0]["identifier"])
+elif copies:
+    sizes = ", ".join("%s (%s tokens)" % (m["identifier"], m.get("contextLength")) for m in copies)
+    sys.exit("already loaded with another window: %s. Unload it with `lms unload %s`, or pass its window with --context."
+             % (sizes, copies[0]["identifier"]))
+' "$model" "$context")
+served=${loaded:-$model}
+
 slug=$(printf '%s' "$model" | tr '/:' '--')
 out=${SMITH_EVAL_OUT:-$HOME/smith-evals}/$(date +%Y-%m-%d-%H%M)-$slug-$context
 mkdir -p "$out/config" "$out/state"
 cat > "$out/config/config.toml" <<EOF
-default_model = "lmstudio/$model"
+default_model = "lmstudio/$served"
 
 [providers.lmstudio]
 kind = "openai-compatible"
 base_url = "$url"
 
-[providers.lmstudio.models."$model"]
+[providers.lmstudio.models."$served"]
 context_window = $context
 max_output_tokens = 4096
 effort = "off"
@@ -76,9 +93,14 @@ EOF
   echo "swap before: $(sysctl -n vm.swapusage)"
 } | tee "$out/info.txt"
 
-echo "== loading $model with a $context-token window"
-"$lms" load "$model" --context-length "$context" -y
-trap '"$lms" unload "$model" > /dev/null 2>&1 || true' EXIT INT TERM
+if [ -n "$loaded" ]; then
+  echo "== using $loaded, already loaded with a $context-token window"
+else
+  echo "== loading $model with a $context-token window"
+  "$lms" load "$model" --context-length "$context" -y
+  # Only what this script loaded: a copy that was there before stays.
+  trap '"$lms" unload "$model" > /dev/null 2>&1 || true' EXIT INT TERM
+fi
 
 echo "== running evals (results in $out)"
 # --json keeps every number for comparing; the filter prints a readable line per run as it finishes.
