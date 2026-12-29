@@ -419,6 +419,9 @@ mod tests {
         // Commits need an identity, which CI machines don't have; worktrees share this config.
         run(dir.path(), &["config", "user.name", "t"]);
         run(dir.path(), &["config", "user.email", "t@localhost.invalid"]);
+        // Git for Windows checks files out with CRLF by default: a worktree's copy would then differ from the file
+        // a test wrote here, and with it the hash trust is pinned to.
+        run(dir.path(), &["config", "core.autocrlf", "false"]);
         std::fs::write(dir.path().join("a.txt"), "one\n").expect("write");
         run(dir.path(), &["add", "-A"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
