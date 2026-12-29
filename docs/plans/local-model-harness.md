@@ -413,6 +413,60 @@ Recorded on 2026-12-27 with the same model, settings and caps (Gemma 4 E4B, 16k,
 
 Three runs a task is too few to call anything but the `fix-with-noisy-tests` result. Swap went from 3.7 to 6.6 GB during the run, so the times are rough; `scripts/eval-local.sh` on a 32 GB Mac would give cleaner ones.
 
+### After Phase D
+
+Recorded on 2026-12-28 and 2026-12-29 on 0.14.0 plus the step that ends when the model moves on, except where noted. All local runs use a 16k window, 4,096 output tokens and three runs a task. Unless a row says otherwise, reasoning is off and the cap is 15 minutes a prompt.
+
+#### What each model does well
+
+| Task | Gemma 4B, latest | Qwen 9B, 32 GB Mac |
+|---|---|---|
+| `edit-config` | 3/3 | 3/3 |
+| `fix-subtraction` | 3/3 | 3/3 |
+| `fix-with-noisy-tests` | 3/3 | 3/3 |
+| `answer-from-code` | 2/3 | 3/3 |
+| `rename-function` | 2/3 | 3/3 |
+| `answer-from-many-files` | 1/3 | 2/3 |
+| `fix-deep-in-long-file` | 1/3 | 3/3 |
+| `add-field-across-files` | 0/3 | 3/3 |
+| `implement-todos-goal` | 0/3 | 1/3 (steps off) |
+
+Gemma's column takes each task's latest result, so it mixes builds: the goal task is from the experiments below, the others from [After Phase B](#after-phase-b), [`line`](#line-for-repeated-text) and [After Phase C](#after-phase-c). Qwen's is one run of all nine tasks on an M1 Pro with 32 GB: 24/27 in 83 minutes. It isn't a clean 16k result, because a copy of Qwen with a larger window was already loaded and served it (one task peaked at 22k), and it was a smaller build of the model. On the 16 GB Mac, Qwen 6-bit at 16k passed the three tasks tried (`add-field-across-files`, `fix-deep-in-long-file`, `fix-with-noisy-tests`) 9/9.
+
+- **Qwen 9B handles everyday edits:** one focused change with a test it can run, across several files or deep in a long one.
+- **Gemma 4B handles small, contained jobs:** a config edit or a simple bug fix. Multi-file edits are past it.
+- **Neither is reliable on several functions with exact rules at once.** Haiku passes that task every time, also at 16k, so the task and the window aren't what stops them.
+
+#### The goal task: what moves the result
+
+`implement-todos-goal` with `step_mode = "goal"`, on the 16 GB Mac:
+
+| Model | What changed | Passed | Time | Failed calls |
+|---|---|---|---|---|
+| Qwen 9B, 6-bit | nothing (0.14.0) | 2/3 | 57 min | 20 |
+| Qwen 9B, 6-bit | a step also ends when the model moves on | 2/3 | 52 min | 21 |
+| Qwen 9B, 4-bit | smaller build of the model | 1/3 | 52 min | 27 |
+| Qwen 9B, 6-bit | 30-minute cap | 2/3 | 83 min | 25 |
+| Qwen 9B, 6-bit | reasoning on (`effort = "low"`) | 0/3 | 61 min | 9 |
+| Qwen 9B, 6-bit | clearer docstrings for two functions | 1/3 | 50 min | 16 |
+| Gemma 4B, 4-bit | clearer docstrings for two functions | 0/3 | 47 min | 22 |
+
+Before steps, Qwen passed this task 0/3. With three runs a row, a difference of one pass is within noise; none of the changes after steps shows a gain.
+
+- **Finding its own bug is what stops Qwen, not writing the code.** It usually writes `slugify`, `wrap` and `roman` in about a minute each. `parse_duration` and `table`, which have several exact rules, take the rest of the time, and a run fails when it can't repair one of them.
+- **More time doesn't help.** Both passes with the 30-minute cap had no round over 12 minutes, so they would have passed with 15. The failure spent 13 minutes on `table`, moved on, and used its whole last 30 minutes without fixing it.
+- **A smaller build isn't faster.** The 4-bit Qwen read and wrote at about the same speed as the 6-bit one and ended with 3 GB less swap.
+- **Reasoning costs more than it gives here.** Every run hit the cap in its fourth step, after 19–25 turns. Fewer calls failed, but far less got done.
+- **Clearer wording changes which mistakes are made.** The copy said that units can be left out, to strip every line, and how to count the dashes. All three Qwen runs then accepted "45s" and "90m", and both tables it finished had no trailing spaces, but one counted a separator too many and one `parse_duration` rejected minutes after hours. Gemma still broke both functions: two runs drew separate dashes for each column, although the text asks for one line and gives its length.
+- **Steps help Qwen, not Gemma.** Gemma writes the to-do list once and never marks an item done, so the first step runs until the cap.
+- **The rule for a model that moves on has fired once,** in the 30-minute failure. It ended the step as intended, and the run still failed.
+
+What follows from this:
+
+- Keep 15 minutes, reasoning off and the task's original wording as the setup to compare against. An easier task would raise the score without smith or the model getting better.
+- Stop tuning steps against this one task. It stays in the evals as the hard one; the other eight say more about smith on local models.
+- Before `step_mode = "goal"` becomes a default anywhere, it needs a clean 16k run of all nine tasks on the 32 GB Mac. `scripts/eval-local.sh` doesn't turn steps on yet.
+
 ### Crate placement
 
 Implement inside existing crates rather than creating a new `smith-harness` crate:
