@@ -357,7 +357,11 @@ fn connect(server: &ServerConfig, options: &StartOptions<'_>) -> Result<Client, 
             let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
             let program = PathBuf::from(command);
             let (program, args) = match options.sandbox {
-                Some(sb) => sb.with_network(*network).wrap(&program, &args),
+                // A server the user gave the network to may be Docker's client, or talk to a local database.
+                Some(sb) => sb
+                    .with_network(*network)
+                    .with_unix_sockets(*network)
+                    .wrap(&program, &args),
                 None => (program, args),
             };
             let launch = Launch {

@@ -95,6 +95,10 @@ runs in a sandbox. A command:
 services (the keychain, the pasteboard, opening apps, the preferences daemon, so `defaults write` changes
 nothing). With `network = true` it may ask the system whether a server's certificate is trusted.
 
+**`network = true` opens the network, not this machine's services.** Commands still can't connect to Unix sockets,
+so Docker's daemon (which could mount any folder for them), an ssh agent or a database's socket stay out of reach.
+Reach a local database over TCP (`localhost:5432`).
+
 **Linux** can't deny those (Landlock can only grant access), so there smith puts `.git/hooks`, `.git/config` and
 `.agent-smith` back after each command that changed them, and tells the model. `.env` stays readable (see the
 [threat model](THREAT_MODEL.md)).

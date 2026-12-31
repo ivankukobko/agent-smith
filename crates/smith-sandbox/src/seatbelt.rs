@@ -27,6 +27,9 @@ pub(crate) fn available() -> bool {
 const DEVICES: &str = r#"(literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper")
     (regex #"^/dev/fd/") (regex #"^/dev/std(in|out|err)$")"#;
 
+/// The one Unix socket that commands with the network need: name lookups go through it.
+const DNS_SOCKET: &str = "/private/var/run/mDNSResponder";
+
 /// Safe system Mach services required by normal CLI tools (`git`, `cargo`, `sh`, DNS/user lookups).
 /// Everything else — LaunchServices (`open`), `launchd` (`launchctl`), AppleEvents (`osascript`),
 /// pasteboard (`pbpaste`), SecurityServer (`security`) and the preferences daemons (`cfprefsd`) — stays denied.
@@ -108,6 +111,16 @@ pub fn profile(spec: &Spec) -> String {
                  (allow network-outbound (remote ip \"localhost:*\"))\n",
             );
         }
+    }
+    if spec.network && !spec.unix_sockets {
+        // The network is other machines, not this one's services: Docker's daemon would mount any folder for a
+        // command, and an ssh agent would sign for it.
+        let _ = writeln!(
+            p,
+            "(deny network-outbound (remote unix-socket))\n\
+             (allow network-outbound (literal {}))",
+            quote(Path::new(DNS_SOCKET))
+        );
     }
     // Restrict Mach IPC so sandboxed commands cannot reach LaunchServices, launchd, AppleEvents,
     // pasteboard, or Keychain/SecurityServer.
@@ -337,6 +350,7 @@ mod tests {
             deny: vec!["/h/.ssh/**".into(), "**/.env".into()],
             protected: vec![PathBuf::from("/w/.git/hooks")],
             network: false,
+            unix_sockets: false,
             localhost: false,
             container: false,
             limits: crate::Limits::default(),
@@ -363,11 +377,18 @@ mod tests {
         });
         assert!(local.contains("(deny network*)"));
         assert!(local.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
+        let server = profile(&Spec {
+            network: true,
+            unix_sockets: true,
+            ..spec.clone()
+        });
+        assert!(!server.contains("unix-socket"), "{server}");
         let open = profile(&Spec {
             network: true,
             ..spec
         });
         assert!(!open.contains("(deny network*)"));
+        assert!(open.contains("(deny network-outbound (remote unix-socket))"));
         assert!(open.contains("(global-name \"com.apple.trustd\")"));
         assert!(
             !p.contains("com.apple.trustd"),

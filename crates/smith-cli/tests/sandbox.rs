@@ -250,6 +250,38 @@ fn localhost_is_private_or_closed_unless_the_user_opens_it() {
 }
 
 #[test]
+fn the_network_does_not_open_unix_sockets() {
+    // Docker's daemon listens on one, and mounts any folder for whoever can talk to it.
+    let outside = tempfile::tempdir().expect("tempdir");
+    let path = outside.path().join("docker.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let host = TcpListener::bind("127.0.0.1:0").expect("listen");
+    let port = host.local_addr().expect("addr").port();
+    let fx = fixture("[sandbox]\nnetwork = true\n");
+    fs::write(fx.ws.join("probe.py"), LOCALHOST_PROBE).expect("write");
+    std::os::unix::fs::symlink(&path, fx.ws.join("link.sock")).expect("link");
+    let command = format!(
+        "command -v python3 >/dev/null || {{ echo no-python; exit 0; }}; \
+         python3 probe.py {port} '{}'; python3 probe.py {port} link.sock; \
+         python3 -c 'import socket; socket.getaddrinfo(\"localhost\", 80); a, b = socket.socketpair(); print(\"names ok\")'",
+        path.display()
+    );
+    let Some(out) = run(&fx, &command) else {
+        return;
+    };
+    if out.contains("no-python") {
+        eprintln!("skipping: no python3");
+        return;
+    }
+    let count = |line: &str| out.lines().filter(|l| *l == line).count();
+    assert_eq!(count("host ok"), 2, "the network is on: {out}");
+    assert_eq!(count("unix refused"), 2, "{out}");
+    assert!(listener.accept().is_err(), "a Unix connection arrived");
+    assert_eq!(count("names ok"), 1, "{out}");
+}
+
+#[test]
 fn unix_datagrams_cannot_reach_sockets_outside() {
     // `sendmsg` names its destination where seccomp can't see it; a datagram socket must not reach a Unix
     // socket outside the sandbox (a session bus, `sd_notify`, Docker) by path.

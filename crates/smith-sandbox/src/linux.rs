@@ -127,6 +127,8 @@ fn confine(spec: &Spec) -> Result<(), String> {
     }
     if !spec.network {
         deny_network(loopback)?;
+    } else if !spec.unix_sockets {
+        deny_local_services()?;
     }
     Ok(())
 }
@@ -157,6 +159,8 @@ fn confine_in_container(spec: &Spec) -> Result<(), String> {
     }
     if !spec.network {
         deny_network(loopback)?;
+    } else if !spec.unix_sockets {
+        deny_local_services()?;
     }
     Ok(())
 }
@@ -337,13 +341,39 @@ fn grant(
 /// everything that goes with them, since all they can reach is that loopback; every other kind of socket is
 /// refused, Unix ones included, because with `connect` allowed they could reach the host's Unix sockets by path.
 fn deny_network(loopback: bool) -> Result<(), String> {
-    let err = |e: seccompiler::BackendError| format!("seccomp: {e}");
-    let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(err)?;
-    let mut rules = if loopback {
+    install(if loopback {
         loopback_rules()?
     } else {
         no_network_rules()?
+    })
+}
+
+/// With the network on: no Unix sockets, nor `vsock` ones (to the virtual machine's host). The network is other
+/// machines, not this one's services: Docker's daemon would mount any folder for a command. seccomp can't see
+/// which socket file a `connect` names and Landlock has no rule for it on the kernels in use, so the whole kind is
+/// refused, as it already is without the network. `socketpair` is untouched, and name lookups fall back from the
+/// local cache's socket to DNS.
+fn deny_local_services() -> Result<(), String> {
+    let family = |family: i32| {
+        SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            u64::try_from(family).unwrap_or(0),
+        )
+        .and_then(|c| SeccompRule::new(vec![c]))
+        .map_err(seccomp_err)
     };
+    install(BTreeMap::from([(
+        libc::SYS_socket,
+        vec![family(libc::AF_UNIX)?, family(libc::AF_VSOCK)?],
+    )]))
+}
+
+/// Puts `rules` in force for this process and what it runs: a call that matches one fails with `EPERM`.
+fn install(mut rules: BTreeMap<i64, Vec<SeccompRule>>) -> Result<(), String> {
+    let err = |e: seccompiler::BackendError| format!("seccomp: {e}");
+    let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(err)?;
     // io_uring does its I/O outside the reach of seccomp.
     rules.insert(libc::SYS_io_uring_setup, vec![]);
     rules.insert(libc::SYS_io_uring_enter, vec![]);
