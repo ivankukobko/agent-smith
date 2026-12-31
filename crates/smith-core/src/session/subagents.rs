@@ -12,9 +12,10 @@ use super::{Keep, Session, record, redact_and_cut};
 use crate::{AgentEvent, StopReason};
 
 impl Session {
-    /// Runs a `subagent` call: a fresh session with this one's settings (no subagents of its own) does the
-    /// task; its final answer is the result. Its usage and tool calls count towards this session's, its edits
-    /// join this prompt's checkpoints (so `/undo` and `/rewind` cover them), and its tool calls are shown.
+    /// Runs a `subagent` call: a fresh session with this one's settings (no subagents of its own), on the model
+    /// for subagents if there is one, does the task; its final answer is the result. Its usage and tool calls
+    /// count towards this session's, its edits join this prompt's checkpoints (so `/undo` and `/rewind` cover
+    /// them), and its tool calls are shown.
     fn run_subagent<'a>(
         &'a mut self,
         id: &'a str,
@@ -28,7 +29,11 @@ impl Session {
                 Ok(parsed) => parsed,
                 Err(e) => return (e, true),
             };
-            let mut sub = match self.template().session(self.approver.clone()) {
+            let mut template = self.template();
+            if let Some(role) = &self.roles.subagent {
+                template.use_model(role);
+            }
+            let mut sub = match template.session(self.approver.clone()) {
                 Ok(sub) => sub,
                 Err(e) => return (format!("couldn't start the subagent: {e}"), true),
             };
@@ -51,6 +56,8 @@ impl Session {
             // took: no other chat changes the workspace in the middle of a prompt.
             sub.edit_guard = self.edit_guard.take();
             let parent_context_tokens = self.last_context_tokens;
+            // The meter shows this conversation, whatever window the subagent's model has.
+            let parent_window = self.config.context_window;
             let mut forward = |event: AgentEvent| match event {
                 AgentEvent::ToolCall {
                     id,
@@ -79,14 +86,13 @@ impl Session {
                 AgentEvent::Usage {
                     usage,
                     cost_usd,
-                    context_window,
                     speed,
                     ..
                 } => on_event(AgentEvent::Usage {
                     usage,
                     cost_usd,
                     context_tokens: parent_context_tokens,
-                    context_window,
+                    context_window: parent_window,
                     speed,
                 }),
                 // Its text, thinking and to-do list stay its own.

@@ -293,6 +293,11 @@ Rules that hold the shape together:
       final text. Usage and tool-call counts carry over both ways, its checkpoints join the parent's prompt
       mark, the parent hands it the edit lock and takes it back at the end, and its tool calls are forwarded with
       `<call id>/` ids.
+      `[models]` gives some of the work to other models (`smith_core::RoleModel`), all set up when the session
+      starts (`models::Roles::set_up`), so a missing key shows then and not in the middle of the work. `subagent` and
+      `compact` are the session's (`with_role_models`), and their usage is priced as theirs. For `plan` the host
+      calls `Session::lend_to` and `take_back`: the session keeps the chat's own model with what it was sent of the
+      conversation, so passing through plan mode doesn't lose a summary, and `switch_model` forgets it.
   14. *(done)* Skills (`smith_core::skills`): `load_skills` reads `<user config>/skills/*/SKILL.md` and
       `.agent-smith/skills/*/SKILL.md` at the start of each prompt; with any, the session offers a `skill` tool
       whose description lists them. It's handled by the session (like `subagent`): it returns the instructions

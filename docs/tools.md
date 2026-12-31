@@ -127,6 +127,8 @@ conversation stays small.
 - Its tool calls show in the conversation under the task's name.
 - Its edits count as the prompt's, so `/undo` and `/rewind` cover them.
 - Its tokens and calls count towards the session's limits.
+- It runs on the chat's model, or on one you choose with `[models] subagent`
+  ([models](models.md#a-model-for-each-kind-of-work)).
 
 Turn it off with `subagents = false`.
 

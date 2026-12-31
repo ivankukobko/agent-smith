@@ -9,7 +9,7 @@ impl Session {
     /// Starts a new conversation: the history goes, the totals (usage, tool calls) and loaded tools stay.
     pub fn clear(&mut self) {
         self.messages.clear();
-        self.view = None;
+        self.forget_views();
         self.last_context_tokens = 0;
         self.marks.clear();
     }
@@ -118,7 +118,7 @@ impl Session {
     pub fn restore(&mut self, messages: Vec<Message>, marks: Vec<PromptMark>) {
         let len = messages.len();
         self.messages = messages;
-        self.view = None;
+        self.forget_views();
         self.last_context_tokens = 0;
         // Marks past the conversation (a file edited by hand) can't be gone back to.
         self.marks = marks.into_iter().filter(|m| m.messages <= len).collect();
@@ -160,6 +160,22 @@ impl Session {
             .is_some_and(|v| v.project(&self.messages).is_none())
         {
             self.view = None;
+        }
+        if let Some(own) = &mut self.own_model
+            && own
+                .view
+                .as_ref()
+                .is_some_and(|v| v.project(&self.messages).is_none())
+        {
+            own.view = None;
+        }
+    }
+
+    /// The conversation is another one now: nothing that was sent stands for it.
+    fn forget_views(&mut self) {
+        self.view = None;
+        if let Some(own) = &mut self.own_model {
+            own.view = None;
         }
     }
 }

@@ -188,6 +188,10 @@ That avoids the AWS and Google SDKs. SigV4 signing isn't planned, since Bedrock 
 
 ## Phase 4: a model per role
 
+*(`[models]` done, named agents not started)* As described below. Each role's model is set up when the session
+starts; one that can't be used leaves its work to the chat's model, with a notice. `compaction.auto = "remote"` goes
+by where the `compact` model runs.
+
 ```toml
 [models]
 subagent = "anthropic/claude-haiku-5-5"

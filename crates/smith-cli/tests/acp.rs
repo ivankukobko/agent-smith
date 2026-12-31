@@ -738,6 +738,70 @@ async fn with_no_model_set_an_editor_starts_on_one_found_and_saves_the_pick() {
         .expect("test thread");
 }
 
+/// `[models]`: plan mode moves the editor's model picker to its model and back, and each prompt goes to the model
+/// shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_mode_uses_the_model_for_it() {
+    let server = FakeServer::start_model_api(vec![Reply::sse(ANSWER), Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "default_model = \"fake/chat\"\n[models]\nplan = \"fake/planner\"\n\
+             [providers.fake]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\n",
+            server.url
+        ),
+    )
+    .expect("write");
+    let work: PathBuf = dunce::canonicalize(&work).expect("canonicalize");
+    let run = tokio::task::spawn_blocking(move || {
+        let mut agent = spawn_acp(tmp.path(), &user, &[]);
+        agent.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+        agent.response(1);
+        agent.send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": work, "mcpServers": []}}));
+        let session = agent.response(2);
+        let id = session["result"]["sessionId"].clone();
+        for (n, mode, model) in [(3, "plan", "fake/planner"), (5, "ask", "fake/chat")] {
+            agent.send(
+                json!({"jsonrpc": "2.0", "id": n, "method": "session/set_config_option",
+                "params": {"sessionId": id, "configId": "mode", "value": mode}}),
+            );
+            let answer = agent.response(n);
+            assert_eq!(
+                answer["result"]["configOptions"][1]["currentValue"], model,
+                "{answer}"
+            );
+            agent.send(
+                json!({"jsonrpc": "2.0", "id": n + 1, "method": "session/prompt",
+                "params": {"sessionId": id, "prompt": [{"type": "text", "text": "hi"}]}}),
+            );
+            let done = agent.response(n + 1);
+            assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        }
+        drop(agent.stdin);
+        agent.child.wait().expect("wait");
+    });
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("timed out")
+        .expect("test thread");
+    let models: Vec<Value> = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/chat/completions"))
+        .map(|r| r.json()["model"].clone())
+        .collect();
+    assert_eq!(models, ["planner", "chat"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn with_no_model_anywhere_the_editor_is_told_what_to_set_up() {
     let tmp = tempfile::tempdir().expect("tempdir");

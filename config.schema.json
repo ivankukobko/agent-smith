@@ -18,6 +18,11 @@
         "null"
       ]
     },
+    "models": {
+      "description": "Other models for some of the work; the chat's own model does what has none. Each is `\"<provider>/<model>\"`.",
+      "$ref": "#/$defs/ModelsConfig",
+      "default": {}
+    },
     "approval": {
       "description": "How much the agent may do without asking.",
       "$ref": "#/$defs/ApprovalMode",
@@ -201,6 +206,34 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "ModelsConfig": {
+      "description": "Other models for some of the work. They get the conversation or parts of it, and are paid for like any other,\nso an untrusted project's are ignored.",
+      "type": "object",
+      "properties": {
+        "subagent": {
+          "description": "Runs subagents: it gets their task and what they read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compact": {
+          "description": "Writes the summary when a conversation is compacted: it gets the conversation. `compaction.auto = \"remote\"`\nthen goes by where this model runs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan": {
+          "description": "Takes over in plan mode, until you leave it: it gets the conversation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "ApprovalMode": {
       "description": "Approval modes, ordered from strictest to most permissive.",
       "oneOf": [

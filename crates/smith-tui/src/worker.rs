@@ -341,11 +341,14 @@ async fn handle_set_mode_and_send(
 ) {
     let result = match models {
         None => Err("changing modes isn't available here".to_owned()),
-        Some(host) => blocking(|| host.set_mode(mode, session)),
+        Some(host) => blocking(|| set_mode(host.as_ref(), mode, session)),
     };
     match result {
-        Ok(()) => {
+        Ok(reports) => {
             let _ = out.send(Report::Mode(mode));
+            for report in reports {
+                let _ = out.send(report);
+            }
             run_prompt_job(session, models, save_failed, prompt, cancel, out).await;
         }
         Err(e) => {
@@ -595,6 +598,22 @@ fn handle_diff(
     let _ = out.send(report);
 }
 
+/// Changes the mode; what to tell the UI when that changed the model too (`[models] plan`).
+fn set_mode(host: &dyn Host, mode: Mode, session: &mut Session) -> Result<Vec<Report>, String> {
+    let before = host.model();
+    host.set_mode(mode, session)?;
+    Ok(match host.model() {
+        Some(id) if before.as_ref() != Some(&id) => {
+            let config = session.config();
+            vec![
+                Report::Model(id.clone(), config.effort, config.context_window),
+                Report::Note(format!("{mode} mode: now using {id}")),
+            ]
+        }
+        _ => Vec::new(),
+    })
+}
+
 fn handle_set_mode(
     session: &mut Session,
     models: &Option<Arc<dyn Host>>,
@@ -604,11 +623,14 @@ fn handle_set_mode(
 ) {
     let result = match models {
         None => Err("changing modes isn't available here".to_owned()),
-        Some(host) => blocking(|| host.set_mode(mode, session)),
+        Some(host) => blocking(|| set_mode(host.as_ref(), mode, session)),
     };
     match result {
-        Ok(()) => {
+        Ok(reports) => {
             let _ = out.send(Report::Mode(mode));
+            for report in reports {
+                let _ = out.send(report);
+            }
         }
         Err(e) => {
             let _ = out.send(Report::Failed(format!("can't switch to {mode} mode: {e}")));
@@ -693,6 +715,7 @@ fn switch_model(
         }
     }
     reports.push(Report::Note(note));
+    reports.extend(host.new_notices().into_iter().map(Report::Note));
     reports
 }
 

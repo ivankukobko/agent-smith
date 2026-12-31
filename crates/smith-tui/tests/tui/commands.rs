@@ -178,6 +178,42 @@ async fn plan_mode_offers_to_carry_out_the_plan() {
     assert!(screen(&terminal).contains("plan mode"));
 }
 
+/// With a model for plan mode, the footer shows it there, and the chat's own again after.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_mode_shows_the_model_it_uses() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let back_tab = || {
+        Ok(Event::Key(KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        )))
+    };
+    // ask → auto-edit → auto → plan → ask
+    for (presses, model) in [(3, "fake/planner"), (4, "fake/chat")] {
+        let (approver, inbox) = approvals();
+        let provider = Arc::new(ScriptedProvider::new([Step::text("hello")]));
+        let session = session(tmp.path(), provider, approver);
+        let host = Arc::new(FakeModels {
+            planner: true,
+            ..FakeModels::default()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let mut input: Vec<io::Result<Event>> = (0..presses).map(|_| back_tab()).collect();
+        input.extend(keys("hi"));
+        let app = run_app(
+            &mut terminal,
+            stream::iter(input),
+            session,
+            inbox,
+            Some(host as Arc<dyn smith_tui::Host>),
+            App::new(Status::default()),
+        )
+        .await
+        .expect("run");
+        assert_eq!(app.status.model, model);
+    }
+}
+
 /// `/diff` opens the workspace's changes in the viewer.
 #[tokio::test(flavor = "multi_thread")]
 async fn diff_opens_the_viewer() {

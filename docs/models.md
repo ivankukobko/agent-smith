@@ -10,6 +10,7 @@ your config, or `/model` in the terminal UI.
 - [Models without tool calling](#models-without-tool-calling)
 - [The Responses API](#the-responses-api)
 - [Switching models](#switching-models)
+- [A model for each kind of work](#a-model-for-each-kind-of-work)
 - [Effort (thinking)](#effort-thinking)
 - [Cost](#cost)
 
@@ -99,6 +100,30 @@ To start using a hosted provider without editing the config, run `smith` with no
 The conversation carries on with the new model, within its context window (for a local server, the context it
 has the model loaded with) and at its price: a model without one adds nothing to the cost, and what was spent
 stays in the total.
+
+## A model for each kind of work
+
+A cheap model is enough for looking things up, and a stronger one pays off in a plan. `[models]` in your config
+gives some of the work to another model; what you leave out is done by the chat's own.
+
+```toml
+[models]
+subagent = "anthropic/claude-haiku-5-5"   # runs subagents
+compact = "anthropic/claude-haiku-5-5"    # writes the summary when the conversation is compacted
+plan = "anthropic/claude-opus-5-6"        # takes over in plan mode
+```
+
+- **Plan mode** switches to its model, with the whole conversation, and leaving it switches back. A model you pick
+  with `/model` while planning stays after.
+- **Compaction** with `auto = "remote"` goes by where the `compact` model runs: a local chat with a hosted one gets
+  written summaries, a hosted chat with a local one is packed (see `[compaction]` in
+  [`config.example.toml`](../config.example.toml)). `/compact` always uses it.
+- Each model uses the `effort`, context window and price set for it; `/effort` changes only the model the chat is
+  on. All of it counts towards the session's limits, `max_cost_usd` included.
+- When the chat's model runs on your machine and one of these doesn't, smith says at the start what is sent to
+  it. It also says when one local server has to run several models, which may not fit in memory together.
+- If one can't be used (its key is missing, say), smith tells you and the chat's model does that work.
+- These are your choice: an untrusted project's `[models]` is ignored.
 
 ## Effort (thinking)
 

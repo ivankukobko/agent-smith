@@ -154,6 +154,14 @@ impl SessionControls for Controls {
         Ok(())
     }
 
+    fn model(&self) -> Option<String> {
+        self.host.model()
+    }
+
+    fn new_notices(&self) -> Vec<String> {
+        self.host.new_notices()
+    }
+
     fn set_mode(&self, mode: &str, session: &mut Session) -> Result<(), String> {
         let mode = Mode::parse(mode).ok_or_else(|| format!("unknown mode {mode:?}"))?;
         self.host.set_mode(mode, session)
