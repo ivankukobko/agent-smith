@@ -3,7 +3,9 @@
 //! This is not a shell. It understands words, quotes, escapes, the separators `;` `&&` `||` `|` `&` and newlines,
 //! redirects, leading `NAME=value` assignments and `cd`. Anything it can't see through (command substitution,
 //! subshells, here-documents, control flow, programs that run other commands such as `sh -c`, `xargs` or `env`)
-//! makes the line *opaque*: the policy then asks instead of allowing. Safety does not depend on this parser being
+//! makes the line *opaque*: the policy then asks instead of allowing, unless the user gave the workspace a level
+//! that leaves such lines to the sandbox. Programs that get work done outside the sandbox (`docker`, `ssh`) are
+//! kept apart (`escapes`), because for those the sandbox is no answer. Safety does not depend on this parser being
 //! right; the sandbox does that. It only decides when it's reasonable not to ask.
 
 use std::path::{Path, PathBuf};
@@ -19,6 +21,11 @@ pub struct CommandLine {
     pub reads: Vec<PathBuf>,
     /// Why the line can't be fully checked, if it can't.
     pub opaque: Option<String>,
+    /// Why the line may act outside the sandbox (it runs `docker`, `ssh`, …), if it may. In an opaque line this is
+    /// a search for those names, which a line can hide from; the sandbox closes the ways out themselves.
+    pub escapes: Option<String>,
+    /// A command on the line has `NAME=value` in front of it.
+    pub sets_env: bool,
 }
 
 /// One program with its arguments.
@@ -65,9 +72,6 @@ const WRAPPERS: &[&str] = &[
     ".",
     "xargs",
     "env",
-    "sudo",
-    "doas",
-    "su",
     "nohup",
     "timeout",
     "time",
@@ -90,7 +94,6 @@ const WRAPPERS: &[&str] = &[
     "enable",
     "hash",
     "fc",
-    "osascript",
     "busybox",
     "caffeinate",
     "arch",
@@ -99,11 +102,6 @@ const WRAPPERS: &[&str] = &[
     "lldb",
     "flock",
     "unshare",
-    "nsenter",
-    "docker",
-    "podman",
-    "ssh",
-    "open",
     // Windows shells and script hosts.
     "cmd",
     "powershell",
@@ -114,6 +112,51 @@ const WRAPPERS: &[&str] = &[
     "call",
     "start",
 ];
+
+/// Programs that have something outside the sandbox do the work: a daemon, another machine, the desktop, another
+/// user.
+const ACTS_OUTSIDE: &[&str] = &[
+    "docker",
+    "docker-compose",
+    "podman",
+    "podman-compose",
+    "nerdctl",
+    "ssh",
+    "osascript",
+    "open",
+    "launchctl",
+    "systemd-run",
+    "nsenter",
+    "sudo",
+    "doas",
+    "su",
+];
+
+/// Those of [`ACTS_OUTSIDE`] that are also everyday words (`open("f")` in a script), so finding one somewhere in an
+/// opaque line says nothing.
+const COMMON_WORDS: &[&str] = &["open", "su"];
+
+/// The program of [`ACTS_OUTSIDE`] that an opaque `line` mentions, if it does. Quotes and backslashes are dropped
+/// first, as the shell would (`do""cker`).
+fn mentions_outside_program(line: &str) -> Option<&'static str> {
+    let plain: String = line
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    plain
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .map(crate::normalize_program_name)
+        .find_map(|word| {
+            ACTS_OUTSIDE
+                .iter()
+                .find(|p| **p == word && !COMMON_WORDS.contains(p))
+                .copied()
+        })
+}
+
+fn acts_outside(program: &str) -> String {
+    format!("{program} can act outside the sandbox")
+}
 
 /// Shell keywords: a line using them is a program, not a list of commands.
 const KEYWORDS: &[&str] = &[
@@ -278,6 +321,11 @@ pub fn parse_command_line_with(
             }
         }
     }
+    if out.opaque.is_some()
+        && let Some(program) = mentions_outside_program(line)
+    {
+        set(&mut out.escapes, acts_outside(program));
+    }
     out
 }
 
@@ -306,6 +354,7 @@ fn finish(
             }
         }
         if idx > 0 {
+            out.sets_env = true;
             argv.drain(..idx);
         }
     }
@@ -317,6 +366,8 @@ fn finish(
         set(&mut out.opaque, "the program name is computed");
     } else if !first.quoted && KEYWORDS.contains(&program.as_str()) {
         set(&mut out.opaque, format!("it uses shell syntax ({program})"));
+    } else if ACTS_OUTSIDE.contains(&program.as_str()) {
+        set(&mut out.escapes, acts_outside(&program));
     } else if WRAPPERS.contains(&program.as_str()) {
         set(&mut out.opaque, format!("{program} runs other commands"));
     } else if let Some(why) = inline_code(&program, &argv) {
@@ -1172,7 +1223,6 @@ mod tests {
             "sh script.sh",
             "env FOO=1 make",
             "xargs rm < list",
-            "sudo make install",
             "timeout 5 make",
             "find . -name x -exec rm {} ;",
             "git -c core.pager=evil log",
@@ -1217,10 +1267,38 @@ mod tests {
             "export LD_PRELOAD=/tmp/x.so",
             "declare -fx f",
             "export $NAME=1",
-            "docker run --rm alpine id",
         ] {
             let why = opaque(line);
             assert!(!why.is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn programs_that_act_outside_the_sandbox_are_told_apart() {
+        for line in [
+            "sudo make install",
+            "docker run --rm alpine id",
+            "ls && /usr/bin/ssh host",
+            "open -a Safari",
+        ] {
+            let parsed = parse_command_line(line, None);
+            assert!(parsed.escapes.is_some(), "{line}");
+            assert_eq!(parsed.opaque, None, "{line} can be read");
+        }
+        // Hidden in a line that can't be read, too.
+        for line in ["sh -c 'docker ps'", "echo `ssh host`", "x=$(do\\cker ps)"] {
+            let parsed = parse_command_line(line, None);
+            assert!(
+                parsed.escapes.is_some() && parsed.opaque.is_some(),
+                "{line}"
+            );
+        }
+        for line in [
+            "python3 -c 'open(\"f\")'",
+            "cat $(ls docker-compose.yml)",
+            "grep docker README.md",
+        ] {
+            assert_eq!(parse_command_line(line, None).escapes, None, "{line}");
         }
     }
 

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig, TrustStore};
+use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig};
 
 mod acp;
 mod doctor;
@@ -19,6 +19,7 @@ mod hardgit;
 mod hosted;
 mod models;
 mod setup;
+mod trust;
 mod tui;
 mod update;
 mod worktree;
@@ -59,10 +60,19 @@ enum Command {
     /// Inspect configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Trust (or with --revoke, untrust) this workspace's .agent-smith/config.toml.
+    /// Trust (or with --revoke, untrust) this workspace's .agent-smith/config.toml, or set how much the agent may do
+    /// here without asking (--level).
     Trust {
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["level", "show"])]
         revoke: bool,
+        /// Give this workspace a level in your config: `standard` (your usual settings), `relaxed` (runs sandboxed
+        /// commands without asking, no network) or `open` (relaxed, with the network). It doesn't trust the
+        /// project's config.
+        #[arg(long, conflicts_with = "show")]
+        level: Option<smith_config::TrustLevel>,
+        /// Print this workspace's level and what it means.
+        #[arg(long)]
+        show: bool,
     },
     /// Run one task non-interactively and exit. Reads the prompt from stdin if none is given.
     ///
@@ -342,10 +352,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             writeln!(out, "project: {}", show(project))?;
         }
         Some(Command::Config(ConfigCommand::Show)) => {
-            let loaded = smith_config::load(&opts)?;
+            let loaded = setup::load_config(&opts)?;
             show_config(&mut out, &loaded)?;
         }
-        Some(Command::Trust { revoke }) => trust(&mut out, &opts, revoke)?,
+        Some(Command::Trust {
+            revoke,
+            level,
+            show,
+        }) => match level {
+            Some(level) => trust::set_level(&mut out, &opts, level)?,
+            None if show => trust::show(&mut out, &opts)?,
+            None => trust::trust(&mut out, &opts, revoke)?,
+        },
         Some(Command::Undo { list }) => undo(&mut out, &opts, list)?,
         Some(Command::Audit { lines, json }) => audit(&mut out, &opts, lines, json)?,
         Some(Command::Sandbox { command }) => return sandbox(&mut out, &opts, command),
@@ -502,6 +520,9 @@ fn show_config(out: &mut impl Write, loaded: &LoadedConfig) -> Result<()> {
             writeln!(out, "#   {key}")?;
         }
     }
+    if let Some(notice) = trust::user_only_notice(loaded) {
+        writeln!(out, "#\n# {notice}")?;
+    }
     writeln!(out, "\n{}", toml::to_string(&loaded.config)?)?;
     Ok(())
 }
@@ -511,7 +532,7 @@ fn sandbox(
     opts: &LoadOptions,
     command: Option<SandboxCommand>,
 ) -> Result<ExitCode> {
-    let config = smith_config::load(opts)?.config;
+    let config = setup::load_config(opts)?.config;
     let root = smith_core::find_workspace_root(&opts.cwd);
     let policy = smith_policy::Policy::new(&config, smith_policy::home_dir().as_deref())?;
     let workspace = std::sync::Arc::new(setup::open_workspace(&root, &policy)?);
@@ -566,7 +587,7 @@ fn sandbox(
 }
 
 fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<()> {
-    let config = smith_config::load(opts)?.config;
+    let config = setup::load_config(opts)?.config;
     let root = smith_core::find_workspace_root(&opts.cwd);
     let policy = smith_policy::Policy::new(&config, smith_policy::home_dir().as_deref())?;
     let workspace = setup::open_workspace(&root, &policy)?;
@@ -783,6 +804,7 @@ fn audit_line(entry: &smith_tools::AuditEntry) -> String {
             decision,
             reason,
             approved,
+            level,
         } => {
             let shown = input
                 .get("command")
@@ -797,7 +819,13 @@ fn audit_line(entry: &smith_tools::AuditEntry) -> String {
                 ("ask", Some(false)) => "rejected".to_owned(),
                 (d, _) => d.to_owned(),
             };
-            format!("{decided:<8} {shown}  ({reason})")
+            {
+                let level = level
+                    .as_ref()
+                    .map(|l| format!(" [{l}]"))
+                    .unwrap_or_default();
+                format!("{decided:<8} {shown}  ({reason}){level}")
+            }
         }
         AuditEvent::Result {
             ok,
@@ -823,7 +851,7 @@ fn audit_line(entry: &smith_tools::AuditEntry) -> String {
 }
 
 fn undo(out: &mut impl Write, opts: &LoadOptions, list: bool) -> Result<()> {
-    let config = smith_config::load(opts)?.config;
+    let config = setup::load_config(opts)?.config;
     let root = smith_core::find_workspace_root(&opts.cwd);
     let policy = smith_policy::Policy::new(&config, smith_policy::home_dir().as_deref())?;
     let workspace = setup::open_workspace(&root, &policy)?;
@@ -872,58 +900,5 @@ fn undo(out: &mut impl Write, opts: &LoadOptions, list: bool) -> Result<()> {
     for path in &undone.removed {
         writeln!(out, "  deleted {path} (the agent had created it)")?;
     }
-    Ok(())
-}
-
-fn trust(out: &mut impl Write, opts: &LoadOptions, revoke: bool) -> Result<()> {
-    let Some(user_dir) = &opts.user_dir else {
-        bail!("no user config directory (set HOME, APPDATA or AGENT_SMITH_CONFIG_DIR)");
-    };
-    let Some((root, file)) = smith_config::find_project(&opts.cwd) else {
-        bail!(
-            "no .agent-smith/config.toml in {} or its parents",
-            opts.cwd.display()
-        );
-    };
-    let store_path = user_dir.join(smith_config::TRUST_FILE);
-    let mut store = TrustStore::load(&store_path)?;
-    if revoke {
-        let removed = store.revoke(&root);
-        store.save(&store_path)?;
-        let verb = if removed {
-            "Revoked trust for"
-        } else {
-            "Was not trusted:"
-        };
-        writeln!(out, "{verb} {}", root.display())?;
-        return Ok(());
-    }
-    // Load first: a broken config is never recorded as trusted, and we pin exactly the bytes we validated.
-    let loaded = smith_config::load(opts)?;
-    let Some(project) = loaded.project.filter(|p| p.root == root) else {
-        bail!("{} changed while loading; try again", file.display());
-    };
-    if project.trusted {
-        writeln!(out, "{} is already trusted.", root.display())?;
-        return Ok(());
-    }
-    store.trust(&root, &project.sha256);
-    store.save(&store_path)?;
-    writeln!(
-        out,
-        "Trusted {} (pinned to the current contents of {}).",
-        root.display(),
-        file.display()
-    )?;
-    if !loaded.ignored_project_keys.is_empty() {
-        writeln!(out, "These project settings now apply:")?;
-        for key in &loaded.ignored_project_keys {
-            writeln!(out, "  {key}")?;
-        }
-    }
-    writeln!(
-        out,
-        "Any change to that file revokes trust until you run `smith trust` again."
-    )?;
     Ok(())
 }

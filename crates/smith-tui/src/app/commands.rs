@@ -33,7 +33,9 @@ impl App {
                 self.viewer = Some(Viewer::markdown("smith help", help));
                 Action::None
             }
-            "model" | "undo" | "clear" | "new" | "resume" | "rewind" | "effort" if self.busy => {
+            "model" | "undo" | "clear" | "new" | "resume" | "rewind" | "effort" | "trust"
+                if self.busy =>
+            {
                 self.toast(
                     ToastKind::Warn,
                     "wait for the prompt to finish, or press Ctrl+C",
@@ -130,6 +132,17 @@ impl App {
                 }
                 Err(e) => {
                     self.toast(ToastKind::Warn, e);
+                    Action::None
+                }
+            },
+            "trust" if arg.is_empty() => {
+                self.open_level();
+                Action::None
+            }
+            "trust" => match arg.parse() {
+                Ok(level) => Action::SetLevel(level),
+                Err(e) => {
+                    self.entries.push(Entry::Error(e));
                     Action::None
                 }
             },
@@ -440,6 +453,27 @@ impl App {
             .selecting(current),
         );
         self.picker_kind = PickerKind::Effort;
+    }
+
+    /// Offers the levels for this workspace.
+    fn open_level(&mut self) {
+        use smith_config::TrustLevel;
+        let current = self.status.level;
+        let choices = TrustLevel::ALL
+            .iter()
+            .map(|l| Choice::new(l.as_str(), l.describe()))
+            .collect();
+        self.picker = Some(
+            Picker::new(
+                "How much the agent may do in this workspace without asking",
+                "Saved in your own config, for this folder only. Denied files, your deny and ask rules, limits and \
+                 the audit log stay at every level, and leaving the sandbox still asks. It doesn't trust the \
+                 project's own config.",
+                choices,
+            )
+            .selecting(TrustLevel::ALL.iter().position(|l| *l == current).unwrap_or(0)),
+        );
+        self.picker_kind = PickerKind::Level;
     }
 }
 

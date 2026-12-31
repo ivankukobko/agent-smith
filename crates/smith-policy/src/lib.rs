@@ -13,7 +13,7 @@ pub use command::{
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Serialize;
-use smith_config::{ApprovalMode, CommandRules, Config, PathRules};
+use smith_config::{ApprovalMode, CommandRules, Config, PathRules, TrustLevel};
 
 /// What a tool does, which decides how the approval mode treats it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,13 +47,20 @@ pub struct Action {
     pub writes: Vec<PathBuf>,
     /// Programs the call runs, as argv, one per simple command of a compound command line.
     pub commands: Vec<Vec<String>>,
-    /// Why the commands can't be fully checked (command substitution, `sh -c`, …). Such calls always ask.
+    /// Why the commands can't be fully checked (command substitution, `sh -c`, …). Such calls ask, unless the
+    /// workspace's level leaves them to the sandbox.
     pub opaque: Option<String>,
+    /// Why the commands may act outside the sandbox (`docker`, `ssh`, …). Such calls always ask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escapes: Option<String>,
+    /// A command has variables set in front of it (`PAGER=./x gh pr`), which can change what it runs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sets_env: bool,
     /// Hosts the call talks to (web fetch), checked against `policy.web`.
     pub hosts: Vec<String>,
     /// The commands asked to run outside the OS sandbox, for this reason (the model's, shown to the user).
-    /// Such a call always asks, whatever the mode and the allow rules, and is refused in read-only mode or
-    /// when `sandbox.allow_unsandboxed` is off.
+    /// Such a call asks, whatever the mode and the allow rules, unless the user's `allow_outside` covers all of
+    /// it, and is refused in read-only mode or when `sandbox.allow_unsandboxed` is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsandboxed: Option<String>,
 }
@@ -66,6 +73,8 @@ impl Action {
             writes: Vec::new(),
             commands: Vec::new(),
             opaque: None,
+            escapes: None,
+            sets_env: false,
             hosts: Vec::new(),
             unsandboxed: None,
         }
@@ -288,6 +297,9 @@ pub struct Policy {
     sandboxed: bool,
     /// Whether a command may ask to run outside the sandbox (`sandbox.allow_unsandboxed`).
     allow_unsandboxed: bool,
+    /// The level the user gave this workspace, and whether its commands have the network.
+    level: TrustLevel,
+    network: bool,
 }
 
 impl Policy {
@@ -299,6 +311,8 @@ impl Policy {
             web: config.policy.web.clone(),
             sandboxed: false,
             allow_unsandboxed: config.sandbox.allow_unsandboxed,
+            level: config.level,
+            network: config.sandbox.network,
         })
     }
 
@@ -318,6 +332,55 @@ impl Policy {
 
     pub fn sandboxed(&self) -> bool {
         self.sandboxed
+    }
+
+    pub fn level(&self) -> TrustLevel {
+        self.level
+    }
+
+    /// Whether a line the parser can't read may run without asking: the sandbox has to hold it, so there must be
+    /// one, and at `relaxed` it must have no network (a project's own config can turn that on once trusted). Only
+    /// in auto mode, so going back to `ask` brings every question back.
+    fn runs_unreadable(&self) -> bool {
+        self.approval == ApprovalMode::Auto
+            && self.sandboxed
+            && match self.level {
+                TrustLevel::Standard => false,
+                TrustLevel::Relaxed => !self.network,
+                TrustLevel::Open => true,
+            }
+    }
+
+    /// Whether `web_fetch` may read any page without asking. A project that turned the network off for its
+    /// commands gets the question back, and so does an address on this machine or given as a number: `web_fetch`
+    /// lets those through because the user sees them in the question.
+    fn fetches_freely(&self, hosts: &[String]) -> bool {
+        self.approval == ApprovalMode::Auto
+            && self.level == TrustLevel::Open
+            && self.network
+            && !hosts.iter().any(|h| is_local_or_literal(h))
+    }
+
+    /// The `allow_outside` rule that lets `action` leave the sandbox without asking, if every command on the line
+    /// has one. Stricter than `allow`, because nothing contains what runs: the program must be spelled as in the
+    /// rule (`./gh` isn't `gh`), and the line can't be opaque, write files, set variables or match an `ask` rule.
+    fn outside_rule(&self, action: &Action) -> Option<&Vec<String>> {
+        if action.opaque.is_some() || action.sets_env || !action.writes.is_empty() {
+            return None;
+        }
+        let mut first = None;
+        for argv in &action.commands {
+            if first_meaning(&self.commands.ask, argv).is_some() {
+                return None;
+            }
+            let rule = self
+                .commands
+                .allow_outside
+                .iter()
+                .find(|rule| !rule.is_empty() && argv.starts_with(rule))?;
+            first.get_or_insert(rule);
+        }
+        first
     }
 
     /// What an "always allow" answer to `action` may cover for the rest of a session, or `None` if it should
@@ -354,6 +417,7 @@ impl Policy {
             return Some(tool.to_owned());
         }
         if action.opaque.is_some()
+            || action.escapes.is_some()
             || !action.writes.is_empty()
             || action.commands.is_empty()
             || action
@@ -448,16 +512,21 @@ impl Policy {
                     format!("allowed by policy.web.allow ({})", rules.join(", ")),
                 );
             }
+            if self.fetches_freely(&action.hosts) {
+                return Verdict::new(Allow, "this workspace's level is open");
+            }
         }
         if action.kind == ToolKind::Execute
             || !action.commands.is_empty()
             || action.opaque.is_some()
+            || action.escapes.is_some()
         {
             if action.commands.is_empty() {
                 return Verdict::new(Deny, "no command");
             }
-            // Asked to run outside the sandbox: deny rules still apply, nothing else can allow it. (Without a
-            // sandbox every command runs outside one anyway, and the rules below already account for that.)
+            // Asked to run outside the sandbox: deny rules still apply, and only the user's `allow_outside` can
+            // allow it. (Without a sandbox every command runs outside one anyway, and the rules below already
+            // account for that.)
             if let Some(why) = action.unsandboxed.as_deref().filter(|_| self.sandboxed) {
                 if !self.allow_unsandboxed {
                     return Verdict::new(
@@ -473,6 +542,12 @@ impl Policy {
                 {
                     return v;
                 }
+                if let Some(rule) = self.outside_rule(action) {
+                    return Verdict::new(
+                        Allow,
+                        format!("outside the sandbox, matches allow_outside rule {rule:?}"),
+                    );
+                }
                 return Verdict::new(
                     Ask,
                     format!(
@@ -481,20 +556,37 @@ impl Policy {
                     ),
                 );
             }
-            if let Some(why) = &action.opaque {
-                // Deny rules still apply to the parts that could be read.
-                if let Some(v) = action
-                    .commands
-                    .iter()
-                    .map(|argv| self.authorize_command(argv))
-                    .find(|v| v.decision == Deny)
-                {
-                    return v;
+            if action.opaque.is_some() || action.escapes.is_some() {
+                // Deny and ask rules still apply to the parts that could be read.
+                let mut asks = None;
+                for argv in &action.commands {
+                    let v = self.authorize_command(argv);
+                    match v.decision {
+                        Deny => return v,
+                        Ask => asks = asks.or(Some(v)),
+                        Allow => {}
+                    }
                 }
-                return Verdict::new(
-                    Ask,
-                    format!("the command can't be checked against the rules: {why}"),
-                );
+                // First, because no sandbox holds what these do.
+                if let Some(why) = &action.escapes {
+                    return Verdict::new(Ask, why.clone());
+                }
+                let why = action.opaque.as_deref().unwrap_or_default();
+                if !self.runs_unreadable() {
+                    return Verdict::new(
+                        Ask,
+                        format!("the command can't be checked against the rules: {why}"),
+                    );
+                }
+                return asks.unwrap_or_else(|| {
+                    Verdict::new(
+                        Allow,
+                        format!(
+                            "sandboxed, and this workspace's level is {} (not checked against the rules: {why})",
+                            self.level
+                        ),
+                    )
+                });
             }
             // Every simple command must pass; the strictest one decides.
             let mut verdicts = action
@@ -650,6 +742,16 @@ pub fn home_dir() -> Option<PathBuf> {
     Some(dunce::canonicalize(&home).unwrap_or(home))
 }
 
+fn is_local_or_literal(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+}
+
 /// The first of `rules` that covers `host`: the domain itself or a subdomain (`*.` or `.` in front changes
 /// nothing), or `*` for every host. Case and a trailing dot don't matter.
 fn host_rule<'a>(rules: &'a [String], host: &str) -> Option<&'a str> {
@@ -724,6 +826,7 @@ mod tests {
             allow: vec![argv("git status"), argv("cargo test")],
             ask: vec![argv("git commit")],
             deny: vec![argv("git push"), argv("curl")],
+            ..CommandRules::default()
         };
         Policy::new(&cfg, Some(Path::new("/home/u")))
             .expect("policy")
@@ -735,6 +838,8 @@ mod tests {
         let mut action = Action::new(ToolKind::Execute);
         action.commands = parsed.commands.into_iter().map(|c| c.argv).collect();
         action.opaque = parsed.opaque;
+        action.escapes = parsed.escapes;
+        action.sets_env = parsed.sets_env;
         action
     }
 
@@ -1133,5 +1238,135 @@ mod tests {
         let p = policy(ApprovalMode::Auto);
         let bad_read = Action::new(ToolKind::Read).writing(PathBuf::from("/work/a.rs"));
         assert_eq!(p.authorize(&bad_read).decision, Decision::Deny);
+    }
+
+    fn leveled(level: TrustLevel, network: bool) -> Policy {
+        let mut cfg = Config {
+            approval: ApprovalMode::Auto,
+            level,
+            ..Config::default()
+        };
+        cfg.sandbox.network = network;
+        cfg.policy.commands.deny = vec![argv("git push")];
+        cfg.policy.commands.ask = vec![argv("git commit")];
+        cfg.policy.commands.allow_outside = vec![argv("gh pr"), argv("docker compose")];
+        Policy::new(&cfg, Some(Path::new("/home/u")))
+            .expect("policy")
+            .with_sandbox(true)
+    }
+
+    #[test]
+    fn a_level_leaves_unreadable_lines_to_the_sandbox() {
+        let decide = |p: &Policy, s: &str| p.authorize(&line(s)).decision;
+        let unreadable = "python3 -c 'print(open(\"f\").read())' && echo $(date)";
+        let standard = leveled(TrustLevel::Standard, false);
+        let relaxed = leveled(TrustLevel::Relaxed, false);
+        let open = leveled(TrustLevel::Open, true);
+        assert_eq!(decide(&standard, unreadable), Decision::Ask);
+        assert_eq!(decide(&relaxed, unreadable), Decision::Allow);
+        assert_eq!(decide(&open, unreadable), Decision::Allow);
+
+        // Deny and ask rules still see the parts that can be read.
+        assert_eq!(decide(&open, "echo $(date); git push"), Decision::Deny);
+        assert_eq!(decide(&open, "echo $(date); git commit"), Decision::Ask);
+
+        // Without a sandbox, with a network `relaxed` doesn't come with, or in another mode, they ask.
+        let bare = relaxed.clone().with_sandbox(false);
+        assert_eq!(decide(&bare, unreadable), Decision::Ask);
+        let networked = leveled(TrustLevel::Relaxed, true);
+        assert_eq!(decide(&networked, unreadable), Decision::Ask);
+        for mode in [ApprovalMode::Ask, ApprovalMode::AutoEdit] {
+            let p = open.clone().with_approval(mode);
+            assert_eq!(decide(&p, unreadable), Decision::Ask, "{mode}");
+        }
+    }
+
+    #[test]
+    fn programs_that_act_outside_the_sandbox_ask_at_every_level() {
+        for level in TrustLevel::ALL {
+            let p = leveled(level, level == TrustLevel::Open);
+            for s in [
+                "docker run -v /:/host alpine",
+                "ssh host true",
+                "sudo make",
+                "echo $(docker ps)",
+                "sh -c 'docker ps'",
+                "env do\"\"cker ps",
+                "x=$(date) /usr/bin/ssh host",
+            ] {
+                let v = p.authorize(&line(s));
+                assert_eq!(v.decision, Decision::Ask, "{level}: {s}");
+                assert!(
+                    v.reason.contains("outside the sandbox"),
+                    "{s}: {}",
+                    v.reason
+                );
+            }
+            assert_eq!(p.approval_scope("shell", &line("docker ps")), None);
+        }
+    }
+
+    #[test]
+    fn web_fetch_runs_freely_only_at_open() {
+        let fetch = |p: &Policy| {
+            p.authorize(&Action::new(ToolKind::Network).fetching("example.com".into()))
+                .decision
+        };
+        assert_eq!(fetch(&leveled(TrustLevel::Relaxed, false)), Decision::Ask);
+        let open = leveled(TrustLevel::Open, true);
+        assert_eq!(fetch(&open), Decision::Allow);
+        assert_eq!(fetch(&leveled(TrustLevel::Open, false)), Decision::Ask);
+        assert_eq!(
+            fetch(&open.clone().with_approval(ApprovalMode::Ask)),
+            Decision::Ask
+        );
+        for local in ["localhost", "x.localhost.", "127.0.0.1", "::1", "10.0.0.1"] {
+            let fetch = Action::new(ToolKind::Network).fetching(local.into());
+            assert_eq!(open.authorize(&fetch).decision, Decision::Ask, "{local}");
+        }
+        // A remote MCP server's tool has no host to show, and starting a session is always the user's call.
+        for kind in [ToolKind::Network, ToolKind::Spawn] {
+            assert_eq!(open.authorize(&Action::new(kind)).decision, Decision::Ask);
+        }
+    }
+
+    #[test]
+    fn read_deny_holds_at_open() {
+        let open = leveled(TrustLevel::Open, true);
+        let read = Action::new(ToolKind::Execute)
+            .running(argv("cat /home/u/.ssh/id"))
+            .reading("/home/u/.ssh/id".into());
+        assert_eq!(open.authorize(&read).decision, Decision::Deny);
+    }
+
+    #[test]
+    fn allow_outside_covers_only_exactly_what_it_names() {
+        let p = leveled(TrustLevel::Standard, false);
+        let decide = |s: &str| p.authorize(&outside(s)).decision;
+        assert_eq!(decide("gh pr list"), Decision::Allow);
+        assert_eq!(decide("gh pr list && gh pr view 1"), Decision::Allow);
+        assert_eq!(decide("docker compose up -d"), Decision::Allow);
+        for s in [
+            "gh repo delete x",
+            "./gh pr list",
+            "/tmp/gh pr list",
+            "gh pr list && make",
+            "PAGER=./x gh pr view 1",
+            "gh pr view $(cat x)",
+            "docker run alpine",
+        ] {
+            assert_eq!(decide(s), Decision::Ask, "{s}");
+        }
+        let mut writes = outside("gh pr list");
+        writes.writes.push("/ws/out".into());
+        assert_eq!(p.authorize(&writes).decision, Decision::Ask);
+        // It says nothing about the same command inside the sandbox, and read-only mode still refuses.
+        let ask = p.clone().with_approval(ApprovalMode::Ask);
+        assert_eq!(ask.authorize(&line("gh pr list")).decision, Decision::Ask);
+        let read_only = p.clone().with_approval(ApprovalMode::ReadOnly);
+        assert_eq!(
+            read_only.authorize(&outside("gh pr list")).decision,
+            Decision::Deny
+        );
     }
 }

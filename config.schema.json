@@ -179,6 +179,13 @@
       "items": {
         "$ref": "#/$defs/HookConfig"
       }
+    },
+    "workspaces": {
+      "description": "Settings for single workspaces, keyed by the folder's full path (`~/` is the home directory). Only your own\nconfig can set these: a project's are ignored, trusted or not.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/WorkspaceConfig"
+      }
     }
   },
   "additionalProperties": false,
@@ -666,6 +673,16 @@
             }
           },
           "default": []
+        },
+        "allow_outside": {
+          "description": "Leave the sandbox without asking when the model asks to, for example `[\"gh\", \"pr\"]`. What runs has your\nfull permissions, so never list what runs code from the project: `[\"cargo\", \"test\"]` runs build scripts and\n`[\"git\", \"commit\"]` hooks the agent may have written. The program must be written exactly as here. Only\nyour own config can set this.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       },
       "additionalProperties": false
@@ -1017,6 +1034,90 @@
           "const": "prompt_end"
         }
       ]
+    },
+    "WorkspaceConfig": {
+      "description": "Your settings for one workspace, applied over the rest of your config.",
+      "type": "object",
+      "properties": {
+        "level": {
+          "description": "How much the agent may do here without asking.",
+          "$ref": "#/$defs/TrustLevel",
+          "default": "standard"
+        },
+        "default_model": {
+          "description": "The model to start with here.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox": {
+          "$ref": "#/$defs/WorkspaceSandbox",
+          "default": {
+            "writable_roots": []
+          }
+        },
+        "policy": {
+          "$ref": "#/$defs/WorkspacePolicy",
+          "default": {
+            "commands": {
+              "allow": [],
+              "ask": [],
+              "deny": []
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "TrustLevel": {
+      "description": "How far you trust the agent in a workspace. A level takes away questions, and walls only where it says so.\nDenied paths, `deny` and `ask` rules, limits, redaction, checkpoints and the audit log stay at every level.",
+      "oneOf": [
+        {
+          "description": "Your usual settings.",
+          "type": "string",
+          "const": "standard"
+        },
+        {
+          "description": "Starts in `auto` mode, and command lines smith can't check run in the sandbox without asking. Commands\nhave no network.",
+          "type": "string",
+          "const": "relaxed"
+        },
+        {
+          "description": "`relaxed`, and commands have the network and web pages are fetched without asking: commands and web pages\ncan send anything the agent reads to the internet.",
+          "type": "string",
+          "const": "open"
+        }
+      ]
+    },
+    "WorkspaceSandbox": {
+      "type": "object",
+      "properties": {
+        "writable_roots": {
+          "description": "Writable directories for commands here, added to `sandbox.writable_roots`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "WorkspacePolicy": {
+      "type": "object",
+      "properties": {
+        "commands": {
+          "description": "Command rules here, added to `policy.commands`.",
+          "$ref": "#/$defs/CommandRules",
+          "default": {
+            "allow": [],
+            "ask": [],
+            "deny": []
+          }
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

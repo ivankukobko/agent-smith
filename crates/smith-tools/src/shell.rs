@@ -359,7 +359,7 @@ impl Tool for Shell {
                 None => Vec::new(),
             };
             if unsandboxed {
-                notes.push("ran outside the sandbox, as the user approved".into());
+                notes.push("ran outside the sandbox, as the user allowed".into());
             } else if escalation
                 && let Ok(out) | Err(ToolError::Failed(out)) = &result
                 && !out.trim_end().ends_with("[exit code 0]")
@@ -423,6 +423,8 @@ pub fn command_action(command: &str, start: &Path, home: Option<&Path>) -> Actio
     let parsed = parse_command_line_with(command, home, ShellSyntax::native());
     let mut action = Action::new(ToolKind::Execute);
     action.opaque = parsed.opaque;
+    action.escapes = parsed.escapes;
+    action.sets_env = parsed.sets_env;
     for p in &parsed.writes {
         action.writes.extend(forms(&start.join(p)));
     }

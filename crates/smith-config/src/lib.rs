@@ -18,15 +18,16 @@ pub use known::{KnownModel, LongContextPrice, known_model};
 pub use load::{
     CONFIG_FILE, CliOverrides, ENV_APPROVAL, ENV_CONFIG_DIR, ENV_MODEL, ENV_STATE_DIR, Layer,
     LayerKind, LoadOptions, LoadedConfig, PROJECT_DIR, ProjectInfo, default_state_dir,
-    default_system_file, default_user_dir, find_project, load, read_project_file,
-    validate_user_layer,
+    default_system_file, default_user_dir, find_project, find_workspace_root, load,
+    read_project_file, too_broad, validate_user_layer, workspace_key_path,
 };
 pub use model::{
     ApprovalMode, AutoCompact, CONFIG_VERSION, CommandRules, CompactionConfig, Config, Effort,
     HarnessConfig, HookConfig, HookEvent, Limits, McpConfig, McpOAuthConfig, McpServerConfig,
     ModelHarness, ModelInfo, NotificationsConfig, NotifyMethod, NotifyWhen, PathRules,
     PolicyConfig, ProviderConfig, ProviderKind, SandboxConfig, SandboxLimits, SandboxMode,
-    SessionsConfig, StepMode, ToolLoading, WebRules, WireApi, mcp_url_allowed,
+    SessionsConfig, StepMode, ToolLoading, TrustLevel, WebRules, WireApi, WorkspaceConfig,
+    WorkspacePolicy, WorkspaceSandbox, mcp_url_allowed,
 };
 pub use secret::{Secret, SecretError, SecretRef, expand_secrets};
 pub use smith_util::sha256_hex;

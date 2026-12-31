@@ -2,7 +2,7 @@
 
 [← Architecture](../ARCHITECTURE.md)
 
-Status: phase 0 done, the rest proposed. Code checked at `31e01f9`, provider pages read on 2026-12-31.
+Status: phases 0 and 1 done, the rest proposed. Code checked at `31e01f9`, provider pages read on 2026-12-31.
 
 Out of scope for now: a VS Code extension, a Homebrew tap, signed and notarized binaries, Windows sandboxing.
 
@@ -57,6 +57,10 @@ originals another smith could remove. `known.rs` also has `claude-opus-5-6` and 
 cost is tracked and `max_cost_usd` stops them.
 
 ## Phase 1: trust levels
+
+*(done)* As described below, except: Unix sockets are closed to commands altogether, not only the known container
+ones, on both systems (MCP servers with the network keep them); editors show the level but can't set it; `allow_outside`
+also refuses lines that set variables or name the program by a path.
 
 **Principle: a level removes questions first, and walls only when you name the wall.**
 

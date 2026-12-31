@@ -956,3 +956,29 @@ fn events_build_the_transcript() {
         }
     );
 }
+
+#[test]
+fn trust_picks_a_level_for_the_workspace() {
+    use smith_config::TrustLevel;
+    let mut app = App::default();
+    typed(&mut app, "/trust");
+    app.handle_key(key(KeyCode::Enter));
+    let picker = app.picker.as_ref().expect("picker");
+    assert_eq!(picker.choices[picker.selected].label, "standard");
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Action::SetLevel(TrustLevel::Relaxed)
+    );
+    typed(&mut app, "/trust open");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Action::SetLevel(TrustLevel::Open)
+    );
+    typed(&mut app, "/trust everything");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+    // Not while a prompt runs: its calls were promised the level it started with.
+    app.busy = true;
+    typed(&mut app, "/trust open");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+}

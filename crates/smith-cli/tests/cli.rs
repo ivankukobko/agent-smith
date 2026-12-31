@@ -136,3 +136,66 @@ fn doctor_reports_problems_and_exits_by_them() {
     );
     assert!(out.contains("2 problems"), "{out}");
 }
+
+#[test]
+fn trust_sets_shows_and_takes_back_a_level() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("repo");
+    let user = tmp.path().join("user");
+    fs::create_dir_all(work.join(".git")).expect("mkdir");
+    fs::create_dir_all(&user).expect("mkdir");
+    let config = user.join("config.toml");
+    fs::write(&config, "# mine\napproval = \"ask\"\n").expect("write");
+
+    let show = || stdout(&smith(&work, &user, &["trust", "--show"]));
+    assert!(show().contains("level:           standard"), "{}", show());
+
+    // No project config is needed, and none becomes trusted.
+    let o = smith(&work, &user, &["trust", "--level", "open"]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(stdout(&o).contains("to the internet"), "{o:?}");
+    let s = show();
+    for line in [
+        "approval mode:   auto",
+        "command network: on",
+        "project config:  none",
+    ] {
+        assert!(s.lines().any(|l| l == line), "{line}: {s}");
+    }
+    assert!(!user.join("trust.toml").exists());
+
+    assert!(
+        smith(&work, &user, &["trust", "--level", "standard"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(&config).expect("read"),
+        "# mine\napproval = \"ask\"\n"
+    );
+    assert!(
+        !smith(&work, &user, &["trust", "--level", "yolo"])
+            .status
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_home_directory_cannot_get_a_level() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let user = home.join("config");
+    fs::create_dir_all(&user).expect("mkdir");
+    let o = Command::new(env!("CARGO_BIN_EXE_smith"))
+        .args(["trust", "--level", "relaxed"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("AGENT_SMITH_CONFIG_DIR", &user)
+        .output()
+        .expect("run smith");
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("your home directory"), "{err}");
+    assert!(!user.join("config.toml").exists());
+}

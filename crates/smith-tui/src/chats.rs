@@ -354,6 +354,7 @@ pub(crate) fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::Sessions => chat.send(Job::Sessions),
         app::Action::RewindPoints => chat.send(Job::RewindPoints),
         app::Action::SetEffort(effort) => chat.send(Job::SetEffort(effort)),
+        app::Action::SetLevel(level) => chat.send(Job::SetLevel(level)),
         app::Action::Rewind {
             index,
             conversation,
@@ -440,6 +441,11 @@ pub(crate) fn on_report(
             app.toast(ToastKind::Info, format!("{mode} mode: {}", mode.describe()));
         }
         Report::ModeKept(mode) => app.status.mode = mode,
+        Report::Level(level, mode, told) => {
+            app.status.level = level;
+            app.status.mode = mode;
+            app.entries.push(Entry::Notice(told));
+        }
         Report::Show(title, diff, text) => app.show(&title, diff, &text),
         Report::Sessions(list) => app.open_sessions(list, smith_core::unix_now()),
         Report::RewindPoints(points) => app.open_rewind(points),

@@ -204,6 +204,9 @@ impl App {
                                 .get(n - 1)
                                 .map_or(Action::None, |e| Action::SetEffort(Some(*e))),
                         },
+                        PickerKind::Level => smith_config::TrustLevel::ALL
+                            .get(index)
+                            .map_or(Action::None, |l| Action::SetLevel(*l)),
                         PickerKind::RewindTo => {
                             self.choose_rewind(index);
                             Action::None

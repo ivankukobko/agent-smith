@@ -31,6 +31,7 @@ pub(crate) enum Job {
         save: bool,
     },
     SetEffort(Option<smith_config::Effort>),
+    SetLevel(smith_config::TrustLevel),
     Worktree(WorktreeCommand),
     SetMode {
         mode: Mode,
@@ -112,6 +113,8 @@ pub(crate) enum Report {
     Mode(Mode),
     /// Still in this mode: the switch failed.
     ModeKept(Mode),
+    /// The workspace now has this level, and the chat is in this mode; what to tell the user.
+    Level(smith_config::TrustLevel, Mode, String),
     /// Text for the viewer: title, whether it's a diff, the text.
     Show(String, bool, String),
     Sessions(Vec<SessionInfo>),
@@ -266,6 +269,16 @@ pub(crate) async fn worker(
             }
             Job::SetMode { mode, previous } => {
                 handle_set_mode(&mut session, &models, mode, previous, &out);
+            }
+            Job::SetLevel(level) => {
+                let result = match &models {
+                    None => Err("setting a level isn't available here".to_owned()),
+                    Some(host) => blocking(|| host.set_level(level, &mut session)),
+                };
+                let _ = out.send(match result {
+                    Ok((mode, told)) => Report::Level(level, mode, told),
+                    Err(e) => Report::Failed(format!("can't set the level: {e}")),
+                });
             }
             Job::SetEffort(effort) => {
                 session.set_effort(effort);

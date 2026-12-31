@@ -47,6 +47,9 @@ pub enum AuditEvent {
         /// For `ask`: whether the user approved.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approved: Option<bool>,
+        /// The workspace's level, when it isn't `standard`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
     },
     /// How a call that ran ended.
     Result {
@@ -106,11 +109,13 @@ impl AuditLog {
                 decision,
                 reason,
                 approved,
+                level,
             } => AuditEvent::Decision {
                 input: redact(input),
                 decision,
                 reason,
                 approved,
+                level,
             },
             other => other,
         };
@@ -250,6 +255,7 @@ mod tests {
                 decision: "ask".into(),
                 reason: "auto-edit".into(),
                 approved: Some(true),
+                level: None,
             },
         )
         .expect("record");

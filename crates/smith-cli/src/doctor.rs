@@ -92,7 +92,7 @@ pub(crate) fn doctor(out: &mut impl Write, opts: &LoadOptions, offline: bool) ->
     let mut report = Report::default();
 
     let config_section = report.section("Config");
-    let loaded = match smith_config::load(opts) {
+    let loaded = match crate::setup::load_config(opts) {
         Ok(loaded) => loaded,
         Err(e) => {
             config_section.push((Level::Fail, format!("the config doesn't load: {e:#}")));
@@ -125,7 +125,11 @@ pub(crate) fn doctor(out: &mut impl Write, opts: &LoadOptions, offline: bool) ->
             ),
         ));
     }
+    if let Some(notice) = crate::trust::user_only_notice(&loaded) {
+        config_section.push((Level::Warn, notice));
+    }
     let config = &loaded.config;
+    check_levels(config_section, config, opts.home.as_deref());
 
     let runtime = tokio::runtime::Runtime::new()?;
     let model_section = report.section("Model");
@@ -549,6 +553,28 @@ fn check_updates(findings: &mut Vec<(Level, String)>, offline: bool) {
             Level::Info,
             format!("{why}, so smith update checks only the signature, not the GitHub build attestation"),
         )),
+    }
+}
+
+/// The workspaces with a level, so one given long ago isn't forgotten.
+fn check_levels(findings: &mut Vec<(Level, String)>, config: &Config, home: Option<&Path>) {
+    for (key, entry) in &config.workspaces {
+        if entry.level == smith_config::TrustLevel::Standard {
+            continue;
+        }
+        let gone = smith_config::workspace_key_path(key, home).is_none();
+        let (level, note) = if gone {
+            (
+                Level::Warn,
+                "; that folder isn't there now, and whatever is put there next gets this level",
+            )
+        } else {
+            (Level::Info, "")
+        };
+        findings.push((
+            level,
+            format!("{key} is {}: {}{note}", entry.level, entry.level.describe()),
+        ));
     }
 }
 

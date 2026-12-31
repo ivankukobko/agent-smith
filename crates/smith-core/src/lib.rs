@@ -3,7 +3,7 @@
 //! The core never touches a terminal; frontends observe it through [`AgentEvent`]s and cancel it through a
 //! [`CancellationToken`].
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub use smith_tools::{Activity, FileChange, Todo, TodoStatus, todo_progress};
 pub use tokio_util::sync::CancellationToken;
@@ -279,17 +279,7 @@ impl Approver for DenyApprovals {
     }
 }
 
-/// The directory the agent works in: the nearest ancestor of `cwd` with `.agent-smith/config.toml`, else the
-/// nearest with `.git`, else `cwd` itself.
-pub fn find_workspace_root(cwd: &Path) -> PathBuf {
-    let cwd = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-    if let Some((root, _)) = smith_config::find_project(&cwd) {
-        return root;
-    }
-    cwd.ancestors()
-        .find(|d| d.join(".git").exists())
-        .map_or_else(|| cwd.clone(), Path::to_path_buf)
-}
+pub use smith_config::find_workspace_root;
 
 #[cfg(test)]
 mod speed_tests {

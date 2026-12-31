@@ -5,6 +5,7 @@
 - [Layers](#layers)
 - [Where to start](#where-to-start)
 - [Secrets](#secrets)
+- [Settings for one workspace](#settings-for-one-workspace)
 - [Project config is untrusted](#project-config-is-untrusted)
 - [Limits](#limits)
 - [Commands](#commands)
@@ -21,6 +22,7 @@ TOML, layered from lowest to highest precedence:
 | defaults | built in                                                                 |
 | system   | `/etc/agent-smith/config.toml` · `%ProgramData%\agent-smith\config.toml` |
 | user     | `$XDG_CONFIG_HOME/agent-smith/config.toml` (default `~/.config/…`) · `%APPDATA%\agent-smith\config.toml` |
+| workspace | this folder's entry in `[workspaces]` in the user config, see [below](#settings-for-one-workspace) |
 | project  | `.agent-smith/config.toml` in the workspace or a parent directory        |
 | env      | `AGENT_SMITH_MODEL`, `AGENT_SMITH_APPROVAL`                              |
 | flags    | `--model`, `--approval`                                                  |
@@ -53,6 +55,27 @@ On Linux, `secret-tool store --label=x service agent-smith username anthropic` w
 
 Sandboxed commands can't reach the keyring: the sandbox blocks the Keychain's services on macOS and D-Bus
 sockets on Linux.
+
+## Settings for one workspace
+
+`[workspaces."<folder>"]` in your user config applies over the rest of it, in that folder only:
+
+```toml
+[workspaces."~/projects/app"]
+level = "relaxed"                                    # standard | relaxed | open
+default_model = "anthropic/claude-opus-5-6"
+sandbox.writable_roots = ["~/go/pkg/mod"]            # added to your own
+policy.commands.allow = [["cargo", "test"]]          # added to your own
+policy.commands.allow_outside = [["gh", "pr"]]       # may leave the sandbox without asking
+```
+
+`smith trust --level …` and `/trust` write `level` for you. What the levels do, and what never to put in
+`allow_outside`: [safety](safety.md#trust-levels).
+
+- The folder is a full path, or starts with `~/`. It must be the workspace itself: the folder with
+  `.agent-smith/` or `.git`. There are no patterns, and your home directory and folders above it are refused.
+- A project's config can't have `workspaces` or `allow_outside`, trusted or not. Why:
+  [ADR 0007](adr/0007-workspace-levels-belong-to-the-user.md).
 
 ## Project config is untrusted
 
@@ -96,4 +119,6 @@ smith config schema          # JSON Schema for config.toml
 smith config paths           # where each layer is read from
 smith trust                  # trust the current workspace's .agent-smith/config.toml
 smith trust --revoke
+smith trust --level relaxed  # how much the agent may do here without asking: standard | relaxed | open
+smith trust --show           # this workspace's level and what it means
 ```

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
 use crate::ConfigError;
-use crate::model::{ApprovalMode, CONFIG_VERSION, Config};
+use crate::model::{ApprovalMode, CONFIG_VERSION, Config, TrustLevel, WorkspaceConfig};
 use crate::trust::{TRUST_FILE, TrustStore};
 
 /// Per-workspace directory name.
@@ -39,6 +39,11 @@ pub struct LoadOptions {
     pub system_file: Option<PathBuf>,
     /// User config directory (holds `config.toml` and `trust.toml`).
     pub user_dir: Option<PathBuf>,
+    /// For `~/` in the keys of `[workspaces]`; it and the folders above it can't have an entry.
+    pub home: Option<PathBuf>,
+    /// The folder whose `[workspaces]` entry applies, when it isn't the workspace itself: a worktree chat takes
+    /// that of its main checkout.
+    pub entry_from: Option<PathBuf>,
     /// Values of `AGENT_SMITH_*` variables.
     pub env: BTreeMap<String, String>,
     pub cli: CliOverrides,
@@ -56,6 +61,8 @@ impl LoadOptions {
             cwd,
             system_file: default_system_file(get),
             user_dir: default_user_dir(get),
+            home: get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from),
+            entry_from: None,
             env,
             cli,
         }
@@ -108,6 +115,8 @@ pub enum LayerKind {
     Defaults,
     System,
     User,
+    /// This workspace's entry in `[workspaces]`.
+    Workspace,
     Project,
     Env,
     Flags,
@@ -119,6 +128,7 @@ impl LayerKind {
             LayerKind::Defaults => "defaults",
             LayerKind::System => "system",
             LayerKind::User => "user",
+            LayerKind::Workspace => "workspace",
             LayerKind::Project => "project",
             LayerKind::Env => "env",
             LayerKind::Flags => "flags",
@@ -150,6 +160,8 @@ pub struct LoadedConfig {
     pub project: Option<ProjectInfo>,
     /// Keys an untrusted project file tried to set and that were ignored.
     pub ignored_project_keys: Vec<String>,
+    /// Keys the project file set that only the user's config can, trusted or not.
+    pub user_only_keys: Vec<String>,
     pub user_dir: Option<PathBuf>,
 }
 
@@ -166,6 +178,136 @@ pub fn find_project(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
         let file = dir.join(PROJECT_DIR).join(CONFIG_FILE);
         file.is_file().then(|| (dir.to_owned(), file))
     })
+}
+
+/// The workspace `cwd` is in: the nearest folder with `.agent-smith/config.toml`, else the nearest with `.git`, else
+/// `cwd` itself.
+pub fn find_workspace_root(cwd: &Path) -> PathBuf {
+    let cwd = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    if let Some((root, _)) = find_project(&cwd) {
+        return root;
+    }
+    cwd.ancestors()
+        .find(|d| d.join(".git").exists())
+        .map_or_else(|| cwd.clone(), Path::to_path_buf)
+}
+
+/// Why `root` (canonical) is too broad for an entry in `[workspaces]`, if it is: everything below it would get the
+/// level, a fresh clone of anything included.
+pub fn too_broad(root: &Path, home: Option<&Path>) -> Option<&'static str> {
+    let home = home.map(|h| dunce::canonicalize(h).unwrap_or_else(|_| h.to_owned()));
+    if root.parent().is_none() {
+        Some("a filesystem root")
+    } else if home.as_deref() == Some(root) {
+        Some("your home directory")
+    } else if home.is_some_and(|h| h.starts_with(root)) {
+        Some("a folder above your home directory")
+    } else {
+        None
+    }
+}
+
+/// The folder a key of `[workspaces]` names, symlinks resolved. `None` if there is no such folder (now).
+pub fn workspace_key_path(key: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let path = match (key.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.to_owned(),
+        (Some(rest), Some(home)) if rest.starts_with(['/', '\\']) => home.join(&rest[1..]),
+        (Some(_), _) => return None,
+        (None, _) => PathBuf::from(key),
+    };
+    dunce::canonicalize(path.is_absolute().then_some(path)?).ok()
+}
+
+/// The entry for the workspace at `root`, by its exact path: a level never reaches folders below or beside the one
+/// it was given to.
+fn workspace_entry<'a>(
+    config: &'a Config,
+    root: &Path,
+    home: Option<&Path>,
+) -> Result<Option<(&'a String, &'a WorkspaceConfig)>, Vec<String>> {
+    let mut problems = Vec::new();
+    let mut found: Option<(&String, &WorkspaceConfig)> = None;
+    for (key, entry) in &config.workspaces {
+        if !key.starts_with('~') && !Path::new(key).is_absolute() {
+            problems.push(format!(
+                "workspaces.{key:?} must be a full path, or start with ~/"
+            ));
+        }
+        let Some(path) = workspace_key_path(key, home) else {
+            continue;
+        };
+        if let Some(what) = too_broad(&path, home) {
+            problems.push(format!(
+                "workspaces.{key:?} is {what}: give single project folders an entry instead"
+            ));
+        }
+        if path == root {
+            if let Some((other, _)) = found {
+                problems.push(format!(
+                    "workspaces.{key:?} and workspaces.{other:?} are the same folder"
+                ));
+            }
+            found = Some((key, entry));
+        }
+    }
+    if problems.is_empty() {
+        Ok(found)
+    } else {
+        Err(problems)
+    }
+}
+
+/// What `entry` sets, as a layer over `base`.
+fn workspace_layer(entry: &WorkspaceConfig, base: &Table) -> Result<Table, toml::ser::Error> {
+    let mut layer = Table::new();
+    if let Some(model) = &entry.default_model {
+        layer.insert("default_model".into(), Value::String(model.clone()));
+    }
+    let mut sandbox = Table::new();
+    let network = match entry.level {
+        TrustLevel::Standard => None,
+        TrustLevel::Relaxed => Some(false),
+        TrustLevel::Open => Some(true),
+    };
+    if let Some(network) = network {
+        layer.insert("approval".into(), Value::try_from(ApprovalMode::Auto)?);
+        sandbox.insert("network".into(), Value::Boolean(network));
+    }
+    if !entry.sandbox.writable_roots.is_empty() {
+        let mut roots = base
+            .get("sandbox")
+            .and_then(|s| s.get("writable_roots"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for root in &entry.sandbox.writable_roots {
+            roots.push(Value::try_from(root)?);
+        }
+        sandbox.insert("writable_roots".into(), Value::Array(roots));
+    }
+    layer.insert("sandbox".into(), Value::Table(sandbox));
+    layer.insert(
+        "policy".into(),
+        Value::Table(Table::try_from(&entry.policy)?),
+    );
+    Ok(layer)
+}
+
+/// Takes out of a project's config what only the user may set, trusted or not: which workspaces are trusted how
+/// far, and what may leave the sandbox. Returns the dotted keys.
+fn take_user_only(project: &mut Table) -> Vec<String> {
+    let mut taken = Vec::new();
+    if project.remove("workspaces").is_some() {
+        taken.push("workspaces".to_owned());
+    }
+    let commands = project
+        .get_mut("policy")
+        .and_then(|p| p.get_mut("commands"))
+        .and_then(Value::as_table_mut);
+    if commands.is_some_and(|c| c.remove("allow_outside").is_some()) {
+        taken.push("policy.commands.allow_outside".to_owned());
+    }
+    taken
 }
 
 struct FileLayer {
@@ -519,7 +661,7 @@ fn apply_untrusted_policy(
     }
 }
 
-/// Builds the effective config: defaults → system → user → project → env → flags.
+/// Builds the effective config: defaults → system → user → this workspace's entry → project → env → flags.
 pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
     let internal = |e: toml::ser::Error| ConfigError::Invalid {
         path: None,
@@ -548,6 +690,34 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
         }
     }
 
+    let mut level = TrustLevel::default();
+    let entries: Config =
+        Value::Table(merged.clone())
+            .try_into()
+            .map_err(|e: toml::de::Error| ConfigError::Invalid {
+                path: None,
+                problems: vec![e.to_string()],
+            })?;
+    if !entries.workspaces.is_empty() {
+        let root = find_workspace_root(opts.entry_from.as_deref().unwrap_or(&opts.cwd));
+        let found = workspace_entry(&entries, &root, opts.home.as_deref()).map_err(|problems| {
+            ConfigError::Invalid {
+                path: user_file.clone(),
+                problems,
+            }
+        })?;
+        if let Some((key, entry)) = found {
+            let layer = workspace_layer(entry, &merged).map_err(internal)?;
+            merge(&mut merged, layer, false, true);
+            level = entry.level;
+            layers.push(Layer {
+                kind: LayerKind::Workspace,
+                source: Some(PathBuf::from(key)),
+                note: Some(format!("level {level}")),
+            });
+        }
+    }
+
     // Whether the system and user layers let the model ask to run commands outside the sandbox: a project,
     // trusted or not, can only turn that off.
     let user_sandbox_flag = |key: &str, default: bool| {
@@ -563,9 +733,11 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
     let user_allows_localhost = user_sandbox_flag("allow_localhost", false);
     let mut project_info = None;
     let mut untrusted = None;
+    let mut user_only_keys = Vec::new();
     if let Some((root, file)) = find_project(&opts.cwd)
-        && let Some(layer) = parse_layer(&file, read_project_file(&root))?
+        && let Some(mut layer) = parse_layer(&file, read_project_file(&root))?
     {
+        user_only_keys = take_user_only(&mut layer.table);
         let sha256 = smith_util::sha256_hex(layer.text.as_bytes());
         let trusted = match &opts.user_dir {
             Some(dir) => TrustStore::load(&dir.join(TRUST_FILE))?.is_trusted(&root, &sha256),
@@ -604,6 +776,7 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
             problems: vec![e.to_string()],
         })?;
 
+    config.level = level;
     let ignored_project_keys = match &untrusted {
         Some((raw, typed)) => apply_untrusted(&mut config, raw, typed),
         None => Vec::new(),
@@ -657,6 +830,7 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
         layers,
         project: project_info,
         ignored_project_keys,
+        user_only_keys,
         user_dir: opts.user_dir.clone(),
     })
 }
@@ -1034,6 +1208,8 @@ mod tests {
             cwd: repo,
             system_file: None,
             user_dir: None,
+            home: None,
+            entry_from: None,
             env: BTreeMap::new(),
             cli: CliOverrides::default(),
         })
