@@ -181,6 +181,8 @@ pub struct Session {
     goal_list: Option<Vec<smith_tools::Todo>>,
     /// Last reported context token count (kept intact while a subagent reports its own usage).
     last_context_tokens: u64,
+    /// `view` came with a saved conversation and nothing was sent since.
+    view_restored: bool,
     /// Model, system prompt and tools of the last request: thinking blocks are valid only while these stay the
     /// same (and earlier messages unchanged), so they are dropped when any of them changes.
     thinking_prefix: Option<u64>,
@@ -258,6 +260,7 @@ impl SessionTemplate {
             end_round_on: None,
             goal_list: None,
             last_context_tokens: 0,
+            view_restored: false,
             thinking_prefix: None,
         })
     }
@@ -309,6 +312,7 @@ impl Session {
             end_round_on: None,
             goal_list: None,
             last_context_tokens: 0,
+            view_restored: false,
             thinking_prefix: None,
         }
     }
@@ -562,7 +566,8 @@ impl Session {
         }
         // What this session sent was fitted to the old window. (A view restored with the conversation stays: nothing
         // was sent yet, and the server may still hold what it computed for it.)
-        if self.last_context_tokens > 0 {
+        // Not every server reports how many tokens it was sent, so the count alone doesn't say.
+        if self.last_context_tokens > 0 || !self.view_restored {
             self.view = None;
         }
         self.config.context_window = Some(window);
@@ -999,6 +1004,7 @@ impl Session {
             }
             self.add_usage(turn.step_usage);
             self.last_context_tokens = turn.step_usage.input_tokens;
+            self.view_restored = false;
             on_event(AgentEvent::Usage {
                 usage: self.usage,
                 cost_usd: self.cost_usd(),
@@ -1328,8 +1334,6 @@ impl Session {
         None
     }
 
-    /// Makes sure the next request fits the context window, trimming old history if needed. Returns the
-    /// request's estimated size in bytes, or the stop reason when it cannot fit.
     /// Removes every reasoning block from the conversation, which providers always accept, unlike blocks whose
     /// conversation or model changed.
     fn strip_thinking(&mut self) {
@@ -1366,7 +1370,7 @@ enum TurnControl {
     Stop(StopReason),
 }
 
-/// Keeps the head and tail of an oversized tool output, marking what was cut.
+/// Removes the reasoning blocks from `messages`, and the messages that held nothing else.
 pub(super) fn strip_thinking(messages: &mut Vec<Message>) {
     for message in messages.iter_mut() {
         message.content.retain(|b| !b.is_thinking());

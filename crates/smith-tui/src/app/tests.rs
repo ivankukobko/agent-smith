@@ -460,6 +460,19 @@ fn custom_commands_complete_run_and_never_shadow_built_ins() {
     assert_eq!(app.queued.front().map(String::as_str), Some("/standup"));
 }
 
+/// Any whitespace ends a command's name, as in `smith exec` and in editors.
+#[test]
+fn a_command_name_ends_at_a_line_break_or_tab() {
+    for line in ["/goal\nfix it", "/goal\tfix it", "/goal fix it"] {
+        let mut app = App::default();
+        app.status.mode = Mode::Approval(smith_config::ApprovalMode::AutoEdit);
+        let Action::Goal(goal) = app.slash_command(line) else {
+            panic!("{line:?} is a goal: {:#?}", app.entries)
+        };
+        assert_eq!(goal.text, "fix it");
+    }
+}
+
 #[test]
 fn goal_starts_reports_and_stops() {
     let mut app = App::default();

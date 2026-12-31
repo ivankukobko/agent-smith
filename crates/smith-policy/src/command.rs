@@ -524,15 +524,17 @@ fn inline_code(program: &str, argv: &[Word]) -> Option<String> {
         .map_or(&[][..], |(_, options)| *options);
     // Options, with their values, come before the script; `python x.py -c` passes `-c` to the script.
     let mut before_script = Vec::new();
-    let mut rest = args();
+    let mut rest = args().peekable();
     while let Some(a) = rest.next().filter(|a| a.starts_with('-')) {
         before_script.push(a);
-        // In a cluster (`-BW ignore`) the last letter is the one that takes the next argument.
+        // In a cluster (`-BW ignore`) the last letter is the one that takes the next argument. An attached value
+        // can end in the same letter (`-r./bar -e …`), so what looks like an option is never skipped as a value:
+        // it is checked as one, and at worst smith asks about a line it could have read.
         if takes_value
             .iter()
             .any(|o| a == *o || (o.len() == 2 && !a.starts_with("--") && a.ends_with(&o[1..])))
         {
-            rest.next();
+            rest.next_if(|value| !value.starts_with('-'));
         }
     }
     let inline = before_script.into_iter().any(|a| {
@@ -1203,6 +1205,10 @@ mod tests {
             "python3 -W ignore -c 'print(1)'",
             "python3 -BW ignore -c 'print(1)'",
             "node -r ./setup.js -e 'process.exit()'",
+            // A value attached to its option, ending in the option's own letter.
+            "python3 -Xa=X -c 'print(1)'",
+            "node -r./bar -e 'process.exit()'",
+            "ruby -I/tmp/I -e 'system(\"id\")'",
             "ruby -r json -e 'p 1'",
             "php -d x=1 -r 'echo 1;'",
             "deno eval 'Deno.exit()'",

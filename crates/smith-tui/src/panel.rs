@@ -224,10 +224,12 @@ fn probe_stdout(program: &str, args: &[&str]) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let pipe = child.stdout.take()?;
+    let mut pipe = child.stdout.take()?;
     let reader = std::thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
-        let _ = pipe.take(512 * 1024).read_to_end(&mut buf);
+        let _ = (&mut pipe).take(512 * 1024).read_to_end(&mut buf);
+        // The rest is read and dropped: closing the pipe early would make the probe fail.
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
         buf
     });
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -928,6 +930,14 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, panel: &mut Panel, drawer:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe that prints more than is kept still succeeds: it must not find its pipe closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_with_long_output_is_read_to_the_end() {
+        let out = probe_stdout("head", &["-c", "2000000", "/dev/zero"]).expect("exit code 0");
+        assert_eq!(out.len(), 512 * 1024);
+    }
 
     #[test]
     fn reads_gpu_statistics() {

@@ -106,6 +106,7 @@ impl FileCache {
         create_private_dir(&self.dir)?;
         let mut current = HashMap::with_capacity(files.len());
         let mut stored = false;
+        let mut blobs = self.blobs();
         for rel in files {
             let Ok(meta) = fs::symlink_metadata(root.join(rel)) else {
                 continue;
@@ -115,7 +116,7 @@ impl FileCache {
             }
             let stamp = Stamp::of(&meta);
             let cached = match self.files.get(rel) {
-                Some(c) if c.stamp == stamp => c.clone(),
+                Some(c) if c.stamp == stamp && self.kept(c, &mut blobs) => c.clone(),
                 _ => {
                     stored = true;
                     Cached {
@@ -133,6 +134,35 @@ impl FileCache {
         Ok(Some(Before {
             files: self.files.clone(),
         }))
+    }
+
+    /// The names in the cache directory: `<hash>`, or `<hash>.dead` for a blob waiting to be removed.
+    fn blobs(&self) -> HashSet<String> {
+        fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
+    }
+
+    /// Whether the content of an unchanged file is still in the cache. Another smith on the same workspace doesn't
+    /// know which blobs this one refers to: it may have marked the blob dead (it is taken back) or, later, have
+    /// removed it (the file has to be stored again).
+    fn kept(&self, cached: &Cached, blobs: &mut HashSet<String>) -> bool {
+        let Some(hash) = &cached.hash else {
+            return true;
+        };
+        if blobs.contains(hash) {
+            return true;
+        }
+        let blob = self.dir.join(hash);
+        let back = blobs.contains(&format!("{hash}.{DEAD}"))
+            && fs::rename(blob.with_extension(DEAD), &blob).is_ok();
+        if back {
+            blobs.insert(hash.clone());
+        }
+        back
     }
 
     /// What changed in `files` (the workspace after the command) since `before`, with originals.
@@ -195,11 +225,17 @@ impl FileCache {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_some() {
+                // Marked dead by another smith while this one still needs it.
+                let needed = path.extension().is_some_and(|e| e == DEAD)
+                    && path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|hash| live.contains(hash));
                 let old = entry
                     .metadata()
                     .and_then(|m| m.modified())
                     .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= after));
-                if old {
+                if old && !needed {
                     let _ = fs::remove_file(path);
                 }
             } else if entry
@@ -331,6 +367,51 @@ mod tests {
             one.changes(&root, &before, &files(&root)).changed,
             vec![(PathBuf::from("a"), Some(b"original".to_vec()))]
         );
+    }
+
+    /// Another smith on the workspace marks a blob dead, or removes it, while this one's file hasn't changed.
+    #[test]
+    fn a_blob_another_smith_retired_is_there_for_the_next_command() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (root, cache_dir) = (tmp.path().join("ws"), tmp.path().join("cache"));
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("a"), "original").expect("write");
+        let mut cache = FileCache::new(cache_dir.clone());
+        let mut before = || {
+            cache
+                .before(&root, &open(&root), &files(&root))
+                .expect("io")
+                .expect("some")
+        };
+        before();
+        let blob = cache_dir.join(smith_util::sha256_hex(b"original"));
+        fs::rename(&blob, blob.with_extension(DEAD)).expect("retire");
+        before();
+        assert!(blob.exists(), "taken back while it was only marked");
+        fs::remove_file(&blob).expect("remove");
+        let last = before();
+        fs::write(root.join("a"), "changed").expect("write");
+        assert_eq!(
+            cache.changes(&root, &last, &files(&root)).changed,
+            vec![(PathBuf::from("a"), Some(b"original".to_vec()))]
+        );
+    }
+
+    #[test]
+    fn pruning_leaves_a_dead_blob_this_smith_needs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (root, cache_dir) = (tmp.path().join("ws"), tmp.path().join("cache"));
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("a"), "original").expect("write");
+        let mut cache = FileCache::new(cache_dir.clone());
+        cache
+            .before(&root, &open(&root), &files(&root))
+            .expect("io")
+            .expect("some");
+        let blob = cache_dir.join(smith_util::sha256_hex(b"original"));
+        fs::rename(&blob, blob.with_extension(DEAD)).expect("retire");
+        cache.prune(Duration::ZERO);
+        assert_eq!(blobs(&cache_dir, true), 1);
     }
 
     /// A file that was a regular one when it was listed and stat'ed may be a symlink when it is read.

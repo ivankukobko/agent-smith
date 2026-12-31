@@ -312,8 +312,17 @@ impl Tool for Shell {
                     .clamp(1, MAX_TIMEOUT_SECS),
             );
             let argv = [flag.into(), args.command.clone().into()];
-            let guard = active_sandbox.and_then(|sb| sb.guard());
-            // Stat'ing (and on the first command, reading) the workspace is blocking work.
+            // Reading the protected paths is blocking work. Without the snapshot nothing would put them back, so
+            // then the command doesn't run.
+            let guard = match active_sandbox.cloned() {
+                Some(sb) => tokio::task::spawn_blocking(move || sb.guard())
+                    .await
+                    .map_err(|e| {
+                        ToolError::Failed(format!("could not read the protected paths: {e}"))
+                    })?,
+                None => None,
+            };
+            // So is stat'ing (and on the first command, reading) the workspace.
             let before = {
                 let ws = ws.clone();
                 tokio::task::spawn_blocking(move || ws.before_command())
