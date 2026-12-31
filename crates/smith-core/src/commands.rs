@@ -180,30 +180,14 @@ fn split_args(args: &str) -> Vec<String> {
 /// Reads the project's commands and the user's from `sources`, and adds the built-in ones. For one name the
 /// project's wins, then the user's.
 pub fn load_commands(workspace: &Path, sources: &Sources) -> Commands {
-    let mut found = Commands::default();
-    let mut linked = Vec::new();
-    for folder in sources.commands() {
-        let mut here = Commands::default();
-        match folder {
-            Folder::User(dir) => read_files(&Files::User(dir), &mut here),
-            Folder::Project(rel) => match project_files(workspace, rel) {
-                Ok(Some(files)) => read_files(&files, &mut here),
-                Ok(None) => {}
-                Err(problem) => linked.push(problem),
-            },
-        }
-        here.commands.retain(|c| found.get(&c.name).is_none());
-        found.commands.extend(here.commands);
-        found.problems.extend(here.problems);
-    }
-    // One folder is often a link to the other, so that several agents share it: it was read there.
-    if !found
-        .commands
-        .iter()
-        .any(|c| c.source == CommandSource::Project)
-    {
-        found.problems.extend(linked);
-    }
+    let (commands, problems) = load_markdown(
+        workspace,
+        sources.commands(),
+        "commands",
+        read_command,
+        |c: &CustomCommand| (c.name.as_str(), c.source == CommandSource::Project),
+    );
+    let mut found = Commands { commands, problems };
     let builtin: Vec<CustomCommand> = builtin_commands()
         .into_iter()
         .filter(|b| found.get(&b.name).is_none())
@@ -211,6 +195,41 @@ pub fn load_commands(workspace: &Path, sources: &Sources) -> Commands {
     found.commands.extend(builtin);
     found.commands.sort_by(|a, b| a.name.cmp(&b.name));
     found
+}
+
+/// Reads the Markdown files in `folders` with `read`, which gets a file's path, its text, the subfolder it is in
+/// and whose it is. `key` gives an item's name, for which the first folder wins, and whether it is the project's.
+/// `what` names them in problems, which come second.
+pub(crate) fn load_markdown<T>(
+    workspace: &Path,
+    folders: Vec<Folder>,
+    what: &str,
+    read: impl Fn(&Path, &str, Option<&str>, CommandSource) -> Result<T, String>,
+    key: impl Fn(&T) -> (&str, bool),
+) -> (Vec<T>, Vec<String>) {
+    let (mut found, mut problems): (Vec<T>, Vec<String>) = Default::default();
+    let mut linked = Vec::new();
+    for folder in folders {
+        let files = match folder {
+            Folder::User(dir) => Files::User(dir),
+            Folder::Project(rel) => match project_files(workspace, rel) {
+                Ok(Some(files)) => files,
+                Ok(None) => continue,
+                Err(problem) => {
+                    linked.push(problem);
+                    continue;
+                }
+            },
+        };
+        let mut here = read_files(&files, what, &read, &mut problems);
+        here.retain(|t| !found.iter().any(|f| key(f).0 == key(t).0));
+        found.extend(here);
+    }
+    // One folder is often a link to the other, so that several agents share it: it was read there.
+    if !found.iter().any(|t| key(t).1) {
+        problems.extend(linked);
+    }
+    (found, problems)
 }
 
 /// The commands shipped with smith.
@@ -365,14 +384,20 @@ fn project_files(workspace: &Path, rel: &str) -> Result<Option<Files>, String> {
     }
 }
 
-fn read_files(files: &Files, found: &mut Commands) {
+fn read_files<T>(
+    files: &Files,
+    what: &str,
+    read: impl Fn(&Path, &str, Option<&str>, CommandSource) -> Result<T, String>,
+    problems: &mut Vec<String>,
+) -> Vec<T> {
+    let mut found = Vec::new();
     let mut list = Vec::new();
     let mut add = |entries: Vec<(PathBuf, Kind)>, namespace: Option<&str>| {
         let mut folders = Vec::new();
         for (rel, kind) in entries {
             match kind {
-                Kind::Symlink => found.problems.push(format!(
-                    "{}: symlinks are not allowed in project commands",
+                Kind::Symlink => problems.push(format!(
+                    "{}: symlinks are not allowed in project {what}",
                     files.path(&rel).display()
                 )),
                 Kind::Folder => folders.push(rel),
@@ -393,23 +418,38 @@ fn read_files(files: &Files, found: &mut Commands) {
             continue;
         }
         let path = files.path(&rel);
-        if found.commands.len() >= MAX_COMMANDS {
-            found.problems.push(format!(
-                "more than {MAX_COMMANDS} commands in {}; the rest are skipped",
+        if found.len() >= MAX_COMMANDS {
+            problems.push(format!(
+                "more than {MAX_COMMANDS} {what} in {}; the rest are skipped",
                 files.path(Path::new("")).display()
             ));
-            return;
+            return found;
         }
-        let command = files
+        let item = files
             .read(&rel)
-            .and_then(|text| read_command(&path, &text, namespace.as_deref(), files.source()));
-        match command {
-            Ok(command) => found.commands.push(command),
-            Err(problem) => found
-                .problems
-                .push(format!("{}: {problem}", path.display())),
+            .and_then(|text| read(&path, &text, namespace.as_deref(), files.source()));
+        match item {
+            Ok(item) => found.push(item),
+            Err(problem) => problems.push(format!("{}: {problem}", path.display())),
         }
     }
+    found
+}
+
+/// A file or folder name that can be part of a name the user or the model types.
+pub(crate) fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// `text` without control characters, for lists and titles.
+pub(crate) fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn read_command(
@@ -426,12 +466,7 @@ fn read_command(
         Some(ns) => format!("{ns}:{stem}"),
         None => stem.to_owned(),
     };
-    let valid = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
-    if !name.split(':').all(valid) {
+    if !name.split(':').all(valid_name) {
         return Err("a command name may only use letters, digits, - and _".into());
     }
     let (front, body) = front_matter(text);
@@ -442,14 +477,7 @@ fn read_command(
     if template.is_empty() {
         return Err("the prompt is empty".into());
     }
-    let sanitize = |s: String| -> String {
-        s.chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-            .trim()
-            .to_owned()
-    };
-    let description = sanitize(description.filter(|d| !d.is_empty()).unwrap_or_else(|| {
+    let description = one_line(&description.filter(|d| !d.is_empty()).unwrap_or_else(|| {
         let first = template
             .lines()
             .next()
@@ -465,7 +493,9 @@ fn read_command(
     Ok(CustomCommand {
         name,
         description,
-        argument_hint: argument_hint.map(sanitize).filter(|h| !h.is_empty()),
+        argument_hint: argument_hint
+            .map(|h| one_line(&h))
+            .filter(|h| !h.is_empty()),
         template,
         source,
         path: path.to_owned(),

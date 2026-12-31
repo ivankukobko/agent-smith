@@ -85,7 +85,7 @@ pub(crate) fn build_session_with(
         .default_model
         .clone()
         .ok_or_else(|| anyhow!("{NO_MODEL}"))?;
-    let (roles, unusable) = crate::models::Roles::set_up(&mut config);
+    let (roles, unusable) = crate::models::set_up_roles(&mut config);
     notices.extend(unusable);
     let role_notices = crate::models::role_notices(&config, &model_ref);
     notices.extend(role_notices.iter().cloned());
@@ -156,7 +156,7 @@ pub(crate) fn build_session_with(
             .map(|d| d.join(smith_config::CONFIG_FILE)),
         mode: std::sync::Mutex::new(smith_core::Mode::Approval(config.approval)),
         model: std::sync::Mutex::new(model_ref.clone()),
-        plan_model: roles.plan,
+        plan_model: roles.plan.clone(),
         own_model: std::sync::Mutex::default(),
         told: std::sync::Mutex::new(role_notices),
         tool_names: tool_names.iter().map(|&n| n.to_owned()).collect(),
@@ -181,7 +181,7 @@ pub(crate) fn build_session_with(
         approver,
         model_setup.session_config(system_prompt, config.limits.clone()),
     )
-    .with_role_models(roles.background)
+    .with_role_models(roles)
     .with_deferred_tools(deferred)
     .with_sources(smith_core::Sources {
         config_dir: opts.user_dir.clone(),

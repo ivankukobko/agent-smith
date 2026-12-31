@@ -12,6 +12,7 @@ use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
 
+mod agents;
 mod breakdown;
 mod breakdown_text;
 mod commands;
@@ -32,6 +33,7 @@ mod subagent;
 mod tool_search;
 mod view;
 
+pub use agents::{AgentModel, Agents, NamedAgent, PROJECT_AGENTS_DIR, load_agents};
 pub use breakdown::{ContextBreakdown, ContextItem, ContextPart, PartKind};
 pub use breakdown_text::{
     FREE, RESERVED, bar as context_bar, glyph as context_glyph, report as context_report,

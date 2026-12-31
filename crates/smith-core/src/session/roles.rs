@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use smith_providers::LlmProvider;
 
+use crate::agents::AgentModel;
+
 use super::{Session, SessionConfig, SessionTemplate};
 
 /// How long a local server may take to say what context a model is loaded with.
@@ -46,13 +48,29 @@ pub(super) async fn loaded_context(
         .flatten()
 }
 
-/// The models for work done in the background of a chat; the chat's model does what has none.
+/// The models for some of the work; the chat's model does what has none.
 #[derive(Debug, Clone, Default)]
 pub struct RoleModels {
     /// Runs subagents.
     pub subagent: Option<RoleModel>,
     /// Writes the summary when the conversation is compacted.
     pub compact: Option<RoleModel>,
+    /// Takes over in plan mode, which the host does (see [`Session::lend_to`]); here for named agents that ask for
+    /// it.
+    pub plan: Option<RoleModel>,
+}
+
+impl RoleModels {
+    /// The model for a subagent that asks for `model`; `None`: the chat's.
+    pub(super) fn for_agent(&self, model: AgentModel) -> Option<&RoleModel> {
+        let asked = match model {
+            AgentModel::Chat => return None,
+            AgentModel::Subagent => None,
+            AgentModel::Compact => self.compact.as_ref(),
+            AgentModel::Plan => self.plan.as_ref(),
+        };
+        asked.or(self.subagent.as_ref())
+    }
 }
 
 /// The chat's own model while another stands in for it (see [`Session::lend_to`]).
@@ -87,6 +105,29 @@ impl SessionTemplate {
         };
         self.context_probe = model.context_probe.clone();
         self.own_model = None;
+    }
+
+    /// Leaves its sessions only the tools in `names`; the names that aren't there come back. The others are gone
+    /// and not just left out of the list, so calling one is an error.
+    pub(super) fn keep_tools(&mut self, names: &[String]) -> Vec<String> {
+        let listed = |name: &str| names.iter().any(|n| n == name);
+        self.tools.retain(|t| listed(t.name()));
+        self.deferred.retain(|t| listed(t.name()));
+        // The `skill` tool is made for each prompt from what is found there.
+        if !listed(crate::SKILL_TOOL) {
+            self.sources = Arc::new(crate::Sources {
+                config_dir: None,
+                home: None,
+                enabled: Vec::new(),
+            });
+        }
+        let has = |name: &str| {
+            let mut all = self.tools.iter().chain(&self.deferred);
+            name == crate::SKILL_TOOL || all.any(|t| t.name() == name)
+        };
+        self.config.system_prompt =
+            crate::prompt::with_tools(&self.config.system_prompt, |t| listed(t));
+        names.iter().filter(|n| !has(n)).cloned().collect()
     }
 }
 

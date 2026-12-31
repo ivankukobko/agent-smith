@@ -8,44 +8,37 @@ use smith_core::{RoleModel, RoleModels};
 
 use super::{context_probe, is_loopback};
 
-/// Every role that has a model it can use.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Roles {
-    /// For the session itself.
-    pub background: RoleModels,
-    /// Takes over in plan mode.
-    pub plan: Option<RoleModel>,
-}
-
-impl Roles {
-    /// The roles in `config`. One whose model can't be used (say, its key is missing) is taken out of `config`, so
-    /// the chat's model does that work, and a notice says so. Doing it now means that changing modes or starting a
-    /// subagent can't fail on it later.
-    pub fn set_up(config: &mut Config) -> (Self, Vec<String>) {
-        let mut notices = Vec::new();
-        let mut set_up = |role: &str, model: &mut Option<String>, config: &Config| {
-            let id = model.clone()?;
-            match role_model(config, &id) {
-                Ok(ready) => Some(ready),
-                Err(e) => {
-                    notices.push(format!(
+/// The roles in `config`. One whose model can't be used (say, its key is missing) is taken out of `config`, so
+/// the chat's model does that work, and a notice says so. Doing it now means that changing modes or starting a
+/// subagent can't fail on it later.
+pub(crate) fn set_up(config: &mut Config) -> (RoleModels, Vec<String>) {
+    let mut notices = Vec::new();
+    let mut set_up = |role: &str, model: &mut Option<String>, config: &Config| {
+        let id = model.clone()?;
+        match role_model(config, &id) {
+            Ok(ready) => Some(ready),
+            Err(e) => {
+                notices.push(format!(
                         "[models] {role} = \"{id}\" can't be used, so the chat's own model does that work: {e:#}"
                     ));
-                    *model = None;
-                    None
-                }
+                *model = None;
+                None
             }
-        };
-        // `compact` first: whether the others' conversations are packed or summarized depends on it.
-        let mut models = config.models.clone();
-        let compact = set_up("compact", &mut models.compact, config);
-        config.models.compact.clone_from(&models.compact);
-        let subagent = set_up("subagent", &mut models.subagent, config);
-        let plan = set_up("plan", &mut models.plan, config);
-        config.models = models;
-        let background = RoleModels { subagent, compact };
-        (Self { background, plan }, notices)
-    }
+        }
+    };
+    // `compact` first: whether the others' conversations are packed or summarized depends on it.
+    let mut models = config.models.clone();
+    let compact = set_up("compact", &mut models.compact, config);
+    config.models.compact.clone_from(&models.compact);
+    let subagent = set_up("subagent", &mut models.subagent, config);
+    let plan = set_up("plan", &mut models.plan, config);
+    config.models = models;
+    let roles = RoleModels {
+        subagent,
+        compact,
+        plan,
+    };
+    (roles, notices)
 }
 
 fn role_model(config: &Config, id: &str) -> anyhow::Result<RoleModel> {
@@ -90,7 +83,8 @@ pub(crate) fn notices(config: &Config, chat: &str) -> Vec<String> {
             .collect();
         if !away.is_empty() {
             notices.push(format!(
-                "this chat's model runs on this machine, but [models] sends some of the work to others: {}",
+                "this chat's model runs on this machine, but [models] sends some of the work to others: {}. A named \
+                 agent can ask for any of them",
                 away.join("; ")
             ));
         }
@@ -162,9 +156,9 @@ mod tests {
     #[test]
     fn a_role_that_cannot_be_used_leaves_the_work_to_the_chat() {
         let mut cfg = config("subagent = \"keyless/x\"\ncompact = \"away/a\"");
-        let (roles, told) = Roles::set_up(&mut cfg);
-        assert!(roles.background.subagent.is_none());
-        assert_eq!(roles.background.compact.expect("compact").id, "away/a");
+        let (roles, told) = set_up(&mut cfg);
+        assert!(roles.subagent.is_none());
+        assert_eq!(roles.compact.expect("compact").id, "away/a");
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(
             told[0].contains("subagent = \"keyless/x\" can't be used"),

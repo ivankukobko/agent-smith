@@ -158,6 +158,8 @@ pub struct Session {
     instructions_given: Vec<std::path::PathBuf>,
     /// The skills found when the current prompt started.
     skills: Arc<crate::Skills>,
+    /// The named agents found then, if this session can start subagents.
+    agents: Arc<crate::Agents>,
     hooks: Arc<crate::Hooks>,
     /// Asks the model's local server what context it has loaded; with the window the config set, if it did.
     context_probe: Option<(Arc<dyn crate::ContextProbe>, Option<u64>)>,
@@ -255,6 +257,7 @@ impl SessionTemplate {
             sources: self.sources.clone(),
             instructions_given: Vec::new(),
             skills: Arc::default(),
+            agents: Arc::default(),
             hooks: self.hooks.clone(),
             context_probe: self.context_probe.clone(),
             roles: self.roles.clone(),
@@ -309,6 +312,7 @@ impl Session {
             sources: Arc::default(),
             instructions_given: Vec::new(),
             skills: Arc::default(),
+            agents: Arc::default(),
             hooks: Arc::default(),
             context_probe: None,
             roles: Arc::default(),
@@ -817,14 +821,14 @@ impl Session {
                 input_schema: t.input_schema(),
             })
             .collect();
-        if self.subagents {
-            defs.push(crate::subagent::tool_def());
-        }
         // About a twentieth of the window, at 3 to 4 characters a token.
         let max_chars = self
             .config
             .context_window
             .map(|tokens| usize::try_from(tokens / 6).unwrap_or(usize::MAX));
+        if self.subagents {
+            defs.push(crate::subagent::tool_def(&self.agents, max_chars));
+        }
         defs.extend(self.skills.tool_def(max_chars));
         if let Some(tool) = self.spawn_tool(crate::SPAWN_TOOL) {
             defs.push(ToolDef {
@@ -876,9 +880,16 @@ impl Session {
         self.check_loaded_context(on_event).await;
         self.compact_if_full(prompt, on_event, cancel).await;
         let (root, sources) = (self.workspace.root().to_path_buf(), self.sources.clone());
-        let skills = tokio::task::spawn_blocking(move || crate::load_skills(&root, &sources))
-            .await
-            .unwrap_or_default();
+        let with_agents = self.subagents;
+        let (skills, agents) = tokio::task::spawn_blocking(move || {
+            let agents = with_agents.then(|| crate::load_agents(&root, &sources));
+            (
+                crate::load_skills(&root, &sources),
+                agents.unwrap_or_default(),
+            )
+        })
+        .await
+        .unwrap_or_default();
         for problem in &skills.problems {
             if !self.skills.problems.contains(problem) {
                 on_event(AgentEvent::Notice {
@@ -887,6 +898,14 @@ impl Session {
             }
         }
         self.skills = Arc::new(skills);
+        for problem in &agents.problems {
+            if !self.agents.problems.contains(problem) {
+                on_event(AgentEvent::Notice {
+                    message: format!("agent left out: {problem}"),
+                });
+            }
+        }
+        self.agents = Arc::new(agents);
         let started = Instant::now();
         if cancel.is_cancelled() {
             return Ok(TurnReport {
