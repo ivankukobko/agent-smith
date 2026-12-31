@@ -3,6 +3,27 @@
 pub mod nofollow;
 pub mod private;
 
+/// Files in a workspace that make another program run commands, outside smith's sandbox: hooks, MCP servers and
+/// tasks of other coding agents and editors. A name ending in `/` is a folder. Commands in the sandbox can't
+/// change them, and the file tools always ask.
+pub const OTHER_PROGRAMS_SETTINGS: &[&str] = &[
+    ".mcp.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/hooks/",
+    ".codex/",
+    ".cursor/mcp.json",
+    ".cursor/hooks.json",
+    ".gemini/settings.json",
+    "opencode.json",
+    ".opencode/",
+    ".vscode/settings.json",
+    ".vscode/tasks.json",
+    ".vscode/mcp.json",
+    ".zed/settings.json",
+    ".zed/tasks.json",
+];
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 

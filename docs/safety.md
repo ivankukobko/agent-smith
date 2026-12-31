@@ -12,6 +12,7 @@ does so in an OS **sandbox**. This page is how to use that. For what is and isn'
 - [Your own rules](#your-own-rules)
 - [The sandbox](#the-sandbox)
 - [Localhost](#localhost)
+- [Settings that run commands elsewhere](#settings-that-run-commands-elsewhere)
 - [Running a command outside the sandbox](#running-a-command-outside-the-sandbox)
 - [When smith itself runs in a container](#when-smith-itself-runs-in-a-container)
 - [Secrets in tool output](#secrets-in-tool-output)
@@ -129,18 +130,21 @@ runs in a sandbox. A command:
 - runs under resource limits (`[sandbox.limits]`: process count, file size, and optionally memory and CPU time),
   so a fork bomb or a runaway write stops there.
 
-**macOS** also keeps it out of `.env` files and `.git/hooks` inside the workspace, and out of other programs'
+**macOS** also keeps it out of `.env` files, `.git/hooks` and
+[other programs' settings](#settings-that-run-commands-elsewhere) inside the workspace, and out of other programs'
 services (the keychain, the pasteboard, opening apps, the preferences daemon, so `defaults write` changes
 nothing). With `network = true` it may ask the system whether a server's certificate is trusted.
+
+**Linux** can't deny those (Landlock can only grant access), so there smith puts `.git/hooks`, `.git/config`,
+`.agent-smith` and other programs' settings back after each command that changed them, and tells the model. A change
+*you* make to one of these while a command runs is put back too.
+ `.env` stays readable (see the
+[threat model](THREAT_MODEL.md)).
 
 **`network = true` opens the network, not this machine's services.** Commands still can't connect to Unix sockets,
 so Docker's daemon (which could mount any folder for them), an ssh agent or a database's socket stay out of reach.
 Reach a local database over TCP (`localhost:5432`). For `docker`, let the model ask to run the command outside the
 sandbox, or allow it there with [`allow_outside`](#running-a-command-outside-the-sandbox).
-
-**Linux** can't deny those (Landlock can only grant access), so there smith puts `.git/hooks`, `.git/config` and
-`.agent-smith` back after each command that changed them, and tells the model. `.env` stays readable (see the
-[threat model](THREAT_MODEL.md)).
 
 **Docker Desktop.** Landlock can't see into a project on Docker Desktop's file sharing: smith then warns and
 asks. Use [container mode](#when-smith-itself-runs-in-a-container) there.
@@ -169,6 +173,21 @@ Without the network, localhost depends on the system:
   on.
 
 `smith sandbox` and `smith doctor` say which you have.
+
+## Settings that run commands elsewhere
+
+Some files in a project make *another* program run commands, outside smith's sandbox: a VS Code task that starts
+when the folder opens, a hook of another coding agent, an MCP server in `.mcp.json`. So for these files:
+
+- the agent's file tools always ask, in every mode, and show the change. "Always" doesn't cover them.
+- commands can't change them. If you want one that does (switching to a branch with other VS Code settings, say),
+  run it yourself, or let the model ask to run it outside the sandbox.
+
+`.mcp.json`, `opencode.json`, `.opencode/`, `.codex/`; `settings.json`, `settings.local.json` and `hooks/` in
+`.claude/`; `mcp.json` and `hooks.json` in `.cursor/`; `settings.json` in `.gemini/`; `settings.json`, `tasks.json`
+and `mcp.json` in `.vscode/`; `settings.json` and `tasks.json` in `.zed/`.
+
+The file tools ask about them in any folder; commands are kept from the ones at the top of the workspace.
 
 ## Running a command outside the sandbox
 

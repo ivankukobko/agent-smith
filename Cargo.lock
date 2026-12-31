@@ -3502,6 +3502,7 @@ dependencies = [
  "globset",
  "serde",
  "smith-config",
+ "smith-util",
  "thiserror 2.0.21",
 ]
 
@@ -3534,6 +3535,7 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "smith-util",
  "tempfile",
 ]
 

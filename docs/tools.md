@@ -52,6 +52,8 @@ The agent changes files with `edit_file` (replace exact text) and `write_file` (
   or `glob` results doesn't count; reading just the lines to change does.
 - **Protected paths.** `.git`, `.agent-smith` and every `read_deny` path are protected, including through
   symlinks.
+- **Settings that run commands elsewhere** (`.vscode/tasks.json`, `.mcp.json`, …) ask in every mode: see
+  [safety](safety.md#settings-that-run-commands-elsewhere).
 - **Undo.** Every change can be undone: see [checkpoints](safety.md#checkpoints-and-undo).
 - **Exact text, with help for small models.** `edit_file` replaces text only where it matches exactly. If the
   model copied the line numbers that `read_file` shows into its edit and the text matches once they're

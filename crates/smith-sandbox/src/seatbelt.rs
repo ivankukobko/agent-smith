@@ -72,12 +72,14 @@ pub fn profile(spec: &Spec) -> String {
             .map(|w| format!(" (subpath {})", quote(w)))
             .collect();
         let _ = writeln!(p, "(deny file-write*{protected})");
-        // Block unlinking/renaming `.git` or `.agent-smith` itself (which would otherwise let a command
+        // Block unlinking/renaming `.git`, `.vscode` or `.agent-smith` itself (which would otherwise let a command
         // `mv .git .git-real` and plant a `gitdir:` file pointing at attacker-controlled hooks/config).
         let mut unlink_protected: Vec<std::path::PathBuf> = Vec::new();
         for path in &spec.protected {
             if let Some(parent) = path.parent()
-                && parent.file_name().and_then(|n| n.to_str()) == Some(".git")
+                && parent
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
                 && !unlink_protected.contains(&parent.to_path_buf())
             {
                 unlink_protected.push(parent.to_path_buf());

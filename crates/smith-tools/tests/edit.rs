@@ -202,12 +202,15 @@ async fn symlinks_cannot_redirect_writes() {
     let fx = Fx::new();
     std::os::unix::fs::symlink(".git", fx.root.join("notgit")).expect("dir link");
     std::os::unix::fs::symlink(".git/config", fx.root.join("cfg")).expect("file link");
+    fs::create_dir(fx.root.join(".vscode")).expect("mkdir");
+    std::os::unix::fs::symlink(".vscode", fx.root.join("editor")).expect("dir link");
     std::os::unix::fs::symlink(fx.tmp.path().join("outside"), fx.root.join("out"))
         .expect("outside link");
     for path in [
         "notgit/hooks/pre-commit",
         "notgit/config",
         "cfg",
+        "editor/tasks.json",
         "out/target.txt",
         "out/new.txt",
     ] {

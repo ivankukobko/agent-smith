@@ -250,7 +250,8 @@ impl Spec {
 }
 
 /// Paths in a workspace that commands must not change: git hooks and config (which run code outside the sandbox
-/// the next time *you* use git) and smith's project config.
+/// the next time *you* use git), smith's project config, and the settings of other agents and editors that run
+/// commands for them.
 pub fn protected_paths(workspace: &Path) -> Vec<PathBuf> {
     [
         ".git/hooks",
@@ -258,8 +259,9 @@ pub fn protected_paths(workspace: &Path) -> Vec<PathBuf> {
         ".git/config.worktree",
         ".agent-smith",
     ]
-    .into_iter()
-    .map(|p| workspace.join(p))
+    .iter()
+    .chain(smith_util::OTHER_PROGRAMS_SETTINGS)
+    .map(|p| workspace.join(p.trim_end_matches('/')))
     .collect()
 }
 
@@ -307,10 +309,24 @@ impl Sandbox {
     }
 
     /// For backends that can't deny writes to the protected paths (Linux, container): a snapshot of them to
-    /// [`Guard::restore`] when the command is done. `None` where the kernel protects them (macOS).
+    /// [`Guard::restore`] when the command is done. On macOS the kernel protects them, except in a folder that
+    /// doesn't exist yet: a command can fill a folder of another name and rename it to `.git`, and Seatbelt
+    /// checks only the folder's own path then. `None` when there is nothing to guard.
     pub fn guard(&self) -> Option<Guard> {
-        (self.backend != Backend::MacosSeatbelt && !self.spec.protected.is_empty())
-            .then(|| Guard::snapshot(&self.spec.protected))
+        let guarded: Vec<PathBuf> = self
+            .spec
+            .protected
+            .iter()
+            .filter(|path| {
+                self.backend != Backend::MacosSeatbelt
+                    || path.parent().is_some_and(|dir| {
+                        dir.symlink_metadata()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    })
+            })
+            .cloned()
+            .collect();
+        (!guarded.is_empty()).then(|| Guard::snapshot(&guarded))
     }
 
     /// Lets commands use localhost on macOS while the network is off (see [`Spec::localhost`]).
