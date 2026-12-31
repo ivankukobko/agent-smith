@@ -19,7 +19,7 @@ llama.cpp server, vLLM) and remote ones (Anthropic, OpenAI, Gemini, OpenRouter, 
   [Agent Client Protocol](https://agentclientprotocol.com).
 - **Undo anything.** Every change, by an edit or a command, is checkpointed; `smith undo` puts it back.
 - **Limits.** Turns, tool calls, tokens, cost, time, per-tool timeouts and stuck detection.
-- **MCP client.** MCP servers add tools, treated as untrusted code.
+- **MCP client.** MCP servers add tools, prompts and resources, treated as untrusted code.
 - **One static binary**, no runtime dependencies.
 
 ## Install

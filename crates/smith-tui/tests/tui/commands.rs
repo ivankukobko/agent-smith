@@ -330,6 +330,7 @@ async fn rewind_takes_back_the_conversation_and_the_files() {
             compact_when_full: false,
             pack: false,
             fresh_steps: false,
+            images: false,
         },
     );
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");

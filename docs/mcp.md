@@ -2,10 +2,12 @@
 
 [← README](../README.md)
 
-[MCP](https://modelcontextprotocol.io) servers add tools. smith treats them as untrusted code.
+[MCP](https://modelcontextprotocol.io) servers add tools, prompts and resources. smith treats them as untrusted code.
 
 - [Local servers](#local-servers)
-- [Pinned tool descriptions](#pinned-tool-descriptions)
+- [Prompts and resources](#prompts-and-resources)
+- [Images](#images)
+- [Pinned descriptions](#pinned-descriptions)
 - [Remote servers](#remote-servers)
 - [Many tools](#many-tools)
 - [Servers from your editor](#servers-from-your-editor)
@@ -29,15 +31,48 @@ network = true            # it calls api.github.com
 - They are approved like commands: asked in `ask` and `auto-edit` mode, run without asking in `auto` mode when
   sandboxed.
 
-## Pinned tool descriptions
+## Prompts and resources
 
-The first time a server is used, the name, description and input schema of each tool are pinned. If a server
-later changes them (a description rewritten to instruct the model), those tools are withheld until you accept:
+**A server's prompts are slash commands**: `/github:summarize_issue 42`. The `/` list shows them with their
+arguments and says they come from the server.
+
+- Words after the name fill the prompt's arguments in order; quotes group words, and the last argument takes the rest
+  of the line. They are sent to the server, which writes the prompt.
+- The model is told that the server wrote the text, not you. `@` mentions in it attach nothing.
+- They work in the terminal UI, in editors and in `smith exec`. Your own command file of the same name (`github/…`)
+  wins.
+
+**Resources** (files, records, pages a server offers) reach the agent in two ways:
+
+- In the terminal UI, `@github:repo://owner/name/readme` in a prompt attaches one, up to 100,000 characters. `@`
+  completes those the server lists, and others work if the server knows them.
+- The agent reads them with the tool `server__read_resource`, approved like that server's other tools. Called without
+  an address, it lists what there is.
+
+Typing a prompt's or a resource's name is asking for it, so there is no further question, also for a remote server.
+
+## Images
+
+Images in tool results and resources are passed on to models that take them, up to four at a time. smith assumes that
+Anthropic, OpenAI and Gemini models do. For others, say so; a model without vision would refuse the conversation:
+
+```toml
+[providers.lmstudio.models."google/gemma-4-e4b"]
+supports_images = true
+```
+
+## Pinned descriptions
+
+The first time a server is used, the name, description and input schema of each tool are pinned, and the name,
+description and arguments of each prompt. If a server later changes them (a description rewritten to instruct the
+model), those tools or prompts are withheld until you accept:
 
 ```bash
-smith mcp list            # each server's tools; changed ones are marked
-smith mcp pin github      # accept github's current tools
+smith mcp list            # each server's tools and prompts; changed ones are marked
+smith mcp pin github      # accept github's current tools and prompts
 ```
+
+A prompt's text and a resource's content come fresh from the server each time and can't be pinned.
 
 ## Remote servers
 

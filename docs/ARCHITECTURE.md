@@ -309,7 +309,13 @@ Rules that hold the shape together:
       folder with a name wins. The list's descriptions are cut to fit the context window.
       Instructions from subfolders (`AGENTS.md`, else `CLAUDE.md`) are put after the first result from there,
       never into the system prompt, whose change would make a local server read the conversation again.
-  15. *(done)* Web fetch (`smith_tools::WebFetch`, `web_fetch`): reqwest through `smith_tools::Egress` (a resolver
+      Prompts and resources of MCP servers reach a session through the `smith_tools::Server` trait
+      (`Session::with_servers`, `session/servers.rs`), which `smith-mcp` implements. `Session::prepare_prompt` turns
+      a typed line into what is sent, for every front end. A tool leaves images of its result in `IMAGE_SINK`; they
+      follow the turn's results in the same message.
+  15. *(done)* Web search (`smith_tools::WebSearch`, `web_search`, made in `smith-cli/src/web_search.rs` when
+      `[web_search]` names a service): Brave or SearXNG, through an `Egress` that lets that one host be private.
+      Web fetch (`smith_tools::WebFetch`, `web_fetch`): reqwest through `smith_tools::Egress` (a resolver
       that returns only public addresses, `localhost` excepted; proxies from the environment only, checked per
       request), redirects followed by hand only on the same host and checked per hop, a
       5 MiB cap, htmd for HTML → Markdown (skipping scripts, navigation, footers, forms), and pages of 40 000

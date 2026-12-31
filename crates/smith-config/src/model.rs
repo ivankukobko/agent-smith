@@ -57,6 +57,9 @@ pub struct Config {
     /// Commands run at points of the agent's work (an untrusted project's are ignored).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
+    /// The search service behind the `web_search` tool; without one, the tool isn't offered. Only your own config can
+    /// set this: a project's is ignored, trusted or not.
+    pub web_search: WebSearchConfig,
     /// Settings for single workspaces, keyed by the folder's full path (`~/` is the home directory). Only your own
     /// config can set these: a project's are ignored, trusted or not.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -468,6 +471,7 @@ impl Default for Config {
             hooks: Vec::new(),
             subagents: true,
             max_child_sessions: 3,
+            web_search: WebSearchConfig::default(),
             workspaces: BTreeMap::new(),
             level: TrustLevel::default(),
         }
@@ -601,6 +605,11 @@ pub struct ModelInfo {
     /// same fallback once the server answers that the model doesn't support tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tools: Option<bool>,
+    /// Whether the model takes images, so that those in MCP tool results are passed on to it. Default: yes for
+    /// Anthropic, OpenAI and Gemini, no for `openai-compatible`, where a model without vision refuses the
+    /// conversation. Images you attach yourself are always sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
     /// Price of input in USD per million tokens. With `output_usd_per_mtok`, turns on cost tracking and
     /// `max_cost_usd`. Built in for current Claude models and `gpt-5.2`; set it here for any other model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -850,7 +859,31 @@ impl Default for PolicyConfig {
     }
 }
 
-/// Domains for `web_fetch`. `docs.rs` also covers its subdomains (`*.docs.rs` means the same); `*` is every
+/// Where `web_search` sends its queries.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebSearchConfig {
+    /// `brave` (needs `api_key`) or `searxng` (needs `url`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<SearchProvider>,
+    /// The address of your SearXNG instance, e.g. `"http://localhost:8888"`. It may be on your own network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Brave API key reference. Literal keys are rejected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SecretRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SearchProvider {
+    /// The Brave Search API.
+    Brave,
+    /// A SearXNG instance with JSON answers turned on.
+    Searxng,
+}
+
+/// Domains for `web_fetch` and `web_search` (by its service's host). `docs.rs` also covers its subdomains (`*.docs.rs` means the same); `*` is every
 /// domain. Deny beats allow; anything else asks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1092,6 +1125,26 @@ impl Config {
                 )),
             }
         }
+        let search = &self.web_search;
+        let problem = match search.provider {
+            None if search.url.is_some() || search.api_key.is_some() => {
+                Some("set `provider` to \"brave\" or \"searxng\"")
+            }
+            Some(SearchProvider::Brave) if search.api_key.is_none() => {
+                Some("brave needs `api_key`, e.g. \"keyring:brave\"")
+            }
+            Some(SearchProvider::Brave) if search.url.is_some() => {
+                Some("`url` is for searxng; brave has its own address")
+            }
+            Some(SearchProvider::Searxng) if search.url.is_none() => {
+                Some("searxng needs the `url` of your instance")
+            }
+            Some(SearchProvider::Searxng) if search.api_key.is_some() => {
+                Some("`api_key` is for brave; searxng takes none")
+            }
+            _ => None,
+        };
+        problems.extend(problem.map(|p| format!("web_search: {p}")));
         let rules = &self.policy.commands;
         for (list, entries) in [
             ("allow", &rules.allow),

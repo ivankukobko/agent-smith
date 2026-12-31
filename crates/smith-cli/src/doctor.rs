@@ -157,6 +157,12 @@ pub(crate) fn doctor(out: &mut impl Write, opts: &LoadOptions, offline: bool) ->
     let root = smith_core::find_workspace_root(&opts.cwd);
     check_sandbox(report.section("Sandbox"), config, &root);
     check_mcp(report.section("MCP servers"), config);
+    let search = report.section("Web search");
+    search.push(match crate::web_search::tool(&config.web_search) {
+        Ok(Some(tool)) => (Level::Ok, format!("searches go to {}", tool.host())),
+        Ok(None) => (Level::Info, "none configured".into()),
+        Err(why) => (Level::Fail, why),
+    });
     check_workspace(report.section("Workspace"), &root);
     check_updates(report.section("Updates"), offline);
 

@@ -35,11 +35,6 @@ pub(crate) fn run(
     for problem in &commands.problems {
         eprintln!("smith: skipped a custom command: {problem}");
     }
-    let prompt = commands.prompt_for(prompt).prompt;
-    let goal = goal.map(|check| Goal {
-        text: prompt.trim().to_owned(),
-        check,
-    });
     for notice in notices {
         eprintln!("smith: {notice}");
     }
@@ -58,6 +53,15 @@ pub(crate) fn run(
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    // Before Ctrl-C is handled below, it ends the process.
+    let prepared = runtime
+        .block_on(session.prepare_prompt(prompt, &CancellationToken::new()))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let (prompt, images) = (prepared.prompt, prepared.images);
+    let goal = goal.map(|check| Goal {
+        text: prompt.trim().to_owned(),
+        check,
+    });
     let report = {
         let mut on_event = |e: AgentEvent| printer.event(&e);
         runtime.block_on(async {
@@ -74,7 +78,7 @@ pub(crate) fn run(
                     .await
                     .map(|r| (r.last, Some((r.outcome, r.rounds)))),
                 None => session
-                    .run(&prompt, &mut on_event, &cancel)
+                    .run_with_images(&prompt, images, &mut on_event, &cancel)
                     .await
                     .map(|r| (r, None)),
             }

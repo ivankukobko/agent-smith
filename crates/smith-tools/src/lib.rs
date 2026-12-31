@@ -21,9 +21,11 @@ mod net;
 mod read;
 mod redact;
 mod search;
+mod server;
 mod shell;
 mod todo;
 mod web;
+mod web_search;
 mod workspace;
 
 pub use audit::{AuditEntry, AuditEvent, AuditLog, error_head};
@@ -36,9 +38,11 @@ pub use net::{Egress, is_public};
 pub use read::ReadFile;
 pub use redact::{Redactor, StreamRedactor};
 pub use search::{GlobTool, GrepTool};
+pub use server::{ImageSink, PromptArgument, Server, ServerContent, ServerImage, ServerPrompt};
 pub use shell::{Shell, command_action, command_env, kill_process_tree};
 pub use todo::{TODO_TOOL, Todo, TodoStatus, TodoWrite, parse_todos, todo_progress};
 pub use web::WebFetch;
+pub use web_search::WebSearch;
 pub use workspace::{LineMove, MAX_FILE_BYTES, Workspace};
 
 /// What a call would change, worked out before it runs.
@@ -137,6 +141,8 @@ tokio::task_local! {
     pub static CALL_ID: String;
     /// Optional live output sink set by the session around [`Tool::call`].
     pub static OUTPUT_SINK: OutputSink;
+    /// Where a tool leaves images that belong to its result, set by the session around [`Tool::call`].
+    pub static IMAGE_SINK: ImageSink;
 }
 
 /// What a tool call does, for frontends (ACP maps it to its tool kinds). Finer-grained than the policy's

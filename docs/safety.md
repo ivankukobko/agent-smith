@@ -54,7 +54,7 @@ In the terminal UI, `/trust` does the same and applies to the open chat at once.
 | Approval mode a chat starts in | your setting | `auto` | `auto` |
 | Lines smith can't see through (`$(…)`, `python -c`) | ask | run in the sandbox | run in the sandbox |
 | Network for commands | your setting | off | **on** |
-| `web_fetch` | asks | asks | runs |
+| `web_fetch`, `web_search` | asks | asks | runs |
 | `docker`, `ssh`, `sudo` and others that act outside the sandbox | ask | ask | ask |
 | Leaving the sandbox | asks | asks | asks |
 

@@ -288,3 +288,84 @@ async fn mentioned_images_are_attached() {
         app.entries
     );
 }
+
+/// A server with one resource and one prompt, which mentions a file.
+#[derive(Debug)]
+struct Notes(Vec<smith_tools::ServerPrompt>, Vec<String>);
+
+impl smith_tools::Server for Notes {
+    fn name(&self) -> &str {
+        "notes"
+    }
+    fn prompts(&self) -> &[smith_tools::ServerPrompt] {
+        &self.0
+    }
+    fn resources(&self) -> &[String] {
+        &self.1
+    }
+    fn offers_resources(&self) -> bool {
+        true
+    }
+    fn get_prompt(
+        &self,
+        _: &str,
+        _: Vec<(String, String)>,
+    ) -> futures_util::future::BoxFuture<'static, Result<smith_tools::ServerContent, String>> {
+        self.read_resource("read @README.md and @notes:note://a")
+    }
+    fn read_resource(
+        &self,
+        uri: &str,
+    ) -> futures_util::future::BoxFuture<'static, Result<smith_tools::ServerContent, String>> {
+        let text = format!("text of {uri}");
+        Box::pin(async move {
+            Ok(smith_tools::ServerContent {
+                text,
+                images: Vec::new(),
+            })
+        })
+    }
+}
+
+/// `@server:uri` attaches a resource when the user types it, never when a server's prompt has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn resources_attach_from_what_is_typed_only() {
+    for (typed, attached) in [("see @notes:note://a now", true), ("/notes:sum ", false)] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (approver, inbox) = approvals();
+        let provider = Arc::new(ScriptedProvider::new([Step::text("seen")]));
+        let prompt = smith_tools::ServerPrompt {
+            command: "notes:sum".into(),
+            name: "sum".into(),
+            description: "Sums up".into(),
+            arguments: Vec::new(),
+        };
+        let server = Notes(vec![prompt], vec!["note://a".into()]);
+        let session =
+            session(tmp.path(), provider.clone(), approver).with_servers(vec![Arc::new(server)]);
+        assert_eq!(session.server_resources(), ["notes:note://a"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let app = run_app(
+            &mut terminal,
+            stream::iter(keys(typed)),
+            session,
+            inbox,
+            None,
+            App::new(Status::default()),
+        )
+        .await
+        .expect("run");
+        let requests = provider.requests();
+        let sent = requests[0].messages.last().expect("message").text();
+        let resource =
+            "<resource server=\"notes\" uri=\"note://a\">\ntext of note://a\n</resource>";
+        assert_eq!(sent.contains(resource), attached, "{sent}");
+        assert!(!sent.contains("The answer is 42"), "{sent}");
+        let note = |text: &str| {
+            let has = |e: &Entry| matches!(e, Entry::Notice(n) if n.contains(text));
+            app.entries.iter().any(has)
+        };
+        assert_eq!(note("attached notes:note://a (1 lines)"), attached);
+        assert_eq!(note("its MCP server, which wrote it"), !attached);
+    }
+}

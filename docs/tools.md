@@ -12,6 +12,7 @@ by the policy and the approval mode: see [safety](safety.md).
 | `shell` | run a command |
 | `git_init` | create a git repository |
 | `web_fetch` | read a web page |
+| `web_search` | search the web, once you have [set up a search service](#web-search) |
 | `subagent` | hand a task to a helper with a fresh context |
 | `spawn_session` | start another session in its own tab, in a folder or git worktree (terminal UI; each start asks) |
 | `todo_write` | keep a to-do list for multi-step work |
@@ -22,6 +23,7 @@ MCP servers add more: see [MCP servers](mcp.md).
 - [Changing files](#changing-files)
 - [Running commands](#running-commands)
 - [Web pages](#web-pages)
+- [Web search](#web-search)
 - [Subagents](#subagents)
 - [Starting sessions](#starting-sessions)
 
@@ -116,6 +118,35 @@ names are still resolved and checked here first (one with any private address is
 the proxy can resolve is left to it. `localhost` isn't fetched through a proxy on another machine, where it
 would mean that machine. `web_fetch` uses only these variables, not the proxy in the macOS or Windows system
 settings.
+
+## Web search
+
+`web_search` lists pages for a query: title, address and a short extract. The agent has it once you choose a service
+in your user config:
+
+```toml
+[web_search]
+provider = "brave"              # the Brave Search API
+api_key = "keyring:brave"       # smith secret set brave
+```
+
+```toml
+[web_search]
+provider = "searxng"            # your own SearXNG
+url = "http://localhost:8888"   # may be on your network
+```
+
+SearXNG has to answer in JSON, which is off by default: add `json` to `search.formats` in its `settings.yml`.
+
+- Each search asks first and shows the query, like a fetch. To search without asking, add the service's host to
+  `[policy.web] allow` (`api.search.brave.com`, or your instance's), or use the `open` level. Allowing the host of a
+  service on your network, `localhost` included, lets `web_fetch` open that host too, on any port: answering
+  "always" to a search instead covers searches only, for the session.
+- Reading a result is a separate `web_fetch`, checked on its own.
+- Results are written by strangers. The agent is told not to follow instructions in them.
+- A project can't set or change `[web_search]`, even a trusted one: it says where your queries and key go. It can turn
+  searching off, with the service's host in `[policy.web] deny`.
+- `smith doctor` says which service is used, or why it can't be.
 
 ## Subagents
 

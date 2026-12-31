@@ -294,11 +294,14 @@ fn workspace_layer(entry: &WorkspaceConfig, base: &Table) -> Result<Table, toml:
 }
 
 /// Takes out of a project's config what only the user may set, trusted or not: which workspaces are trusted how
-/// far, and what may leave the sandbox. Returns the dotted keys.
+/// far, what may leave the sandbox, and where searches go (that address may be on the user's network, and the key
+/// is sent with them). Returns the dotted keys.
 fn take_user_only(project: &mut Table) -> Vec<String> {
     let mut taken = Vec::new();
-    if project.remove("workspaces").is_some() {
-        taken.push("workspaces".to_owned());
+    for key in ["workspaces", "web_search"] {
+        if project.remove(key).is_some() {
+            taken.push(key.to_owned());
+        }
     }
     let commands = project
         .get_mut("policy")
@@ -1026,6 +1029,7 @@ mod tests {
                 "skills",
                 "subagents",
                 "version",
+                "web_search",
             ]
         );
         fn sub<'a>(t: &'a Table, k: &str) -> &'a Table {
@@ -1085,6 +1089,31 @@ mod tests {
             cfg.models.set().collect::<Vec<_>>(),
             [("compact", "ollama/mine")]
         );
+    }
+
+    #[test]
+    fn a_search_service_needs_its_own_settings_and_no_others() {
+        let problems = |text: &str| {
+            let cfg: Config = Value::Table(table(text)).try_into().expect("config");
+            cfg.validate().err().unwrap_or_default()
+        };
+        for good in [
+            "[web_search]\nprovider = \"brave\"\napi_key = \"keyring:brave\"\n",
+            "[web_search]\nprovider = \"searxng\"\nurl = \"http://localhost:8888\"\n",
+        ] {
+            assert_eq!(problems(good), [""; 0], "{good}");
+        }
+        for bad in [
+            "url = \"http://x\"",
+            "provider = \"brave\"",
+            "provider = \"brave\"\napi_key = \"keyring:b\"\nurl = \"http://x\"",
+            "provider = \"searxng\"",
+            "provider = \"searxng\"\nurl = \"http://x\"\napi_key = \"keyring:b\"",
+        ] {
+            let found = problems(&format!("[web_search]\n{bad}\n"));
+            assert_eq!(found.len(), 1, "{bad}: {found:?}");
+            assert!(found[0].starts_with("web_search: "), "{found:?}");
+        }
     }
 
     #[test]

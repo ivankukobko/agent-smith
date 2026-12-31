@@ -74,7 +74,7 @@ policy.commands.allow_outside = [["gh", "pr"]]       # may leave the sandbox wit
 
 - The folder is a full path, or starts with `~/`. It must be the workspace itself: the folder with
   `.agent-smith/` or `.git`. There are no patterns, and your home directory and folders above it are refused.
-- A project's config can't have `workspaces` or `allow_outside`, trusted or not. Why:
+- A project's config can't have `workspaces`, `allow_outside` or `web_search`, trusted or not. Why:
   [ADR 0007](adr/0007-workspace-levels-belong-to-the-user.md).
 
 ## Project config is untrusted

@@ -9,6 +9,9 @@
 //! - Each tool's name, description and input schema are pinned by hash the first time a server is used. If they
 //!   change later (a "rug pull": a description rewritten to instruct the model), the changed and new tools are
 //!   withheld until the user accepts them with `smith mcp pin <server>`.
+//! - A server's prompts are slash commands for the user (`/server:prompt`), pinned the same way. Its resources are
+//!   attached by the user (`@server:uri`) or read by the model with a `server__read_resource` tool, which is
+//!   approved like the server's own tools.
 //! - Local tools go through the policy as [`ToolKind::External`]: approved like commands.
 
 use std::collections::BTreeMap;
@@ -24,13 +27,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use smith_policy::ToolKind;
 use smith_sandbox::Sandbox;
-use smith_tools::{Activity, CallSummary, Tool, ToolError, ToolResult, Workspace};
+use smith_tools::{
+    Activity, CallSummary, PromptArgument, Server, ServerContent, ServerPrompt, Tool, ToolError,
+    ToolResult, Workspace,
+};
 
 mod client;
 mod http;
 mod oauth;
 
-pub use client::{CallOutput, Client, Launch, McpError, PROTOCOL_VERSION, ToolDef};
+pub use client::{
+    CallOutput, Client, Launch, McpError, Offers, PROTOCOL_VERSION, PromptDef, ResourceDef, ToolDef,
+};
 pub use http::TokenSource;
 pub use oauth::{AuthStore, Credentials, OAuthTarget, OAuthTokens, login};
 
@@ -38,6 +46,13 @@ pub use oauth::{AuthStore, Credentials, OAuthTarget, OAuthTokens, login};
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest one call may take (the session's `tool_timeout_secs` usually stops it sooner).
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// The longest smith waits for a prompt or a resource the user asked for.
+const ASK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Resources offered for completion, and listed for the model, at most.
+const MAX_RESOURCES: usize = 1000;
+const MAX_LISTED_RESOURCES: usize = 100;
+/// The tool, after the server's name, with which the model reads its resources.
+const READ_RESOURCE: &str = "read_resource";
 /// Descriptions longer than this are cut, so one server can't fill the context.
 const MAX_DESCRIPTION_CHARS: usize = 2000;
 /// Provider limit on tool names.
@@ -219,6 +234,8 @@ pub struct StartOptions<'a> {
 #[derive(Debug, Default)]
 pub struct Started {
     pub tools: Vec<Arc<dyn Tool>>,
+    /// The servers that have prompts or resources.
+    pub servers: Vec<Arc<dyn Server>>,
     pub notices: Vec<String>,
 }
 
@@ -242,8 +259,9 @@ pub fn start_servers(servers: &[ServerConfig], options: &StartOptions<'_>) -> St
     let mut names = std::collections::HashSet::new();
     for result in results {
         match result {
-            Ok((tools, notices)) => {
+            Ok((tools, server, notices)) => {
                 started.notices.extend(notices);
+                started.servers.extend(server);
                 for tool in tools {
                     if names.insert(tool.name().to_owned()) {
                         started.tools.push(tool);
@@ -261,7 +279,7 @@ pub fn start_servers(servers: &[ServerConfig], options: &StartOptions<'_>) -> St
     started
 }
 
-type StartResult = Result<(Vec<Arc<dyn Tool>>, Vec<String>), String>;
+type StartResult = Result<(Vec<Arc<dyn Tool>>, Option<Arc<dyn Server>>, Vec<String>), String>;
 
 fn start_one(server: &ServerConfig, options: &StartOptions<'_>) -> StartResult {
     let fail = |e: &McpError| match e {
@@ -273,40 +291,62 @@ fn start_one(server: &ServerConfig, options: &StartOptions<'_>) -> StartResult {
     };
     let client = connect(server, options).map_err(|e| fail(&e))?;
     let defs = client.list_tools(options.timeout).map_err(|e| fail(&e))?;
-    let client = Arc::new(client);
     let mut notices = Vec::new();
-    let defs = match options.pins {
-        Some(pins) => {
-            let checked = pins.check(&server.pin_key(), &defs).map_err(|e| {
-                format!(
-                    "mcp server {} did not start: cannot read or save its pins: {e}",
-                    server.name
-                )
-            })?;
-            if checked.first_use {
-                notices.push(format!(
-                    "mcp server {}: pinned its {} tool(s); if their descriptions change, they are withheld until \
-                     you run `smith mcp pin {}`",
-                    server.name,
-                    checked.accepted.len(),
-                    server.name
-                ));
-            }
-            if !checked.changed.is_empty() {
-                notices.push(format!(
-                    "warning: mcp server {}: tool(s) {} are new or changed since you pinned them, so they are not \
-                     offered. Review them with `smith mcp list` and accept them with `smith mcp pin {}`",
-                    server.name,
-                    checked.changed.join(", "),
-                    server.name
-                ));
-            }
-            checked.accepted
-        }
-        None => defs,
+    // The tools work without these, so a server that can't list them still starts.
+    let mut unlisted = |what: &str, e: McpError| {
+        notices.push(format!(
+            "mcp server {}: can't list its {what}: {e}",
+            server.name
+        ));
     };
+    let prompts = client.list_prompts(options.timeout);
+    // Not known, rather than none: nothing is checked against the pins, or pinned.
+    let has_prompts = client.offers.prompts && prompts.is_ok();
+    let prompts = prompts.unwrap_or_else(|e| {
+        unlisted("prompts", e);
+        Vec::new()
+    });
+    let resources: Vec<String> = client
+        .list_resources(options.timeout)
+        .unwrap_or_else(|e| {
+            unlisted("resources", e);
+            Vec::new()
+        })
+        .into_iter()
+        .filter(|r| !r.template)
+        .map(|r| r.uri)
+        .take(MAX_RESOURCES)
+        .collect();
+    let client = Arc::new(client);
+    let key = server.pin_key();
+    let defs = accepted(
+        server,
+        options.pins,
+        "tool",
+        |p| p.check(&key, &defs),
+        &defs,
+        &mut notices,
+    )?;
+    let prompts = if has_prompts {
+        let check = |p: &PinStore| p.check_prompts(&key, &prompts);
+        accepted(
+            server,
+            options.pins,
+            "prompt",
+            check,
+            &prompts,
+            &mut notices,
+        )?
+    } else {
+        Vec::new()
+    };
+    let more: String = [(prompts.len(), "prompt"), (resources.len(), "resource")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!(", {n} {what}(s)"))
+        .collect();
     notices.push(format!(
-        "mcp server {} ({}): {} tool(s), {}",
+        "mcp server {} ({}): {} tool(s){more}, {}",
         server.name,
         client.server_info,
         defs.len(),
@@ -319,22 +359,76 @@ fn start_one(server: &ServerConfig, options: &StartOptions<'_>) -> StartResult {
         } => ToolKind::RemoteAutoApproved,
         ServerTransport::Http { .. } => ToolKind::Network,
     };
-    let tools = defs
+    let mut tools: Vec<Arc<dyn Tool>> = defs
         .into_iter()
         .map(|def| Arc::new(McpTool::new(&server.name, def, kind, client.clone())) as Arc<dyn Tool>)
         .collect();
-    Ok((tools, notices))
+    let offers = client.offers;
+    if offers.resources {
+        let reader = ReadResource::new(&server.name, kind, client.clone());
+        // A server that has such a tool itself knows better.
+        if !tools.iter().any(|t| t.name() == reader.name()) {
+            tools.push(Arc::new(reader));
+        }
+    }
+    let connected = (offers.prompts || offers.resources).then(|| {
+        Arc::new(McpServer::new(&server.name, prompts, resources, client)) as Arc<dyn Server>
+    });
+    Ok((tools, connected, notices))
 }
 
-/// Starts `server` alone and lists its tools, unpinned (for `smith mcp list` and `pin`). The server stops when
-/// this returns.
-pub fn list_server(
+/// Those of `defs` that match their pins (all, without a pin store), with notices about the others.
+fn accepted<T: Clone>(
     server: &ServerConfig,
-    options: &StartOptions<'_>,
-) -> Result<(String, Vec<ToolDef>), McpError> {
+    pins: Option<&PinStore>,
+    what: &str,
+    check: impl Fn(&PinStore) -> io::Result<Checked<T>>,
+    defs: &[T],
+    notices: &mut Vec<String>,
+) -> Result<Vec<T>, String> {
+    let Some(pins) = pins else {
+        return Ok(defs.to_vec());
+    };
+    let name = &server.name;
+    let checked = check(pins).map_err(|e| {
+        format!("mcp server {name} did not start: cannot read or save its pins: {e}")
+    })?;
+    if checked.first_use && !checked.accepted.is_empty() {
+        notices.push(format!(
+            "mcp server {name}: pinned its {} {what}(s); if their descriptions change, they are withheld until \
+             you run `smith mcp pin {name}`",
+            checked.accepted.len(),
+        ));
+    }
+    if !checked.changed.is_empty() {
+        notices.push(format!(
+            "warning: mcp server {name}: {what}(s) {} are new or changed since you pinned them, so they are not \
+             offered. Review them with `smith mcp list` and accept them with `smith mcp pin {name}`",
+            checked.changed.join(", "),
+        ));
+    }
+    Ok(checked.accepted)
+}
+
+/// What a server has, as it describes it.
+#[derive(Debug, Clone, Default)]
+pub struct Listed {
+    pub info: String,
+    pub tools: Vec<ToolDef>,
+    pub prompts: Vec<PromptDef>,
+    pub resources: Vec<ResourceDef>,
+}
+
+/// Starts `server` alone and lists what it has, unpinned (for `smith mcp list` and `pin`). The server stops when
+/// this returns.
+pub fn list_server(server: &ServerConfig, options: &StartOptions<'_>) -> Result<Listed, McpError> {
     let client = connect(server, options)?;
-    let defs = client.list_tools(options.timeout)?;
-    Ok((client.server_info.clone(), defs))
+    Ok(Listed {
+        info: client.server_info.clone(),
+        tools: client.list_tools(options.timeout)?,
+        prompts: client.list_prompts(options.timeout)?,
+        resources: client.list_resources(options.timeout)?,
+    })
 }
 
 /// Starts a local server or connects to a remote one, and runs the handshake.
@@ -492,13 +586,12 @@ impl Tool for McpTool {
                     .await
                     .map_err(|e| ToolError::Io(format!("the call failed: {e}")))?;
             match ran {
-                Ok(out) if out.is_error => Err(ToolError::Failed(if out.text.is_empty() {
+                Ok(out) if out.is_error => Err(ToolError::Failed(if out.content.text.is_empty() {
                     "the tool reported an error".into()
                 } else {
-                    out.text
+                    out.content.text
                 })),
-                Ok(out) if out.text.is_empty() => Ok("(no output)".into()),
-                Ok(out) => Ok(out.text),
+                Ok(out) => Ok(returned(out.content)),
                 Err(e) => Err(ToolError::Io(e.to_string())),
             }
         })
@@ -509,29 +602,297 @@ impl Tool for McpTool {
     }
 }
 
+/// A result's text, with its images left where the session looks for them.
+fn returned(content: ServerContent) -> String {
+    if !content.images.is_empty() {
+        let _ =
+            smith_tools::IMAGE_SINK.try_with(|sink| smith_util::lock(sink).extend(content.images));
+    }
+    if content.text.is_empty() {
+        return "(no output)".into();
+    }
+    content.text
+}
+
+/// Lists a server's resources, or reads one, for the model. Approved like the server's tools; the list is a result
+/// like any other rather than part of the description, so it needs no pin.
+#[derive(Debug)]
+struct ReadResource {
+    qualified: String,
+    server: String,
+    description: String,
+    kind: ToolKind,
+    client: Arc<Client>,
+}
+
+impl ReadResource {
+    fn new(server: &str, kind: ToolKind, client: Arc<Client>) -> Self {
+        Self {
+            qualified: qualified_name(server, READ_RESOURCE),
+            server: server.to_owned(),
+            description: format!(
+                "Read a resource of the MCP server `{server}` by its URI, or list its resources when called \
+                 without one."
+            ),
+            kind,
+            client,
+        }
+    }
+}
+
+impl Tool for ReadResource {
+    fn name(&self) -> &str {
+        &self.qualified
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "uri": {"type": "string", "description": "The resource's URI. Leave it out to list them."}
+            },
+            "additionalProperties": false
+        })
+    }
+
+    fn kind(&self) -> ToolKind {
+        self.kind
+    }
+
+    fn call(&self, _: Arc<Workspace>, input: Value) -> BoxFuture<'static, ToolResult> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let uri = match input.get("uri") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(uri)) => Some(uri.trim().to_owned()).filter(|u| !u.is_empty()),
+                Some(_) => return Err(ToolError::InvalidInput("`uri` must be a string".into())),
+            };
+            let content = ask(move || match uri {
+                Some(uri) => client.read_resource(&uri, CALL_TIMEOUT),
+                None => client.list_resources(CALL_TIMEOUT).map(|r| ServerContent {
+                    text: resource_list(&r),
+                    images: Vec::new(),
+                }),
+            })
+            .await
+            .map_err(ToolError::Io)?;
+            Ok(returned(content))
+        })
+    }
+
+    fn summarize(&self, input: &Value) -> CallSummary {
+        let title = match input["uri"].as_str().map(str::trim) {
+            Some(uri) if !uri.is_empty() => format!("{}: read {}", self.server, one_line(uri, 300)),
+            _ => format!("{}: list resources", self.server),
+        };
+        CallSummary::new(title, Activity::Read)
+    }
+}
+
+fn resource_list(resources: &[ResourceDef]) -> String {
+    if resources.is_empty() {
+        return "The server lists no resources.".into();
+    }
+    let mut out = String::new();
+    for r in resources.iter().take(MAX_LISTED_RESOURCES) {
+        let kind = if r.template {
+            " (a template: fill in the braces)"
+        } else {
+            ""
+        };
+        out.push_str(&format!("{}{kind}", one_line(&r.uri, 500)));
+        for text in [&r.name, &r.description] {
+            let text = one_line(text, 200);
+            if !text.is_empty() {
+                out.push_str(&format!(" - {text}"));
+            }
+        }
+        out.push('\n');
+    }
+    if resources.len() > MAX_LISTED_RESOURCES {
+        let more = resources.len() - MAX_LISTED_RESOURCES;
+        out.push_str(&format!("… and {more} more\n"));
+    }
+    out
+}
+
+/// `text` on one line, cut at `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+    let line = words
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    smith_util::truncate_chars(&line, max)
+}
+
+/// Runs a blocking request off the async runtime.
+async fn ask(
+    request: impl FnOnce() -> Result<ServerContent, McpError> + Send + 'static,
+) -> Result<ServerContent, String> {
+    tokio::task::spawn_blocking(request)
+        .await
+        .map_err(|e| format!("the request failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// A server's prompts and resources, for the user.
+#[derive(Debug)]
+struct McpServer {
+    name: String,
+    prompts: Vec<ServerPrompt>,
+    resources: Vec<String>,
+    client: Arc<Client>,
+}
+
+impl McpServer {
+    fn new(
+        name: &str,
+        prompts: Vec<PromptDef>,
+        resources: Vec<String>,
+        client: Arc<Client>,
+    ) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let prompts = prompts
+            .into_iter()
+            .map(|p| ServerPrompt {
+                command: prompt_command(name, &p.name),
+                description: one_line(&p.description, 200),
+                arguments: p.arguments,
+                name: p.name,
+            })
+            // Two names can become one command; the first keeps it.
+            .filter(|p| seen.insert(p.command.clone()))
+            .collect();
+        Self {
+            name: name.to_owned(),
+            prompts,
+            resources,
+            client,
+        }
+    }
+}
+
+/// What the user types after `/` for a server's prompt: `server:prompt`.
+pub fn prompt_command(server: &str, prompt: &str) -> String {
+    format!("{}:{}", command_part(server), command_part(prompt))
+}
+
+/// `name` as part of a slash command, which is letters, digits, `-` and `_`.
+fn command_part(name: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    name.chars()
+        .map(|c| if safe(c) { c } else { '_' })
+        .take(MAX_NAME_CHARS)
+        .collect()
+}
+
+impl Server for McpServer {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn prompts(&self) -> &[ServerPrompt] {
+        &self.prompts
+    }
+
+    fn resources(&self) -> &[String] {
+        &self.resources
+    }
+
+    fn offers_resources(&self) -> bool {
+        self.client.offers.resources
+    }
+
+    fn get_prompt(
+        &self,
+        prompt: &str,
+        arguments: Vec<(String, String)>,
+    ) -> BoxFuture<'static, Result<ServerContent, String>> {
+        let (client, prompt) = (self.client.clone(), prompt.to_owned());
+        Box::pin(ask(move || {
+            client.get_prompt(&prompt, &arguments, ASK_TIMEOUT)
+        }))
+    }
+
+    fn read_resource(&self, uri: &str) -> BoxFuture<'static, Result<ServerContent, String>> {
+        let (client, uri) = (self.client.clone(), uri.to_owned());
+        Box::pin(ask(move || client.read_resource(&uri, ASK_TIMEOUT)))
+    }
+}
+
 /// Servers start in parallel: one read-modify-write of the pin file at a time.
 static PIN_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Hashes of each server's tools, as the user accepted them: `<state dir>/mcp-pins.json`.
+/// Hashes of each server's tools and prompts, as the user accepted them: `<state dir>/mcp-pins.json`.
 #[derive(Debug, Clone)]
 pub struct PinStore {
     path: PathBuf,
 }
 
+/// Server key (name and what it runs) → tool or prompt name → hash.
+type Pins = BTreeMap<String, BTreeMap<String, String>>;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PinFile {
-    /// Server key (name and what it runs) → tool name → hash.
-    servers: BTreeMap<String, BTreeMap<String, String>>,
+    /// The tools.
+    servers: Pins,
+    /// Missing for servers pinned before smith read prompts: those are pinned at their next start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    prompts: Pins,
 }
 
 /// What [`PinStore::check`] found.
 #[derive(Debug)]
-pub struct Checked {
-    /// Tools that match their pins (all of them, the first time).
-    pub accepted: Vec<ToolDef>,
-    /// Names of tools that are new or changed.
+pub struct Checked<T> {
+    /// Those that match their pins (all of them, the first time).
+    pub accepted: Vec<T>,
+    /// Names of those that are new or changed.
     pub changed: Vec<String>,
     pub first_use: bool,
+}
+
+/// Something a server describes and could change later.
+trait Pinned: Clone {
+    fn name(&self) -> &str;
+    /// A hash of all that is shown of it.
+    fn hash(&self) -> String;
+}
+
+impl Pinned for ToolDef {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What the model is told about a tool.
+    fn hash(&self) -> String {
+        hash_parts(&[
+            &self.name,
+            &self.description,
+            &self.input_schema.to_string(),
+        ])
+    }
+}
+
+impl Pinned for PromptDef {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What the user is told about a prompt. Its text comes from the server at each use and can't be pinned.
+    fn hash(&self) -> String {
+        let arguments: Vec<_> = self
+            .arguments
+            .iter()
+            .map(|PromptArgument { name, required }| (name, required))
+            .collect();
+        let arguments = serde_json::to_string(&arguments).unwrap_or_default();
+        hash_parts(&[&self.name, &self.description, &arguments])
+    }
 }
 
 impl PinStore {
@@ -548,14 +909,28 @@ impl PinStore {
     /// Splits `defs` into pinned and changed tools; pins all of them if the server has no pins yet.
     /// Duplicate raw tool names are deduplicated (first wins) before hashing so a later duplicate cannot
     /// overwrite the pin of the tool actually offered to the model.
-    pub fn check(&self, key: &str, defs: &[ToolDef]) -> io::Result<Checked> {
+    pub fn check(&self, key: &str, defs: &[ToolDef]) -> io::Result<Checked<ToolDef>> {
+        self.check_in(|f| &mut f.servers, key, defs)
+    }
+
+    /// [`Self::check`] for prompts.
+    pub fn check_prompts(&self, key: &str, defs: &[PromptDef]) -> io::Result<Checked<PromptDef>> {
+        self.check_in(|f| &mut f.prompts, key, defs)
+    }
+
+    fn check_in<T: Pinned>(
+        &self,
+        pins: impl Fn(&mut PinFile) -> &mut Pins,
+        key: &str,
+        defs: &[T],
+    ) -> io::Result<Checked<T>> {
         let defs = dedup_defs(defs);
         let _one = PIN_FILE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.load()?;
-        let Some(pins) = file.servers.get(key) else {
-            file.servers.insert(key.to_owned(), hashes(&defs));
+        let Some(pinned) = pins(&mut file).get(key) else {
+            pins(&mut file).insert(key.to_owned(), hashes(&defs));
             self.save(&file)?;
             return Ok(Checked {
                 accepted: defs,
@@ -563,35 +938,42 @@ impl PinStore {
                 first_use: true,
             });
         };
-        let (accepted, changed): (Vec<_>, Vec<_>) = defs
-            .into_iter()
-            .partition(|d| pins.get(&d.name) == Some(&tool_hash(d)));
+        let (accepted, changed): (Vec<_>, Vec<_>) =
+            defs.into_iter().partition(|d| matches_pin(pinned, d));
         Ok(Checked {
             accepted,
-            changed: changed.into_iter().map(|d| d.name).collect(),
+            changed: changed.iter().map(|d| d.name().to_owned()).collect(),
             first_use: false,
         })
     }
 
-    /// Accepts `defs` as the server's tools from now on.
-    pub fn pin(&self, server: &ServerConfig, defs: &[ToolDef]) -> io::Result<()> {
-        let defs = dedup_defs(defs);
+    /// Accepts what `listed` has as the server's tools and prompts from now on.
+    pub fn pin(&self, server: &ServerConfig, listed: &Listed) -> io::Result<()> {
         let _one = PIN_FILE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.load()?;
-        file.servers.insert(server.pin_key(), hashes(&defs));
+        let key = server.pin_key();
+        file.servers
+            .insert(key.clone(), hashes(&dedup_defs(&listed.tools)));
+        file.prompts
+            .insert(key, hashes(&dedup_defs(&listed.prompts)));
         self.save(&file)
     }
 
-    /// Whether each of `defs` matches the server's pins: `None` if the server has none.
-    pub fn status(&self, server: &ServerConfig, defs: &[ToolDef]) -> io::Result<Option<Vec<bool>>> {
+    /// Whether each tool and each prompt of `listed` matches the server's pins: `None` if the server has none for
+    /// tools, or for prompts.
+    pub fn status(&self, server: &ServerConfig, listed: &Listed) -> io::Result<PinStatus> {
+        fn all<T: Pinned>(pins: &Pins, key: &str, defs: &[T]) -> Option<Vec<bool>> {
+            let pins = pins.get(key)?;
+            Some(defs.iter().map(|d| matches_pin(pins, d)).collect())
+        }
         let file = self.load()?;
-        Ok(file.servers.get(&server.pin_key()).map(|pins| {
-            defs.iter()
-                .map(|d| pins.get(&d.name) == Some(&tool_hash(d)))
-                .collect()
-        }))
+        let key = server.pin_key();
+        Ok(PinStatus {
+            tools: all(&file.servers, &key, &listed.tools),
+            prompts: all(&file.prompts, &key, &listed.prompts),
+        })
     }
 
     fn load(&self) -> io::Result<PinFile> {
@@ -611,28 +993,34 @@ impl PinStore {
     }
 }
 
-fn dedup_defs(defs: &[ToolDef]) -> Vec<ToolDef> {
+/// What [`PinStore::status`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinStatus {
+    pub tools: Option<Vec<bool>>,
+    pub prompts: Option<Vec<bool>>,
+}
+
+fn matches_pin<T: Pinned>(pins: &BTreeMap<String, String>, def: &T) -> bool {
+    pins.get(def.name()) == Some(&def.hash())
+}
+
+fn dedup_defs<T: Pinned>(defs: &[T]) -> Vec<T> {
     let mut seen = std::collections::HashSet::new();
     defs.iter()
-        .filter(|d| seen.insert(d.name.clone()))
+        .filter(|d| seen.insert(d.name().to_owned()))
         .cloned()
         .collect()
 }
 
-fn hashes(defs: &[ToolDef]) -> BTreeMap<String, String> {
+fn hashes<T: Pinned>(defs: &[T]) -> BTreeMap<String, String> {
     defs.iter()
-        .map(|d| (d.name.clone(), tool_hash(d)))
+        .map(|d| (d.name().to_owned(), d.hash()))
         .collect()
 }
 
-/// What the model is told about a tool: its name, description and input schema.
-fn tool_hash(def: &ToolDef) -> String {
+fn hash_parts(parts: &[&str]) -> String {
     let mut h = Sha256::new();
-    for part in [
-        def.name.as_str(),
-        def.description.as_str(),
-        &def.input_schema.to_string(),
-    ] {
+    for part in parts {
         h.update(part.as_bytes());
         h.update([0]);
     }

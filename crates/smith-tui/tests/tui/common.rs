@@ -53,6 +53,7 @@ pub(crate) fn session_with(
             compact_when_full: false,
             pack: false,
             fresh_steps: false,
+            images: false,
         },
     )
 }

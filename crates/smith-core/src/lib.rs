@@ -48,7 +48,9 @@ pub use goal::{BLOCKED_MARK, DONE_MARK, Goal, GoalOutcome, GoalReport, GoalState
 pub use hooks::{Hooks, MAX_PROMPT_END_RETRIES};
 pub use prompt::{AGENTS_MD_MAX_BYTES, INSTRUCTION_FILES, PLAN_MODE, system_prompt};
 pub use rewind::{PromptMark, RewindPoint, Rewound};
-pub use session::{Price, RoleModel, RoleModels, Session, SessionConfig, SessionTemplate};
+pub use session::{
+    PreparedPrompt, Price, RoleModel, RoleModels, Session, SessionConfig, SessionTemplate,
+};
 pub use skills::{PROJECT_SKILLS_DIR, SKILL_TOOL, Skill, Skills, load_skills};
 pub use smith_providers::Usage;
 pub use sources::Sources;

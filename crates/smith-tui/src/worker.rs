@@ -7,7 +7,7 @@ use smith_core::{
 };
 use tokio::sync::mpsc;
 
-use crate::mentions::{attach_mentions, listed_paths};
+use crate::mentions::{attach_mentions, attach_resources, listed_paths};
 use smith_core::blocking;
 
 use crate::{Choice, Entry, Host, Mode, WorktreeCommand, shell, transcript};
@@ -422,9 +422,10 @@ async fn handle_reload(
 
 async fn handle_list_files(session: &Session, out: &mpsc::UnboundedSender<Report>) {
     let workspace = session.workspace().clone();
-    let files = tokio::task::spawn_blocking(move || listed_paths(&workspace))
+    let mut files = tokio::task::spawn_blocking(move || listed_paths(&workspace))
         .await
         .unwrap_or_default();
+    files.extend(session.server_resources());
     let _ = out.send(Report::Files(files));
 }
 
@@ -647,24 +648,48 @@ async fn run_prompt_job(
     cancel: CancellationToken,
     out: &mpsc::UnboundedSender<Report>,
 ) {
-    // A custom command: its template, filled in; rewinding brings back what was typed.
-    let commands = blocking(|| session.custom_commands());
-    let smith_core::ExpandedPrompt {
+    // A custom command or a server's prompt, filled in; rewinding brings back what was typed.
+    let prepared = match session.prepare_prompt(prompt, &cancel).await {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            let _ = out.send(Report::Finished(Err(e)));
+            return;
+        }
+    };
+    let smith_core::PreparedPrompt {
         prompt,
         command,
         typed,
-    } = commands.prompt_for(prompt);
-    if let Some(command) = command.filter(|c| c.source != smith_core::CommandSource::Builtin) {
+        images: mut prompt_images,
+    } = prepared;
+    let from = command.as_ref().and_then(|c| match c.source {
+        smith_core::CommandSource::Builtin => None,
+        smith_core::CommandSource::Server => Some("its MCP server, which wrote it".to_owned()),
+        smith_core::CommandSource::Project | smith_core::CommandSource::User => {
+            Some(c.path.display().to_string())
+        }
+    });
+    if let (Some(command), Some(from)) = (&command, from) {
         let _ = out.send(Report::Note(format!(
-            "/{}: the prompt from {}",
-            command.name,
-            command.path.display()
+            "/{}: the prompt from {from}",
+            command.name
         )));
     }
     // Expand `@mentions` only from what the user actually typed, never from an untrusted custom
     // command template.
     let mentions_source = typed.as_deref().unwrap_or(&prompt);
-    let (sent, attached, images) = blocking(|| attach_mentions(session, &prompt, mentions_source));
+    let (mut sent, mut attached, mut images) =
+        blocking(|| attach_mentions(session, &prompt, mentions_source));
+    attach_resources(
+        session,
+        mentions_source,
+        &cancel,
+        &mut sent,
+        &mut attached,
+        &mut images,
+    )
+    .await;
+    images.append(&mut prompt_images);
     if let Some(typed) = &typed {
         session.label_next_prompt(typed);
     } else if !attached.is_empty() {

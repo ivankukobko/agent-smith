@@ -22,6 +22,7 @@ mod setup;
 mod trust;
 mod tui;
 mod update;
+mod web_search;
 mod worktree;
 
 #[derive(Debug, Parser)]
@@ -634,7 +635,7 @@ fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<
             timeout: smith_mcp::START_TIMEOUT,
         };
         let listed = smith_mcp::list_server(server, &options);
-        let (info, defs) = match listed {
+        let listed = match listed {
             Ok(x) => x,
             Err(smith_mcp::McpError::Unauthorized(why)) => {
                 writeln!(
@@ -651,43 +652,67 @@ fn mcp(out: &mut impl Write, opts: &LoadOptions, command: McpCommand) -> Result<
         };
         match (&command, &pins) {
             (McpCommand::Pin { .. }, Some(pins)) => {
-                pins.pin(server, &defs)?;
+                pins.pin(server, &listed)?;
                 writeln!(
                     out,
-                    "{} ({info}): pinned {} tool(s)",
+                    "{} ({}): pinned {} tool(s) and {} prompt(s)",
                     server.name,
-                    defs.len()
+                    listed.info,
+                    listed.tools.len(),
+                    listed.prompts.len()
                 )?;
             }
             (McpCommand::Pin { .. }, None) => bail!("no state directory to keep pins in"),
             (McpCommand::Login { .. } | McpCommand::Logout { .. }, _) => {}
             (McpCommand::List, _) => {
                 let status = match &pins {
-                    Some(p) => p.status(server, &defs)?,
-                    None => None,
+                    Some(p) => p.status(server, &listed)?,
+                    None => smith_mcp::PinStatus::default(),
                 };
                 let how = server.how(sandbox.is_some());
                 writeln!(
                     out,
-                    "{} ({info}; {how}){}",
+                    "{} ({}; {how}){}",
                     server.name,
-                    if status.is_none() {
+                    listed.info,
+                    if status.tools.is_none() {
                         " — not pinned yet"
                     } else {
                         ""
                     }
                 )?;
-                for (i, def) in defs.iter().enumerate() {
-                    let mark = match status.as_ref().map(|s| s[i]) {
-                        Some(true) | None => "",
-                        Some(false) => "  [new or changed: withheld until `smith mcp pin`]",
-                    };
-                    let first = def.description.lines().next().unwrap_or_default();
+                let mark = |status: &Option<Vec<bool>>, i: usize| match status {
+                    Some(s) if !s[i] => "  [new or changed: withheld until `smith mcp pin`]",
+                    _ => "",
+                };
+                let first = |description: &str| {
+                    let line = description.lines().next().unwrap_or_default();
+                    line.chars().take(160).collect::<String>()
+                };
+                for (i, def) in listed.tools.iter().enumerate() {
                     writeln!(
                         out,
-                        "  {}{mark}\n      {}",
+                        "  {}{}\n      {}",
                         smith_mcp::qualified_name(&server.name, &def.name),
-                        first.chars().take(160).collect::<String>()
+                        mark(&status.tools, i),
+                        first(&def.description)
+                    )?;
+                }
+                for (i, def) in listed.prompts.iter().enumerate() {
+                    writeln!(
+                        out,
+                        "  /{} (a prompt){}\n      {}",
+                        smith_mcp::prompt_command(&server.name, &def.name),
+                        mark(&status.prompts, i),
+                        first(&def.description)
+                    )?;
+                }
+                if !listed.resources.is_empty() {
+                    writeln!(
+                        out,
+                        "  {} resource(s), attached with @{}:<uri>",
+                        listed.resources.len(),
+                        server.name
                     )?;
                 }
             }

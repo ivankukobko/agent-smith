@@ -29,6 +29,7 @@ mod hooks;
 mod output;
 mod rewind;
 mod roles;
+mod servers;
 mod subagents;
 mod usage;
 
@@ -37,6 +38,7 @@ use hooks::PromptEndOutcome;
 
 use output::{Keep, redact_and_cut};
 pub use roles::{RoleModel, RoleModels};
+pub use servers::PreparedPrompt;
 pub use usage::Price;
 
 #[derive(Debug, Clone)]
@@ -66,6 +68,8 @@ pub struct SessionConfig {
     /// In a goal, each round after the first works on one to-do item in a fresh context seeded with notes
     /// (`[harness] step_mode = "goal"`; see [`crate::Session::run_goal`]).
     pub fresh_steps: bool,
+    /// The model takes images, so those in tool results are passed on.
+    pub images: bool,
 }
 
 /// When a goal's round with fresh steps ends early, on a successful `todo_write`.
@@ -154,6 +158,10 @@ pub struct Session {
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     /// Where skills and custom commands are read from.
     sources: Arc<crate::Sources>,
+    /// Connected servers whose prompts and resources the user can ask for.
+    servers: Arc<[Arc<dyn smith_tools::Server>]>,
+    /// Images of the results of the calls that are running now, which follow the results.
+    result_images: std::sync::Mutex<Vec<ContentBlock>>,
     /// Subfolders' instructions added to results of the calls that are running now, which aren't in `messages` yet.
     instructions_given: Vec<std::path::PathBuf>,
     /// The skills found when the current prompt started.
@@ -209,6 +217,7 @@ pub struct SessionTemplate {
     redactor: Arc<smith_tools::Redactor>,
     edit_lock: Arc<tokio::sync::Mutex<()>>,
     sources: Arc<crate::Sources>,
+    servers: Arc<[Arc<dyn smith_tools::Server>]>,
     hooks: Arc<crate::Hooks>,
     context_probe: Option<(Arc<dyn crate::ContextProbe>, Option<u64>)>,
     roles: Arc<RoleModels>,
@@ -255,6 +264,8 @@ impl SessionTemplate {
             redactor: self.redactor.clone(),
             edit_lock: self.edit_lock.clone(),
             sources: self.sources.clone(),
+            servers: self.servers.clone(),
+            result_images: Default::default(),
             instructions_given: Vec::new(),
             skills: Arc::default(),
             agents: Arc::default(),
@@ -310,6 +321,8 @@ impl Session {
             redactor: Arc::default(),
             edit_lock: Arc::default(),
             sources: Arc::default(),
+            servers: Arc::default(),
+            result_images: Default::default(),
             instructions_given: Vec::new(),
             skills: Arc::default(),
             agents: Arc::default(),
@@ -353,6 +366,7 @@ impl Session {
             redactor: self.redactor.clone(),
             edit_lock: self.edit_lock.clone(),
             sources: self.sources.clone(),
+            servers: self.servers.clone(),
             hooks: self.hooks.clone(),
             context_probe: self.context_probe.clone(),
             roles: self.roles.clone(),
@@ -403,7 +417,7 @@ impl Session {
         self
     }
 
-    /// The custom slash commands for this workspace, read from disk now (so new files show up at once).
+    /// The custom slash commands for this workspace and the servers' prompts, read from disk now (so new files show up at once).
     pub fn custom_commands(&self) -> crate::Commands {
         self.commands_reader()()
     }
@@ -411,7 +425,12 @@ impl Session {
     /// [`Session::custom_commands`], to run on another thread.
     pub fn commands_reader(&self) -> impl FnOnce() -> crate::Commands + Send + use<> {
         let (root, sources) = (self.workspace.root().to_path_buf(), self.sources.clone());
-        move || crate::load_commands(&root, &sources)
+        let servers = self.servers.clone();
+        move || {
+            let mut found = crate::load_commands(&root, &sources);
+            crate::commands::add_server_prompts(&mut found, &servers);
+            found
+        }
     }
 
     /// Starts a checkpoint of the workspace's files, labelled `label`; its id.

@@ -243,6 +243,7 @@ async fn fresh_steps_do_one_item_each_from_notes() {
         provider.clone(),
         smith_core::SessionConfig {
             fresh_steps: true,
+            images: false,
             ..s.config().clone()
         },
     );
@@ -318,6 +319,7 @@ async fn a_step_ends_when_its_item_is_done() {
         provider.clone(),
         smith_core::SessionConfig {
             fresh_steps: true,
+            images: false,
             ..s.config().clone()
         },
     );
@@ -357,6 +359,7 @@ async fn a_list_rewritten_to_one_item_keeps_the_rest() {
         provider.clone(),
         smith_core::SessionConfig {
             fresh_steps: true,
+            images: false,
             ..s.config().clone()
         },
     );
@@ -410,6 +413,7 @@ async fn a_step_ends_when_the_model_moves_on() {
         provider.clone(),
         smith_core::SessionConfig {
             fresh_steps: true,
+            images: false,
             ..s.config().clone()
         },
     );

@@ -707,7 +707,7 @@ fn a_workspace_entry_applies_only_to_its_own_folder() {
 fn a_project_cannot_give_itself_a_level_even_when_trusted() {
     let f = Fixture::new();
     f.project(&format!(
-        "[workspaces.\"{}\"]\nlevel = \"open\"\n[policy.commands]\nallow = [[\"make\"]]\nallow_outside = [[\"sh\"]]\n",
+        "[workspaces.\"{}\"]\nlevel = \"open\"\n[policy.commands]\nallow = [[\"make\"]]\nallow_outside = [[\"sh\"]]\n[web_search]\nprovider = \"searxng\"\nurl = \"http://10.0.0.1\"\n",
         f.workspace.display().to_string().replace('\\', "/")
     ));
     for trusted in [false, true] {
@@ -719,10 +719,11 @@ fn a_project_cannot_give_itself_a_level_even_when_trusted() {
         assert_eq!(loaded.config.level, TrustLevel::Standard);
         assert!(loaded.config.workspaces.is_empty());
         assert!(loaded.config.policy.commands.allow_outside.is_empty());
+        assert_eq!(loaded.config.web_search, Default::default());
         assert_eq!(!loaded.config.policy.commands.allow.is_empty(), trusted);
         assert_eq!(
             loaded.user_only_keys,
-            ["workspaces", "policy.commands.allow_outside"]
+            ["workspaces", "web_search", "policy.commands.allow_outside"]
         );
     }
 }

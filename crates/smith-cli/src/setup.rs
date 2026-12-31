@@ -125,6 +125,10 @@ pub(crate) fn build_session_with(
     let sandbox_for_diff = sandbox.clone();
     let has_sandbox = sandbox.is_some();
     let mut tools = smith_tools::default_tools(sandbox, config.sandbox.allow_unsandboxed);
+    match crate::web_search::tool(&config.web_search) {
+        Ok(search) => tools.extend(search.map(|s| Arc::new(s) as Arc<dyn smith_tools::Tool>)),
+        Err(why) => notices.push(format!("web_search is off: {why}")),
+    }
     // Commands can't create `.git/hooks` / `.git/config` in the sandbox; smith makes new repositories itself.
     if has_sandbox {
         tools.push(Arc::new(crate::git_init::GitInit));
@@ -183,6 +187,7 @@ pub(crate) fn build_session_with(
     )
     .with_role_models(roles)
     .with_deferred_tools(deferred)
+    .with_servers(mcp.servers)
     .with_sources(smith_core::Sources {
         config_dir: opts.user_dir.clone(),
         home: opts.home.clone(),
@@ -391,8 +396,8 @@ pub(crate) fn start_mcp(
     }
     if servers.is_empty() {
         return smith_mcp::Started {
-            tools: Vec::new(),
             notices,
+            ..smith_mcp::Started::default()
         };
     }
     let pins = state_dir().map(|s| smith_mcp::PinStore::new(&s));
@@ -539,6 +544,8 @@ pub(crate) struct ModelSetup {
     pub pack: bool,
     /// Whether a goal's rounds each start a fresh context (`[harness] step_mode`, or the model's own).
     pub fresh_steps: bool,
+    /// Whether images in tool results are passed on.
+    pub images: bool,
 }
 
 impl ModelSetup {
@@ -560,6 +567,7 @@ impl ModelSetup {
             compact_when_full: self.compact_when_full,
             pack: self.pack,
             fresh_steps: self.fresh_steps,
+            images: self.images,
         }
     }
 }
@@ -638,6 +646,9 @@ pub(crate) fn model_setup(
             .for_model(model_info.and_then(|m| m.harness.as_ref()))
             .step_mode
             == smith_config::StepMode::Goal,
+        images: model_info
+            .and_then(|m| m.supports_images)
+            .unwrap_or(provider_cfg.kind != smith_config::ProviderKind::OpenaiCompatible),
     })
 }
 

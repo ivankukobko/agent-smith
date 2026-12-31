@@ -723,6 +723,72 @@ async fn exec_runs_custom_commands() {
     assert_eq!(last_user(1), "Summarise yesterday's commits.");
 }
 
+/// `web_search` is there once a service is configured. It asks like a fetch, so nobody to ask means no search, and
+/// runs when the service's host is allowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_goes_to_the_configured_service_when_allowed() {
+    let search = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"rust news\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    for allowed in [true, false] {
+        let results = r#"{"results":[{"title":"Found","url":"https://a.example/","content":"x"}]}"#;
+        let service = FakeServer::start(vec![Reply::status(200, results)])
+            .await
+            .expect("service");
+        let server = FakeServer::start_model_api(vec![Reply::sse(search), Reply::sse(ANSWER)])
+            .await
+            .expect("server");
+        let allow = if allowed {
+            "[policy.web]\nallow = [\"127.0.0.1\"]\n"
+        } else {
+            ""
+        };
+        let config = format!(
+            "[web_search]\nprovider = \"searxng\"\nurl = \"{}\"\n{allow}",
+            service.url
+        );
+        let fx = fixture(&server.url, &config);
+        let out = smith(&fx.work, &fx.user, &["exec", "search"]).await;
+        assert!(out.status.success(), "{out:?}");
+        let requests = server.requests();
+        let tools = requests[0].json()["tools"].to_string();
+        assert!(tools.contains("web_search"), "{tools}");
+        let result = requests[1].json()["messages"].to_string();
+        assert_eq!(result.contains("1. Found"), allowed, "{result}");
+        assert_eq!(service.requests().len(), usize::from(allowed));
+    }
+}
+
+/// A server's prompt runs by name, filled in by the server in its sandbox; a missing argument stops before any model
+/// call.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_runs_a_servers_prompt() {
+    let server = FakeServer::start_model_api(vec![Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let fx = fixture(
+        &server.url,
+        "[mcp_servers.fake]\ncommand = \"bash\"\nargs = [\"server.sh\"]\nenv = { FAKE_CAPS = \"prompts\" }\n",
+    );
+    let script = include_str!("../../smith-mcp/tests/fake-server.sh");
+    fs::write(fx.work.join("server.sh"), script).expect("write");
+    let out = smith(&fx.work, &fx.user, &["exec", "/fake:greet"]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("needs `who`"),
+        "{stderr}"
+    );
+    assert!(server.requests().is_empty());
+    let out = smith(&fx.work, &fx.user, &["exec", "/fake:greet", "Ann"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let body = server.requests()[0].json();
+    let sent = body["messages"].as_array().and_then(|m| m.last());
+    let sent = sent.and_then(|m| m["content"].as_str()).unwrap_or_default();
+    assert!(sent.ends_with("not me.\n\nGreet Ann."), "{sent}");
+}
+
 /// `echo made-$(echo it)`: a line the parser can't read, which shows whether it ran.
 #[cfg(unix)]
 const UNREADABLE: &str = concat!(

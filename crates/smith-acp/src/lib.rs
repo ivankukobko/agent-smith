@@ -963,14 +963,6 @@ impl Shared {
 /// The commands smith itself answers in an editor; a custom command can't take their names.
 const BUILTIN_COMMANDS: [&str; 3] = ["goal", "compact", "context"];
 
-/// Reads the workspace's custom commands and the user's.
-async fn custom_commands(session: &Session) -> smith_core::Commands {
-    let template = session.commands_reader();
-    tokio::task::spawn_blocking(template)
-        .await
-        .unwrap_or_default()
-}
-
 /// Saves the conversation after a prompt and tells the client its title and when it was last active.
 async fn save(slot: &Slot, session_id: &acp::SessionId, updates: &Updates<'_>) {
     let Some(store) = slot.store.clone() else {
@@ -1027,7 +1019,7 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
         cx,
         session_id,
         parts,
-        images,
+        mut images,
         cancel,
         notices,
     } = job;
@@ -1045,11 +1037,14 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
     let builtin =
         smith_core::split_command(typed_text).filter(|(name, _)| BUILTIN_COMMANDS.contains(name));
     let expanded = match builtin {
-        // Reading the command files is only worth it for a line that could name one.
-        None if smith_core::split_command(typed_text).is_some() => {
-            custom_commands(&session).await.expand(typed_text)
-        }
-        _ => None,
+        None => match session.prepare_prompt(typed_text.to_owned(), cancel).await {
+            Ok(prepared) => Some(prepared),
+            Err(_) if cancel.is_cancelled() => {
+                return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
+            }
+            Err(e) => return Err(error(ErrorCode::INTERNAL_ERROR, e)),
+        },
+        Some(_) => None,
     };
     // A custom command's prompt runs as a prompt, even if it starts with "/goal" (as in the TUI and exec).
     let goal = match builtin {
@@ -1105,8 +1100,9 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
     }
     let full_text = format!(
         "{}{embedded_context}",
-        expanded.as_deref().unwrap_or(typed_text)
+        expanded.as_ref().map_or(typed_text, |p| p.prompt.as_str())
     );
+    images.extend(expanded.into_iter().flat_map(|p| p.images));
     let report = match &goal {
         Some(goal) => session
             .run_goal(goal, &mut on_event, cancel)
