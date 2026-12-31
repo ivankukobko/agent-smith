@@ -85,19 +85,13 @@ pub(crate) fn build_session_with(
         .default_model
         .clone()
         .ok_or_else(|| anyhow!("{NO_MODEL}"))?;
-    let ModelSetup {
-        provider,
-        model,
-        context_window,
-        configured_context,
-        max_output_tokens,
-        price,
-        effort,
-        auto_compact_at,
-        compact_when_full,
-        pack,
-        fresh_steps,
-    } = model_setup(&config, &model_ref, discovered_context)?;
+    let (roles, unusable) = crate::models::Roles::set_up(&mut config);
+    notices.extend(unusable);
+    let role_notices = crate::models::role_notices(&config, &model_ref);
+    notices.extend(role_notices.iter().cloned());
+    let model_setup = model_setup(&config, &model_ref, discovered_context)?;
+    let provider = model_setup.provider.clone();
+    let configured_context = model_setup.configured_context;
     let context_probe = crate::models::context_probe(&config, &model_ref, configured_context);
 
     let root = smith_core::find_workspace_root(&opts.cwd);
@@ -162,6 +156,9 @@ pub(crate) fn build_session_with(
             .map(|d| d.join(smith_config::CONFIG_FILE)),
         mode: std::sync::Mutex::new(smith_core::Mode::Approval(config.approval)),
         model: std::sync::Mutex::new(model_ref.clone()),
+        plan_model: roles.plan,
+        own_model: std::sync::Mutex::default(),
+        told: std::sync::Mutex::new(role_notices),
         tool_names: tool_names.iter().map(|&n| n.to_owned()).collect(),
         sandbox_note: std::sync::Mutex::new(sandbox_note),
         sandbox: std::sync::Mutex::new(sandbox_for_diff),
@@ -182,20 +179,9 @@ pub(crate) fn build_session_with(
         Arc::new(workspace),
         Arc::new(policy),
         approver,
-        SessionConfig {
-            model,
-            system_prompt,
-            limits: config.limits.clone(),
-            max_output_tokens,
-            context_window: Some(context_window),
-            price,
-            effort,
-            auto_compact_at,
-            compact_when_full,
-            pack,
-            fresh_steps,
-        },
+        model_setup.session_config(system_prompt, config.limits.clone()),
     )
+    .with_role_models(roles.background)
     .with_deferred_tools(deferred)
     .with_sources(smith_core::Sources {
         config_dir: opts.user_dir.clone(),
@@ -555,6 +541,29 @@ pub(crate) struct ModelSetup {
     pub fresh_steps: bool,
 }
 
+impl ModelSetup {
+    /// The session settings for this model.
+    pub fn session_config(
+        self,
+        system_prompt: String,
+        limits: smith_config::Limits,
+    ) -> SessionConfig {
+        SessionConfig {
+            model: self.model,
+            system_prompt,
+            limits,
+            max_output_tokens: self.max_output_tokens,
+            context_window: Some(self.context_window),
+            price: self.price,
+            effort: self.effort,
+            auto_compact_at: self.auto_compact_at,
+            compact_when_full: self.compact_when_full,
+            pack: self.pack,
+            fresh_steps: self.fresh_steps,
+        }
+    }
+}
+
 /// Builds the provider for `model_ref`. `discovered_context` is what a local server reported, used when the
 /// config doesn't say.
 pub(crate) fn model_setup(
@@ -594,6 +603,13 @@ pub(crate) fn model_setup(
         None => provider,
     };
     let known = smith_config::known_model(provider_cfg.kind, model);
+    // The model that writes this one's summaries, when that is another: what matters is how slow it is.
+    let summarizer = config
+        .models
+        .compact
+        .as_deref()
+        .and_then(|id| config.providers.get(id.split_once('/')?.0))
+        .unwrap_or(provider_cfg);
     let price = price(model_info, known);
     let context_window = model_info
         .and_then(|m| m.context_window)
@@ -616,7 +632,7 @@ pub(crate) fn model_setup(
         effort: model_info.and_then(|m| m.effort),
         auto_compact_at: auto_compact_at(&config.compaction),
         compact_when_full: config.compaction.auto != smith_config::AutoCompact::Never,
-        pack: packs(&config.compaction, provider_cfg),
+        pack: packs(&config.compaction, summarizer),
         fresh_steps: config
             .harness
             .for_model(model_info.and_then(|m| m.harness.as_ref()))

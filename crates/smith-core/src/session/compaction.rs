@@ -15,7 +15,7 @@ const NOTES_PERCENT: u64 = 15;
 /// unknown. More than a pack's: nothing else from before is sent.
 const STEP_NOTES_PERCENT: u64 = 25;
 const STEP_NOTES_BYTES: usize = 8000;
-use crate::context::request_bytes;
+use crate::context::{ContextBudget, request_bytes};
 use crate::{AgentEvent, CoreError, StopReason};
 
 impl Session {
@@ -48,6 +48,7 @@ impl Session {
             |s: &Self, bytes: usize| s.budget.as_ref().map_or(bytes as u64, |b| b.tokens(bytes));
         // What the model knows now, an earlier summary included.
         let sent = self.sent_messages();
+        let role = self.roles.compact.clone();
         let before_tokens = tokens(self, request_bytes(&system, &tools, &sent));
         // The conversation goes as a transcript in one message, with the instructions as the system prompt:
         // small models otherwise tend to summarize the instructions (the last message) instead.
@@ -55,7 +56,15 @@ impl Session {
         let request_text = |t: &str| crate::compact::request_text(t, focus);
         let system = crate::compact::COMPACT_SYSTEM.to_owned();
         let mut bytes = system.len() + request_text(&transcript).len();
-        if let Some(budget) = &self.budget {
+        // The summary has to fit the window of the model that writes it.
+        let budget = match &role {
+            Some(role) => role
+                .window()
+                .await
+                .map(|w| ContextBudget::new(w, role.config.max_output_tokens)),
+            None => self.budget.clone(),
+        };
+        if let Some(budget) = &budget {
             let available = budget.input_budget();
             // Leave out the start until it fits; the latest part matters most for going on.
             while budget.tokens(bytes) > available {
@@ -71,15 +80,20 @@ impl Session {
                 bytes = system.len() + request_text(&transcript).len();
             }
         }
+        let (provider, writer) = match &role {
+            Some(role) => (&role.provider, &role.config),
+            None => (&self.provider, &self.config),
+        };
+        let price = writer.price;
         let request = ChatRequest {
-            model: self.config.model.clone(),
+            model: writer.model.clone(),
             system,
             messages: vec![Message::user_text(request_text(&transcript))],
             tools: Vec::new(),
-            max_output_tokens: self.config.max_output_tokens,
-            effort: self.config.effort,
+            max_output_tokens: writer.max_output_tokens,
+            effort: writer.effort,
         };
-        let mut stream = self.provider.stream(request);
+        let mut stream = provider.stream(request);
         let mut summary = String::new();
         let mut usage = Usage::default();
         loop {
@@ -87,7 +101,7 @@ impl Session {
                 biased;
                 () = cancel.cancelled() => {
                     // Whatever the provider reported so far was still billed, and the limits must see it.
-                    self.add_usage(usage);
+                    self.add_usage_at(usage, price);
                     return Err(CoreError::Compact("cancelled; the conversation is unchanged".into()));
                 }
                 next = stream.next() => next,
@@ -95,7 +109,7 @@ impl Session {
             match next {
                 None => break,
                 Some(Err(e)) => {
-                    self.add_usage(usage);
+                    self.add_usage_at(usage, price);
                     return Err(e.into());
                 }
                 Some(Ok(StreamEvent::TextDelta(delta))) => summary.push_str(&delta),
@@ -104,10 +118,13 @@ impl Session {
             }
         }
         drop(stream);
-        if let Some(budget) = &mut self.budget {
+        // What another model counts says nothing about this one's tokens.
+        if role.is_none()
+            && let Some(budget) = &mut self.budget
+        {
             budget.observe(bytes, usage.input_tokens);
         }
-        self.add_usage(usage);
+        self.add_usage_at(usage, price);
         let summary = summary.trim().to_owned();
         if summary.is_empty() {
             return Err(CoreError::Compact(

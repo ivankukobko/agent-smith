@@ -372,28 +372,25 @@ impl Slot {
                 controls
                     .set_mode(value, session)
                     .map_err(|e| invalid(format!("cannot switch to {value}: {e}")))?;
-                lock(&self.choices).mode = value.to_owned();
+                let model = controls.model();
+                let mut choices = lock(&self.choices);
+                choices.mode = value.to_owned();
+                // Plan mode can have a model of its own.
+                if let Some(id) = model
+                    && id != choices.model
+                {
+                    return Ok(switched(&mut choices, id, session));
+                }
             }
             (controls::MODEL, Some(controls)) => {
                 controls
                     .switch_model(value, session)
                     .map_err(|e| invalid(format!("cannot switch to {value}: {e}")))?;
-                {
-                    let mut choices = lock(&self.choices);
-                    choices.model = value.to_owned();
-                    // The new model's own setting.
-                    choices.effort = session.config().effort;
-                }
-                // The editor's context meter shows the old model's window until the next answer otherwise.
-                let tokens = session.context_tokens();
-                if let Some(window) = session.config().context_window
-                    && tokens > 0
-                {
-                    return Ok(Some(acp::SessionUpdate::UsageUpdate(
-                        acp::UsageUpdate::new(tokens, window)
-                            .cost(session.cost_usd().map(|usd| acp::Cost::new(usd, "USD"))),
-                    )));
-                }
+                return Ok(switched(
+                    &mut lock(&self.choices),
+                    value.to_owned(),
+                    session,
+                ));
             }
             (controls::EFFORT, _) => {
                 let effort = controls::parse_effort(value).map_err(invalid)?;
@@ -404,6 +401,24 @@ impl Slot {
         }
         Ok(None)
     }
+}
+
+/// Records that `session` is on model `id` now; what to tell the editor.
+fn switched(
+    choices: &mut controls::Choices,
+    id: String,
+    session: &Session,
+) -> Option<acp::SessionUpdate> {
+    choices.model = id;
+    // The new model's own setting.
+    choices.effort = session.config().effort;
+    // The editor's context meter shows the old model's window until the next answer otherwise.
+    let tokens = session.context_tokens();
+    let window = session.config().context_window.filter(|_| tokens > 0)?;
+    Some(acp::SessionUpdate::UsageUpdate(
+        acp::UsageUpdate::new(tokens, window)
+            .cost(session.cost_usd().map(|usd| acp::Cost::new(usd, "USD"))),
+    ))
 }
 
 fn unknown_session(id: &acp::SessionId) -> Error {
@@ -688,14 +703,19 @@ impl Shared {
         let notices = self.notices.load(Ordering::Relaxed);
         let cx = cx.clone();
         cx.clone().spawn(async move {
-            if let Err(e) = slot.choose(controls::MODE, &req.mode_id.0).await {
-                return responder.respond_with_error(e);
-            }
+            let after = match slot.choose(controls::MODE, &req.mode_id.0).await {
+                Ok(after) => after,
+                Err(e) => return responder.respond_with_error(e),
+            };
             responder.respond(acp::SetSessionModeResponse::new())?;
             let options = lock(&slot.choices).options(true);
-            Updates::bare(&cx, &req.session_id, notices).send(
-                acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
-            );
+            let updates = Updates::bare(&cx, &req.session_id, notices);
+            updates.send(acp::SessionUpdate::ConfigOptionUpdate(
+                acp::ConfigOptionUpdate::new(options),
+            ));
+            if let Some(update) = after {
+                updates.send(update);
+            }
             Ok(())
         })
     }
@@ -740,6 +760,13 @@ impl Shared {
             }
             if let Some(update) = after {
                 updates.send(update);
+            }
+            if &*req.config_id.0 == controls::MODEL
+                && let Some(controls) = &slot.controls
+            {
+                for notice in controls.new_notices() {
+                    updates.notice(&notice);
+                }
             }
             Ok(())
         })

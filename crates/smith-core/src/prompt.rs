@@ -22,6 +22,21 @@ pub const AGENTS_MD_MAX_BYTES: usize = 32 * 1024;
 /// Instructions from subfolders added to one tool result, at most.
 pub(crate) const FOLDER_INSTRUCTIONS_MAX_BYTES: usize = 8 * 1024;
 
+/// How the system prompt starts, up to the model's name.
+const MODEL_LINE: &str =
+    "You are agent-smith, a coding agent working in a software project. You run on the model ";
+
+/// `prompt` for another model: the same, but for the name it gives the model.
+pub(crate) fn on_model(prompt: &str, model: &str) -> String {
+    match prompt
+        .strip_prefix(MODEL_LINE)
+        .and_then(|rest| rest.split_once('\n'))
+    {
+        Some((_, rest)) => format!("{MODEL_LINE}{model}.\n{rest}"),
+        None => prompt.to_owned(),
+    }
+}
+
 /// Builds the system prompt, including the workspace's `AGENTS.md` (or `CLAUDE.md`) if readable. `model` is what
 /// runs the agent (`provider/model`), so the model can say what it is.
 pub fn system_prompt(
@@ -38,7 +53,7 @@ pub fn system_prompt(
     };
     // What changes per run is filled in here; the fixed guidance lives in `prompts/`.
     let mut s = format!(
-        "You are agent-smith, a coding agent working in a software project. You run on the model {model}.\n\
+        "{MODEL_LINE}{model}.\n\
          \n\
          Workspace root: {root}\n\
          Git repository: {git}\n\
@@ -186,6 +201,17 @@ pub(crate) fn folder_instructions(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_prompt_names_the_model_it_is_for() {
+        let prompt =
+            format!("{MODEL_LINE}local/qwen3.6.\n\nThe rest, on the model local/qwen3.6.\n");
+        assert_eq!(
+            on_model(&prompt, "a/b-5.5"),
+            format!("{MODEL_LINE}a/b-5.5.\n\nThe rest, on the model local/qwen3.6.\n")
+        );
+        assert_eq!(on_model("my own prompt\n", "a/b"), "my own prompt\n");
+    }
 
     #[test]
     fn agents_md_is_told_apart_from_the_rest_of_the_prompt() {

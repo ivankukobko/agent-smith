@@ -139,6 +139,14 @@ pub trait SessionHost: Send + Sync {
     fn models(&self) -> BoxFuture<'static, Vec<Choice>>;
     /// Points `session` at model `id` (`provider/model`) for the next prompts.
     fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String>;
+    /// The model the session uses now (`provider/model`), when the host knows. Changing modes can change it.
+    fn model(&self) -> Option<String> {
+        None
+    }
+    /// What the user should know since the model was switched and wasn't told yet.
+    fn new_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Makes `id` the default in the user config; returns what to tell the user.
     fn save_default_model(&self, id: &str) -> Result<String, String>;
     /// Puts `session` in `mode` for the next prompts.

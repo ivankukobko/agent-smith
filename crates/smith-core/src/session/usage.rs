@@ -66,8 +66,13 @@ impl Session {
     }
 
     pub(super) fn add_usage(&mut self, usage: Usage) {
+        self.add_usage_at(usage, self.config.price);
+    }
+
+    /// Counts `usage` of a model that costs `price`, which needn't be the chat's.
+    pub(super) fn add_usage_at(&mut self, usage: Usage, price: Option<Price>) {
         self.usage.add(usage);
-        if let Some(price) = self.config.price {
+        if let Some(price) = price {
             self.cost = Some(self.cost.unwrap_or(0.0) + price.cost(usage));
         }
     }

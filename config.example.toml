@@ -6,6 +6,13 @@ version = 1
 # "<provider>/<model>"
 default_model = "ollama/qwen3-coder"
 
+# Other models for some of the work; what isn't set here is done by the chat's own model. They get the conversation,
+# or the parts they work on, and count towards max_cost_usd. An untrusted project's [models] is ignored.
+# [models]
+# subagent = "anthropic/claude-haiku-5-5"   # runs subagents
+# compact = "anthropic/claude-haiku-5-5"    # writes the summary when the conversation is compacted
+# plan = "anthropic/claude-opus-5-6"        # takes over in plan mode, until you leave it
+
 # read-only | ask | auto-edit | auto
 approval = "ask"
 
@@ -149,6 +156,7 @@ check_every = 10
 # auto: "remote" (models not on this machine write a summary; local ones pack), "always" (a summary for every
 # model), "pack" (every model packs: smith writes notes from the requests, to-do list, files changed and read and
 # last commands, with no model call) or "never" (only old tool output is elided).
+# With [models] compact set, "remote" goes by where that model runs.
 # Unless it is "never", a prompt whose conversation no longer fits even after eliding is compacted and goes on.
 [compaction]
 auto = "remote"

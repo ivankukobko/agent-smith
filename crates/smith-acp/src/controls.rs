@@ -16,6 +16,16 @@ pub trait SessionControls: Send + Sync + std::fmt::Debug + 'static {
     /// Switches `session` to model `id`, keeping its conversation.
     fn switch_model(&self, id: &str, session: &mut Session) -> Result<(), String>;
 
+    /// The model the session uses now, when the host knows. Changing modes can change it.
+    fn model(&self) -> Option<String> {
+        None
+    }
+
+    /// What the user should know since the model was switched and wasn't told yet.
+    fn new_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Puts `session` in mode `mode`, one of [`MODES`]' ids.
     fn set_mode(&self, mode: &str, session: &mut Session) -> Result<(), String>;
 }

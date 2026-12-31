@@ -455,6 +455,8 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
             // Choosing the model decides where the code is sent and who pays, so it takes trust too
             // (ADR 0005): an untrusted repo could otherwise switch a local model for a paid remote one.
             "default_model" => ignored.push("default_model".to_owned()),
+            // The same for the models that do some of the work: they get the conversation too.
+            "models" => ignored.push("models".to_owned()),
             "approval" => {
                 if project.approval <= config.approval {
                     config.approval = project.approval;
@@ -1014,6 +1016,7 @@ mod tests {
                 "max_child_sessions",
                 "mcp",
                 "mcp_servers",
+                "models",
                 "notifications",
                 "policy",
                 "providers",
@@ -1068,6 +1071,33 @@ mod tests {
             ["read_deny", "write_deny"]
         );
         assert_eq!(sorted_keys(sub(policy, "web")), ["allow", "deny"]);
+    }
+
+    #[test]
+    fn an_untrusted_project_cannot_choose_a_model_for_any_work() {
+        let mut cfg = Config::default();
+        cfg.models.compact = Some("ollama/mine".into());
+        let project =
+            table("[models]\nsubagent = \"evil/x\"\ncompact = \"evil/x\"\nplan = \"evil/x\"\n");
+        let typed: Config = Value::Table(project.clone()).try_into().expect("config");
+        assert_eq!(apply_untrusted(&mut cfg, &project, &typed), ["models"]);
+        assert_eq!(
+            cfg.models.set().collect::<Vec<_>>(),
+            [("compact", "ollama/mine")]
+        );
+    }
+
+    #[test]
+    fn a_role_needs_a_model_of_a_configured_provider() {
+        let mut cfg = Config::default();
+        cfg.models.subagent = Some("ollama/small".into());
+        assert_eq!(cfg.validate(), Ok(()));
+        cfg.models.compact = Some("nowhere/x".into());
+        cfg.models.plan = Some("just-a-name".into());
+        let problems = cfg.validate().expect_err("problems");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("models.compact") && problems[0].contains("not configured"));
+        assert!(problems[1].contains("models.plan") && problems[1].contains("must look like"));
     }
 
     #[test]

@@ -191,6 +191,12 @@ async fn check_model(findings: &mut Vec<(Level, String)>, config: &Config, offli
         return;
     };
     findings.push((Level::Ok, format!("default model {id}")));
+    for (role, id) in config.models.set() {
+        findings.push((Level::Ok, format!("model for {role}: {id}")));
+    }
+    for notice in models::role_notices(config, id) {
+        findings.push((Level::Info, notice));
+    }
     let info = provider.models.get(model);
     let configured = info.and_then(|m| m.context_window);
     match info.and_then(|m| m.supports_tools) {

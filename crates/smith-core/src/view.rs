@@ -30,6 +30,36 @@ impl ContextView {
         }
     }
 
+    /// Drops the reasoning from what is sent, and keeps standing for the same part of `conversation` once the
+    /// reasoning is dropped from that too: call it before that happens, since messages and blocks shift.
+    pub(crate) fn strip_thinking(&mut self, conversation: &[Message]) {
+        let left = |m: &Message, blocks: usize| {
+            m.content
+                .iter()
+                .take(blocks)
+                .filter(|b| !b.is_thinking())
+                .count()
+        };
+        crate::session::strip_thinking(&mut self.sent);
+        let covered = &conversation[..self.upto.min(conversation.len())];
+        let Some((last, before)) = covered.split_last() else {
+            return;
+        };
+        let before: Vec<usize> = before
+            .iter()
+            .map(|m| left(m, usize::MAX))
+            .filter(|&n| n > 0)
+            .collect();
+        if left(last, usize::MAX) > 0 {
+            self.upto = before.len() + 1;
+            self.last_blocks = left(last, self.last_blocks);
+        } else {
+            // The last message goes altogether: the view now ends with the one before.
+            self.upto = before.len();
+            self.last_blocks = before.last().copied().unwrap_or(0);
+        }
+    }
+
     /// What to send for `conversation`, or `None` when it no longer holds what the view stands for (it was
     /// rewound past it, or the view was saved with a different conversation).
     pub(crate) fn project(&self, conversation: &[Message]) -> Option<Vec<Message>> {
@@ -71,6 +101,38 @@ mod tests {
         Message {
             role,
             content: vec![ContentBlock::Text { text: t.into() }],
+        }
+    }
+
+    fn thought() -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: "hm".into(),
+            signature: "s".into(),
+        }
+    }
+
+    /// A message of nothing but reasoning goes, and those after it move up: the view still ends where it did.
+    #[test]
+    fn dropping_reasoning_keeps_the_view_in_step() {
+        let only_thought = Message {
+            role: Role::Assistant,
+            content: vec![thought()],
+        };
+        let mut answer = text(Role::Assistant, "answer");
+        answer.content.insert(0, thought());
+        for (mut conversation, covered) in [
+            (vec![text(Role::User, "a"), only_thought.clone(), answer], 3),
+            (vec![text(Role::User, "a"), only_thought], 2),
+        ] {
+            assert_eq!(conversation.len(), covered);
+            let mut view = ContextView::new(vec![text(Role::User, "summary")], &conversation);
+            conversation.push(text(Role::User, "later"));
+            view.strip_thinking(&conversation);
+            crate::session::strip_thinking(&mut conversation);
+            let sent = view.project(&conversation).expect("lines up");
+            let sent = format!("{sent:?}");
+            assert!(sent.contains("summary") && sent.contains("later"), "{sent}");
+            assert!(!sent.contains("answer"), "{sent}");
         }
     }
 

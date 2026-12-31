@@ -81,7 +81,8 @@ policy.commands.allow_outside = [["gh", "pr"]]       # may leave the sandbox wit
 
 A cloned repository can carry `.agent-smith/config.toml`. Until you run `smith trust` in a workspace, that file
 can only **narrow** what the agent may do: add deny/ask rules, lower limits, pick a stricter approval mode, turn
-network off, leave out skill sources. Anything else it sets, `[compaction]` and `[harness]` included, is ignored and reported.
+network off, leave out skill sources. Anything else it sets, `[models]`, `[compaction]` and
+`[harness]` included, is ignored and reported.
 
 The file must be a regular file of at most 1 MiB: `smith` refuses one that is a symlink.
 

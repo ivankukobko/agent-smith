@@ -7,4 +7,5 @@ mod goal;
 mod hooks;
 mod limits;
 mod rewind;
+mod roles;
 mod tools;

@@ -28,6 +28,7 @@ mod goal;
 mod hooks;
 mod output;
 mod rewind;
+mod roles;
 mod subagents;
 mod usage;
 
@@ -35,6 +36,7 @@ use execute::{CallBounds, PAGE_FOOTER_BYTES, record};
 use hooks::PromptEndOutcome;
 
 use output::{Keep, redact_and_cut};
+pub use roles::{RoleModel, RoleModels};
 pub use usage::Price;
 
 #[derive(Debug, Clone)]
@@ -159,6 +161,10 @@ pub struct Session {
     hooks: Arc<crate::Hooks>,
     /// Asks the model's local server what context it has loaded; with the window the config set, if it did.
     context_probe: Option<(Arc<dyn crate::ContextProbe>, Option<u64>)>,
+    /// The models that do some of the work in place of this one.
+    roles: Arc<RoleModels>,
+    /// The chat's own model, while another stands in for it.
+    own_model: Option<Box<roles::OwnModel>>,
     /// Offer the `subagent` tool (never to a subagent).
     subagents: bool,
     /// Starts sessions for the `spawn_session` tool, which is offered only while this is set. Only a frontend
@@ -203,6 +209,8 @@ pub struct SessionTemplate {
     sources: Arc<crate::Sources>,
     hooks: Arc<crate::Hooks>,
     context_probe: Option<(Arc<dyn crate::ContextProbe>, Option<u64>)>,
+    roles: Arc<RoleModels>,
+    own_model: Option<Box<roles::OwnModel>>,
     subagents: bool,
 }
 
@@ -249,6 +257,8 @@ impl SessionTemplate {
             skills: Arc::default(),
             hooks: self.hooks.clone(),
             context_probe: self.context_probe.clone(),
+            roles: self.roles.clone(),
+            own_model: self.own_model.clone(),
             subagents: self.subagents,
             spawner: None,
             edit_guard: None,
@@ -301,6 +311,8 @@ impl Session {
             skills: Arc::default(),
             hooks: Arc::default(),
             context_probe: None,
+            roles: Arc::default(),
+            own_model: None,
             subagents: false,
             spawner: None,
             edit_guard: None,
@@ -339,6 +351,8 @@ impl Session {
             sources: self.sources.clone(),
             hooks: self.hooks.clone(),
             context_probe: self.context_probe.clone(),
+            roles: self.roles.clone(),
+            own_model: self.own_model.as_ref().map(|m| Box::new(m.without_view())),
             subagents: self.subagents,
         }
     }
@@ -495,6 +509,7 @@ impl Session {
         };
         self.config = config;
         self.context_probe = None;
+        self.own_model = None;
     }
 
     /// Asks `probe` before each prompt what context the model is loaded with, and uses that as the context
@@ -538,10 +553,7 @@ impl Session {
         let Some((probe, configured)) = self.context_probe.clone() else {
             return;
         };
-        let loaded = tokio::time::timeout(Duration::from_secs(3), probe.loaded_context())
-            .await
-            .ok()
-            .flatten();
+        let loaded = roles::loaded_context(probe.as_ref()).await;
         // Not loaded (or no answer): keep what we have; the server will load it as it did before.
         let Some(loaded) = loaded else {
             return;
@@ -1380,14 +1392,11 @@ impl Session {
     /// Removes every reasoning block from the conversation, which providers always accept, unlike blocks whose
     /// conversation or model changed.
     fn strip_thinking(&mut self) {
-        strip_thinking(&mut self.messages);
-        if let Some(view) = &mut self.view {
-            strip_thinking(&mut view.sent);
-            // Messages of nothing but reasoning are gone from both, so the view may no longer line up.
-            if view.project(&self.messages).is_none() {
-                self.view = None;
-            }
+        let own = self.own_model.as_mut().and_then(|m| m.view.as_mut());
+        for view in self.view.as_mut().into_iter().chain(own) {
+            view.strip_thinking(&self.messages);
         }
+        strip_thinking(&mut self.messages);
     }
 
     fn has_thinking(&self) -> bool {

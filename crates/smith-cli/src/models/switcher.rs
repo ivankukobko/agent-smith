@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use smith_config::Config;
 use smith_core::{Choice, Mode, Server, SessionHost};
-use smith_core::{Session, SessionConfig, SessionInfo, SessionStore, resolve_folder};
+use smith_core::{Session, SessionInfo, SessionStore, resolve_folder};
 use smith_util::lock;
 
 use super::{Found, context_probe, find, reload_model, save_default, server_status};
@@ -20,6 +20,12 @@ pub(crate) struct Switcher {
     /// The mode and model the session is in, for its system prompt.
     pub mode: Mutex<Mode>,
     pub model: Mutex<String>,
+    /// The model that takes over in plan mode (`[models] plan`).
+    pub plan_model: Option<smith_core::RoleModel>,
+    /// The chat's own model while that one stands in for it.
+    pub own_model: Mutex<Option<String>>,
+    /// The notices about `[models]` this chat was given.
+    pub told: Mutex<Vec<String>>,
     pub tool_names: Vec<String>,
     /// What the prompt says about the sandbox, and the sandbox itself; both change with the workspace's level.
     pub sandbox_note: Mutex<Option<String>>,
@@ -56,6 +62,9 @@ impl Switcher {
             user_file: self.user_file.clone(),
             mode: Mutex::new(*lock(&self.mode)),
             model: Mutex::new(lock(&self.model).clone()),
+            plan_model: self.plan_model.clone(),
+            own_model: Mutex::new(lock(&self.own_model).clone()),
+            told: Mutex::new(lock(&self.told).clone()),
             tool_names: self.tool_names.clone(),
             sandbox_note: Mutex::new(lock(&self.sandbox_note).clone()),
             sandbox: Mutex::new(lock(&self.sandbox).clone()),
@@ -66,6 +75,12 @@ impl Switcher {
             root: self.root.clone(),
             worktree: self.worktree.clone(),
         }
+    }
+
+    /// The model the user chose for this chat, whatever the mode.
+    fn chat_model(&self) -> String {
+        let own = lock(&self.own_model).clone();
+        own.unwrap_or_else(|| lock(&self.model).clone())
     }
 
     fn found(&self, id: &str) -> Option<Found> {
@@ -116,27 +131,28 @@ impl SessionHost for Switcher {
         };
         let system_prompt = self.prompt(session, id);
         let limits = session.config().limits.clone();
+        let configured = setup.configured_context;
         session.switch_model(
-            setup.provider,
-            SessionConfig {
-                model: setup.model,
-                system_prompt,
-                limits,
-                max_output_tokens: setup.max_output_tokens,
-                context_window: Some(setup.context_window),
-                price: setup.price,
-                effort: setup.effort,
-                auto_compact_at: setup.auto_compact_at,
-                compact_when_full: setup.compact_when_full,
-                pack: setup.pack,
-                fresh_steps: setup.fresh_steps,
-            },
+            setup.provider.clone(),
+            setup.session_config(system_prompt, limits),
         );
-        if let Some(probe) = context_probe(&lock(&self.config), id, setup.configured_context) {
-            session.set_context_probe(probe, setup.configured_context);
+        if let Some(probe) = context_probe(&lock(&self.config), id, configured) {
+            session.set_context_probe(probe, configured);
         }
         *lock(&self.model) = id.to_owned();
+        // Chosen by the user, so leaving plan mode doesn't take it away.
+        *lock(&self.own_model) = None;
         Ok(())
+    }
+
+    fn model(&self) -> Option<String> {
+        Some(lock(&self.model).clone())
+    }
+
+    fn new_notices(&self) -> Vec<String> {
+        let now = super::role_notices(&lock(&self.config), &self.chat_model());
+        let before = std::mem::replace(&mut *lock(&self.told), now.clone());
+        now.into_iter().filter(|n| !before.contains(n)).collect()
     }
 
     fn save_default_model(&self, id: &str) -> Result<String, String> {
@@ -250,7 +266,21 @@ impl SessionHost for Switcher {
     }
 
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String> {
-        *lock(&self.mode) = mode;
+        let before = std::mem::replace(&mut *lock(&self.mode), mode);
+        if mode == Mode::Plan {
+            if before != Mode::Plan
+                && let Some(plan) = &self.plan_model
+                && plan.id != *lock(&self.model)
+            {
+                session.lend_to(plan);
+                let own = std::mem::replace(&mut *lock(&self.model), plan.id.clone());
+                *lock(&self.own_model) = Some(own);
+            }
+        } else if let Some(own) = lock(&self.own_model).take()
+            && session.take_back()
+        {
+            *lock(&self.model) = own;
+        }
         let model = lock(&self.model).clone();
         let prompt = self.prompt(session, &model);
         session.set_approval(mode.approval(), prompt);
@@ -340,7 +370,7 @@ impl smith_tui::Host for Switcher {
         };
         let config = lock(&self.config).clone();
         let found = lock(&self.found).clone();
-        let model = lock(&self.model).clone();
+        let model = self.chat_model();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 // A repository the user named is another project: it gets its own configuration.
@@ -372,7 +402,7 @@ impl smith_tui::Host for Switcher {
         let load = self.load.clone();
         let root = self.root.clone();
         let found = lock(&self.found).clone();
-        let model = lock(&self.model).clone();
+        let model = self.chat_model();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let folder = resolve_folder(&root, &path)?;
@@ -635,5 +665,77 @@ mod tests {
             .expect("relaxed");
         assert_eq!(mode, Mode::Plan);
         assert_eq!(session.approval(), ApprovalMode::ReadOnly);
+    }
+
+    #[test]
+    fn plan_mode_has_its_own_model_until_you_leave_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = dunce::canonicalize(tmp.path()).expect("canonical");
+        let (cwd, user) = (home.join("repo"), home.join("user"));
+        std::fs::create_dir_all(cwd.join(".git")).expect("mkdir");
+        std::fs::create_dir_all(&user).expect("mkdir");
+        std::fs::write(
+            user.join("config.toml"),
+            "default_model = \"ollama/chat\"\n[models]\nplan = \"ollama/planner\"\n[sessions]\nsave = false\n",
+        )
+        .expect("write");
+        let opts = LoadOptions {
+            cwd,
+            system_file: None,
+            user_dir: Some(user),
+            home: Some(home),
+            entry_from: None,
+            env: BTreeMap::new(),
+            cli: CliOverrides::default(),
+        };
+        let built =
+            crate::setup::build_session(&opts, Arc::new(smith_core::DenyApprovals), None, vec![])
+                .expect("session");
+        let several = |n: &String| n.contains("runs several models");
+        assert!(built.notices.iter().any(several), "{:?}", built.notices);
+        let (host, mut session) = (built.models, built.session);
+        let auto = Mode::Approval(ApprovalMode::Auto);
+        let on = |host: &Switcher, session: &Session| {
+            let id = host.model().expect("model");
+            let line = format!("You run on the model {id}.\n");
+            assert!(session.config().system_prompt.contains(&line), "{id}");
+            assert!(id.ends_with(&session.config().model), "{id}");
+            id
+        };
+
+        host.set_mode(Mode::Plan, &mut session).expect("plan");
+        assert_eq!(on(&host, &session), "ollama/planner");
+        assert!(
+            session
+                .config()
+                .system_prompt
+                .ends_with(smith_core::PLAN_MODE)
+        );
+        // Chats opened from here are for work, on the chat's own model.
+        assert_eq!(host.chat_model(), "ollama/chat");
+        // Twice is the same as once.
+        host.set_mode(Mode::Plan, &mut session).expect("plan");
+        host.set_mode(auto, &mut session).expect("auto");
+        assert_eq!(on(&host, &session), "ollama/chat");
+
+        // A copy of a chat in plan mode goes back to the same model.
+        host.set_mode(Mode::Plan, &mut session).expect("plan");
+        let (copy, mut sibling) = (
+            host.copy(),
+            session
+                .sibling(Arc::new(smith_core::DenyApprovals))
+                .expect("sibling"),
+        );
+        copy.set_mode(auto, &mut sibling).expect("auto");
+        assert_eq!(on(&copy, &sibling), "ollama/chat");
+
+        // Picked in plan mode: it stays after.
+        host.switch_model("ollama/picked", &mut session)
+            .expect("switch");
+        host.set_mode(auto, &mut session).expect("auto");
+        assert_eq!(on(&host, &session), "ollama/picked");
+        // Said once for each model, not at every switch.
+        assert_eq!(host.new_notices().len(), 1);
+        assert!(host.new_notices().is_empty());
     }
 }

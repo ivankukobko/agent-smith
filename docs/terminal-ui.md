@@ -116,6 +116,8 @@ or both go back. The prompt returns to the input to edit and send again.
 Shift+Tab, or `/mode plan`: the agent only reads, then ends its answer with a numbered plan. When it finishes,
 smith asks whether to carry the plan out, in auto-edit or ask mode, or to keep planning.
 
+Plan mode can have a model of its own, `[models] plan` ([models](models.md#a-model-for-each-kind-of-work)).
+
 ## Goal mode
 
 ```

@@ -22,6 +22,8 @@ pub struct Config {
     /// Model used when none is given, as `"<provider>/<model>"`, e.g. `"ollama/qwen3-coder"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Other models for some of the work; the chat's own model does what has none. Each is `"<provider>/<model>"`.
+    pub models: ModelsConfig,
     /// How much the agent may do without asking.
     pub approval: ApprovalMode,
     /// Model providers, keyed by a name you choose.
@@ -62,6 +64,36 @@ pub struct Config {
     /// The level of the workspace this config was loaded for, from its entry in `workspaces`. Not a setting itself.
     #[serde(skip)]
     pub level: TrustLevel,
+}
+
+/// Other models for some of the work. They get the conversation or parts of it, and are paid for like any other,
+/// so an untrusted project's are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelsConfig {
+    /// Runs subagents: it gets their task and what they read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    /// Writes the summary when a conversation is compacted: it gets the conversation. `compaction.auto = "remote"`
+    /// then goes by where this model runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact: Option<String>,
+    /// Takes over in plan mode, until you leave it: it gets the conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+impl ModelsConfig {
+    /// The roles that have a model: the key and the model.
+    pub fn set(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("subagent", &self.subagent),
+            ("compact", &self.compact),
+            ("plan", &self.plan),
+        ]
+        .into_iter()
+        .filter_map(|(role, model)| Some((role, model.as_deref()?)))
+    }
 }
 
 /// Where skills and custom commands are read from.
@@ -419,6 +451,7 @@ impl Default for Config {
         Self {
             version: CONFIG_VERSION,
             default_model: None,
+            models: ModelsConfig::default(),
             approval: ApprovalMode::default(),
             providers,
             limits: Limits::default(),
@@ -966,17 +999,20 @@ impl Config {
                 self.version
             ));
         }
-        if let Some(model) = &self.default_model {
+        let default = self.default_model.as_deref();
+        let default = default.map(|m| ("default_model".to_owned(), m));
+        let roles = self.models.set().map(|(r, m)| (format!("models.{r}"), m));
+        for (key, model) in default.into_iter().chain(roles) {
             match model.split_once('/') {
                 Some((provider, name)) if !provider.is_empty() && !name.is_empty() => {
                     if !self.providers.contains_key(provider) {
                         problems.push(format!(
-                            "default_model {model:?} names provider {provider:?}, which is not configured"
+                            "{key} {model:?} names provider {provider:?}, which is not configured"
                         ));
                     }
                 }
                 _ => problems.push(format!(
-                    "default_model {model:?} must look like \"<provider>/<model>\""
+                    "{key} {model:?} must look like \"<provider>/<model>\""
                 )),
             }
         }

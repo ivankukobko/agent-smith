@@ -99,6 +99,8 @@ pub(crate) struct FakeModels {
     pub(crate) down: bool,
     /// How many sessions the agent of a chat may start.
     pub(crate) children: usize,
+    /// Plan mode has a model of its own.
+    pub(crate) planner: bool,
 }
 
 impl smith_core::SessionHost for FakeModels {
@@ -127,6 +129,13 @@ impl smith_core::SessionHost for FakeModels {
             .expect("lock")
             .push((id.to_owned(), false));
         Ok(())
+    }
+
+    fn model(&self) -> Option<String> {
+        let modes = self.modes.lock().expect("lock");
+        let plan = modes.last() == Some(&smith_tui::Mode::Plan);
+        self.planner
+            .then(|| if plan { "fake/planner" } else { "fake/chat" }.to_owned())
     }
 
     fn save_default_model(&self, id: &str) -> Result<String, String> {
