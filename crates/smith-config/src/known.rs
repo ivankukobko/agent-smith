@@ -47,11 +47,13 @@ const ANTHROPIC: &[(&str, KnownModel)] = &[
     ("claude-fable-5-2", claude(8.0, 40.0, 0.20, M, K128)),
     ("claude-fable-5-1", claude(10.0, 50.0, 0.25, M, K128)),
     ("claude-fable-5", claude(10.0, 50.0, 1.0, M, K128)),
+    ("claude-opus-5-6", claude(4.0, 20.0, 0.20, M, K128)),
     ("claude-opus-5-5", claude(4.0, 20.0, 0.20, M, K128)),
     ("claude-opus-5", claude(5.0, 25.0, 0.50, M, K128)),
     ("claude-opus-4-8", claude(5.0, 25.0, 0.50, M, K128)),
     ("claude-opus-4-7", claude(5.0, 25.0, 0.50, M, K128)),
     ("claude-opus-4-6", claude(5.0, 25.0, 0.50, M, K128)),
+    ("claude-sonnet-5-6", claude(2.0, 10.0, 0.10, M, K128)),
     ("claude-sonnet-5-5", claude(2.0, 10.0, 0.10, M, K128)),
     ("claude-sonnet-5", claude(2.0, 10.0, 0.20, M, K128)),
     ("claude-sonnet-4-6", claude(3.0, 15.0, 0.30, M, K128)),
@@ -128,6 +130,14 @@ mod tests {
         assert_eq!(
             known_model(ProviderKind::Anthropic, "claude-opus-5-5").map(|m| m.output_usd_per_mtok),
             Some(20.0)
+        );
+        assert_eq!(
+            known_model(ProviderKind::Anthropic, "claude-opus-5-6").map(|m| m.input_usd_per_mtok),
+            Some(4.0)
+        );
+        assert_eq!(
+            known_model(ProviderKind::Anthropic, "claude-sonnet-5-6").map(|m| m.input_usd_per_mtok),
+            Some(2.0)
         );
         assert!(
             known_model(ProviderKind::Anthropic, "claude-opus-5")
