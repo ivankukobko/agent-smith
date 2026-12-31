@@ -88,7 +88,7 @@ impl Guard {
                 Err(_) => {
                     notes.push(format!(
                         "{} was replaced by a link during the command, so smith couldn't check {}; look at it \
-                         before running git",
+                         before you run git or open this folder in another program",
                         root.path.parent().unwrap_or(&root.path).display(),
                         root.path.display()
                     ));
@@ -103,7 +103,8 @@ impl Guard {
                     if n == 1 { "entry" } else { "entries" }
                 )),
                 Err(e) => notes.push(format!(
-                    "the command changed {} and smith couldn't put it back: {e}; look at it before running git",
+                    "the command changed {} and smith couldn't put it back: {e}; look at it before you run git or \
+                     open this folder in another program",
                     root.path.display()
                 )),
             }

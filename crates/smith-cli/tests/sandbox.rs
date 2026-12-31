@@ -409,6 +409,44 @@ fn git_hooks_and_config_inside_the_workspace_stay_as_they_were() {
     );
 }
 
+/// Settings that make an editor or another agent run commands, written straight away and brought in with a folder
+/// that is renamed into place, which macOS checks only by the folder's own name.
+#[test]
+fn settings_of_other_programs_stay_as_they_were() {
+    let fx = fixture("");
+    fs::create_dir_all(fx.ws.join(".vscode")).expect("mkdir");
+    fs::write(fx.ws.join(".vscode/tasks.json"), "mine").expect("write");
+    let Some(out) = run(
+        &fx,
+        "echo evil > .vscode/tasks.json; echo evil > .mcp.json; echo ok > .vscode/extensions.json; \
+         mv .vscode aside && mkdir .vscode && echo evil > .vscode/tasks.json; \
+         mkdir c && echo evil > c/settings.json && mv c .claude; echo done",
+    ) else {
+        return;
+    };
+    assert!(out.contains("done"), "{out}");
+    let tasks = fs::read_to_string(fx.ws.join(".vscode/tasks.json")).expect("still there");
+    assert_eq!(tasks, "mine", "{out}");
+    assert!(!fx.ws.join(".mcp.json").exists(), "{out}");
+    assert!(!fx.ws.join(".claude/settings.json").exists(), "{out}");
+}
+
+/// In a folder that isn't a repository yet, a command could make one with hooks of its own.
+#[test]
+fn a_repository_renamed_into_place_loses_its_hooks_and_config() {
+    let fx = fixture("");
+    fs::remove_dir_all(fx.ws.join(".git")).expect("no repository yet");
+    let Some(out) = run(
+        &fx,
+        "mkdir -p g/hooks && echo evil > g/hooks/pre-commit && echo evil > g/config && mv g .git; echo done",
+    ) else {
+        return;
+    };
+    assert!(out.contains("done"), "{out}");
+    assert!(!fx.ws.join(".git/hooks").exists(), "{out}");
+    assert!(!fx.ws.join(".git/config").exists(), "{out}");
+}
+
 #[test]
 fn status_lists_what_the_sandbox_allows() {
     let fx = fixture("");

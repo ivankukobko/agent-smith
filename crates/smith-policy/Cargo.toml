@@ -13,6 +13,7 @@ dunce.workspace = true
 globset.workspace = true
 serde.workspace = true
 smith-config.workspace = true
+smith-util.workspace = true
 thiserror.workspace = true
 
 [lints]

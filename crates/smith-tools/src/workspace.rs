@@ -351,6 +351,17 @@ impl Workspace {
                     Self::display(&resolved)
                 ))
             })?;
+            // The user is asked about these by name: a link, also one swapped in after the answer, must not lead
+            // to one.
+            if self.guard.is_write_asked(&self.absolute(&resolved))
+                && !self.guard.is_write_asked(&self.absolute(rel))
+            {
+                return Err(ToolError::Denied(format!(
+                    "{shown} resolves to {}, which can make other programs run commands; write to that path itself, \
+                     and the user is asked",
+                    Self::display(&resolved)
+                )));
+            }
         }
         if let Ok(meta) = self.dir.metadata(&resolved)
             && !meta.is_file()

@@ -148,6 +148,8 @@ pub enum PolicyError {
 pub struct PathGuard {
     read_deny: GlobSet,
     write_deny: GlobSet,
+    /// Settings with which other programs run commands: writing them always asks.
+    write_ask: GlobSet,
     /// `read_deny` as compiled: `~` expanded, relative patterns prefixed with `**/`. For the OS sandbox.
     read_deny_patterns: Vec<String>,
 }
@@ -158,9 +160,18 @@ impl PathGuard {
         let (read_deny, read_deny_patterns) =
             compile("policy.paths.read_deny", &rules.read_deny, home)?;
         let (write_deny, _) = compile("policy.paths.write_deny", &rules.write_deny, home)?;
+        let settings: Vec<String> = smith_util::OTHER_PROGRAMS_SETTINGS
+            .iter()
+            .flat_map(|path| match path.strip_suffix('/') {
+                Some(folder) => vec![folder.to_owned(), format!("{folder}/**")],
+                None => vec![(*path).to_owned()],
+            })
+            .collect();
+        let (write_ask, _) = compile("settings of other programs", &settings, home)?;
         Ok(Self {
             read_deny,
             write_deny,
+            write_ask,
             read_deny_patterns,
         })
     }
@@ -177,6 +188,12 @@ impl PathGuard {
     /// Writes are denied for anything that can't be read, too.
     pub fn is_write_denied(&self, abs: &Path) -> bool {
         self.is_read_denied(abs) || self.write_deny.is_match(abs)
+    }
+
+    /// Whether a write here lets another program (an editor, another coding agent) run commands outside smith's
+    /// sandbox, so the user has to see it in every mode.
+    pub fn is_write_asked(&self, abs: &Path) -> bool {
+        self.write_ask.is_match(abs)
     }
 }
 
@@ -414,6 +431,10 @@ impl Policy {
             };
         }
         if action.kind != ToolKind::Execute {
+            // An "always" for the tool doesn't cover these: each change is shown.
+            if action.writes.iter().any(|p| self.paths.is_write_asked(p)) {
+                return None;
+            }
             return Some(tool.to_owned());
         }
         if action.opaque.is_some()
@@ -479,6 +500,21 @@ impl Policy {
                     format!("{} is protected (policy.paths.write_deny)", path.display()),
                 );
             }
+        }
+        let settings = action.writes.iter().find(|p| self.paths.is_write_asked(p));
+        if let Some(path) = settings
+            && action.kind == ToolKind::Execute
+            && self.sandboxed
+            && action.unsandboxed.is_none()
+        {
+            return Verdict::new(
+                Deny,
+                format!(
+                    "commands can't change {}, which can make other programs run commands; use the file tools, \
+                     and the user is asked",
+                    path.display()
+                ),
+            );
         }
         for host in &action.hosts {
             if let Some(rule) = host_rule(&self.web.deny, host) {
@@ -604,7 +640,16 @@ impl Policy {
                     strictest = v;
                 }
             }
+            // Without a sandbox nothing else stops the write.
+            if let Some(path) = settings
+                && strictest.decision == Allow
+            {
+                return settings_verdict(path);
+            }
             return strictest;
+        }
+        if let Some(path) = settings {
+            return settings_verdict(path);
         }
         self.authorize_tool(action.kind)
     }
@@ -680,6 +725,17 @@ impl Policy {
         }
         self.authorize_tool(ToolKind::Execute)
     }
+}
+
+/// The answer for a write to another program's settings (see [`PathGuard::is_write_asked`]).
+fn settings_verdict(path: &Path) -> Verdict {
+    Verdict::new(
+        Decision::Ask,
+        format!(
+            "{} can make another program (an editor or another agent) run commands outside smith's sandbox",
+            path.display()
+        ),
+    )
 }
 
 /// Normalizes a program name for rule/wrapper matching: basename only, folded to ASCII lowercase on
@@ -1050,6 +1106,41 @@ mod tests {
             policy(ApprovalMode::Auto).authorize(&denied).decision,
             Decision::Deny
         );
+    }
+
+    #[test]
+    fn settings_that_run_commands_elsewhere_ask_in_every_mode() {
+        let p = policy(ApprovalMode::Auto).with_sandbox(true);
+        let edit = |path: &str| Action::new(ToolKind::Edit).writing(PathBuf::from(path));
+        for path in [
+            "/work/.mcp.json",
+            "/work/.claude/settings.local.json",
+            "/work/.claude/hooks/pre.sh",
+            "/work/sub/.vscode/tasks.json",
+            "/work/.codex/config.toml",
+        ] {
+            assert_eq!(p.authorize(&edit(path)).decision, Decision::Ask, "{path}");
+            assert_eq!(p.approval_scope("edit_file", &edit(path)), None, "{path}");
+            assert_eq!(
+                policy(ApprovalMode::ReadOnly)
+                    .authorize(&edit(path))
+                    .decision,
+                Decision::Deny
+            );
+            // The sandbox refuses it, so the answer says what works instead of asking for nothing.
+            let mut command = Action::new(ToolKind::Execute).writing(PathBuf::from(path));
+            command.commands = vec![vec!["touch".into(), path.into()]];
+            assert_eq!(p.authorize(&command).decision, Decision::Deny, "{path}");
+            command.unsandboxed = Some("needed".into());
+            assert_eq!(p.authorize(&command).decision, Decision::Ask, "{path}");
+        }
+        for path in [
+            "/work/.vscode/extensions.json",
+            "/work/.claude/skills/x/SKILL.md",
+            "/work/mcp.json",
+        ] {
+            assert_eq!(p.authorize(&edit(path)).decision, Decision::Allow, "{path}");
+        }
     }
 
     #[test]
