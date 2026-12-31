@@ -724,6 +724,7 @@ async fn exec_runs_custom_commands() {
 }
 
 /// `echo made-$(echo it)`: a line the parser can't read, which shows whether it ran.
+#[cfg(unix)]
 const UNREADABLE: &str = concat!(
     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"echo made-$(echo it) > made.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
     "data: [DONE]\n\n",
