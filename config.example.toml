@@ -33,6 +33,8 @@ base_url = "http://localhost:11434/v1"
 # the model's maximum. Too high and Ollama silently drops the start of long conversations.
 context_window = 32768
 supports_tools = true
+# Pass on images from MCP tools. Only for a model with vision: others refuse the conversation.
+# supports_images = true
 # How hard the model thinks: "off", "low", "medium" or "high". Unset: the model's own default. "off" makes
 # answers start sooner and leaves more of a small context for the work. /effort changes it for one chat.
 # effort = "off"
@@ -116,6 +118,13 @@ read_deny = ["~/Documents/private/**"]
 [policy.web]
 allow = ["docs.rs", "doc.rust-lang.org"]
 deny = []
+
+# A search service for the web_search tool; without one the tool isn't offered. Each search asks first, unless the
+# service's host is allowed above. Only your own config can set this, never a project's.
+# [web_search]
+# provider = "brave"               # or "searxng" with `url` instead of `api_key`
+# api_key = "keyring:brave"        # smith secret set brave
+# url = "http://localhost:8888"    # SearXNG, with `json` in its search.formats
 
 # How MCP tools reach the model: past `lazy_over` tools they load on demand through a `tool_search` tool.
 # Servers that an editor passes over ACP start too (sandboxed, no network) unless `editor_servers = false`.

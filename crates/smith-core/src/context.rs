@@ -164,7 +164,8 @@ impl ContextBudget {
                 return (trimmed, size);
             }
             if matches!(block, ContentBlock::Image { .. }) {
-                let note = "[agent-smith: an image the user attached was removed to fit the context window.]";
+                let note =
+                    "[agent-smith: an attached image was removed to fit the context window.]";
                 size = size.saturating_sub(IMAGE_BYTES) + note.len();
                 *block = ContentBlock::Text { text: note.into() };
                 trimmed.images += 1;

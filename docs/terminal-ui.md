@@ -168,6 +168,8 @@ rounds without progress still end it. Set it for one model with `harness = { ste
 **`@path`** in a prompt attaches that file's contents (up to 100 KB each), and the agent counts it as read, so
 it can edit it straight away. Files `read_deny` covers aren't listed or attached.
 
+**`@server:uri`** attaches a resource of an [MCP server](mcp.md#prompts-and-resources).
+
 **`@folder/`** lists the files in that folder by name (up to 200, from the workspace only), so the agent knows what is
 there and reads the ones it needs. The contents aren't attached, to keep the prompt small.
 

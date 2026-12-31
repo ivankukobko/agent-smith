@@ -69,6 +69,11 @@ The parser is forgiving: a code fence around the call, `parameters` instead of `
 tag, and Gemma's own `<|tool_call>call:name{…}` syntax all work. A call it can't read goes back to the model as
 an error that shows the format, so it can try again.
 
+## Images from tools
+
+Images in MCP results go to Anthropic, OpenAI and Gemini models. For a model on an OpenAI-compatible server, set
+`supports_images = true` if it has vision: see [MCP](mcp.md#images).
+
 ## The Responses API
 
 OpenAI providers (and OpenAI-compatible servers that serve `/v1/responses`: LM Studio, vLLM, Ollama) can use

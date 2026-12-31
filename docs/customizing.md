@@ -63,6 +63,8 @@ Saved as `checklist.md`, `/checklist src/main.rs` sends that prompt.
 > A command is only a prompt: what the agent does with it is approved like anything else. Still, a project's
 > commands deserve the same trust as its `AGENTS.md`.
 
+[MCP servers](mcp.md#prompts-and-resources) can add commands too: `/server:prompt`.
+
 ## Built-in commands
 
 Two come built in, and a file of the same name replaces them:

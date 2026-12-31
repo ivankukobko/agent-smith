@@ -12,6 +12,8 @@
 //! - The proxy's own name may resolve to a private address (it's usually on the user's network), but only the
 //!   connection to the proxy gets that: a URL naming the proxy host is refused.
 //!
+//! - [`Egress::for_user_host`] lifts this for one host, which the user named in their own config.
+//!
 //! [`Egress::check`] runs before every request, every redirect hop included: callers follow redirects themselves.
 
 use std::io;
@@ -41,7 +43,15 @@ struct Inner {
     proxy_hosts: Vec<String>,
     /// `localhost` and loopback addresses may be reached (directly, or through a proxy on this machine).
     loopback: bool,
+    /// A host the user named in their own config, which may be on their network. Normalized.
+    user_host: Option<String>,
     lookup: Lookup,
+}
+
+impl Inner {
+    fn is_user_host(&self, host: &str) -> bool {
+        self.user_host.as_deref() == Some(normalize(host).as_str())
+    }
 }
 
 impl std::fmt::Debug for Egress {
@@ -66,6 +76,20 @@ impl Egress {
         ];
         let values: Vec<String> = names.iter().filter_map(|n| std::env::var(n).ok()).collect();
         Self::new(Matcher::from_env(), &values, loopback, system_lookup())
+    }
+
+    /// [`Self::from_env`], but `host` may also be on the user's own network. Only for a host from the user's own
+    /// config: never one a model, a project or a server chose.
+    pub fn for_user_host(host: &str) -> Self {
+        Self::from_env(true).reaching(host)
+    }
+
+    fn reaching(mut self, host: &str) -> Self {
+        // Just made, so not shared yet; if it were, the host would stay unreachable.
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.user_host = Some(normalize(host));
+        }
+        self
     }
 
     /// No proxy, and names resolve only through `hosts`: for tests, where real names can't be pointed anywhere.
@@ -113,6 +137,7 @@ impl Egress {
                 proxies,
                 proxy_hosts,
                 loopback,
+                user_host: None,
                 lookup,
             }),
         }
@@ -178,6 +203,7 @@ impl Egress {
         if let Some(ip) = literal
             && !loopback_target
             && !is_public(ip)
+            && !inner.is_user_host(&ip.to_string())
         {
             return Err(format!("{ip} is a private or local address"));
         }
@@ -203,6 +229,9 @@ impl Egress {
         let Host::Domain(name) = host else {
             return Ok(());
         };
+        if inner.is_user_host(name) {
+            return Ok(());
+        }
         let port = url.port_or_known_default().unwrap_or(443);
         let Ok(addrs) = (inner.lookup)(name.to_owned(), port).await else {
             return Ok(()); // The proxy may know names this machine doesn't.
@@ -262,7 +291,7 @@ fn allowed_addresses(
     addrs: &[SocketAddr],
 ) -> Result<Vec<SocketAddr>, String> {
     let name = normalize(host);
-    if inner.proxy_hosts.contains(&name) {
+    if inner.proxy_hosts.contains(&name) || inner.is_user_host(&name) {
         return Ok(addrs.to_vec());
     }
     let local = inner.loopback && name == "localhost";
@@ -413,6 +442,27 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_host_the_user_named_may_be_on_their_network() {
+        let names: &[(&str, &[&str])] = &[("nas.lan", &["10.1.2.3"]), ("other.lan", &["10.1.2.4"])];
+        let ip = |a: &str| [SocketAddr::new(a.parse().expect("ip"), 80)];
+        let direct = egress(None, "", false, names).reaching("NAS.lan.");
+        assert_eq!(
+            allowed_addresses(&direct.inner, "nas.lan", &ip("10.1.2.3")),
+            Ok(ip("10.1.2.3").to_vec())
+        );
+        assert!(allowed_addresses(&direct.inner, "other.lan", &ip("10.1.2.4")).is_err());
+        let proxied = egress(Some("http://proxy.corp:3128"), "", false, names).reaching("nas.lan");
+        assert_eq!(proxied.check(&url("http://nas.lan/")).await, Ok(()));
+        assert!(proxied.check(&url("http://other.lan/")).await.is_err());
+        for literal in ["10.1.2.3", "[fd00::1]"] {
+            let host = literal.trim_matches(['[', ']']);
+            let e = egress(None, "", false, names).reaching(host);
+            assert_eq!(e.check(&url(&format!("http://{literal}/"))).await, Ok(()));
+            assert!(e.check(&url("http://10.1.2.4/")).await.is_err());
+        }
     }
 
     #[tokio::test]

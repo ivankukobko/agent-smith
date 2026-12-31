@@ -8,4 +8,5 @@ mod hooks;
 mod limits;
 mod rewind;
 mod roles;
+mod servers;
 mod tools;

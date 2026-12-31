@@ -14,8 +14,10 @@
 //! commands are the project's.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
+use smith_tools::{Server, ServerPrompt};
 
 use crate::sources::{Folder, Sources};
 use smith_util::nofollow::{self, Dir};
@@ -34,6 +36,9 @@ pub enum CommandSource {
     User,
     /// Shipped with smith (`/init`, `/review`); a file of the same name replaces it.
     Builtin,
+    /// A prompt of a connected MCP server (`/server:prompt`). The server fills it in when it runs, so its
+    /// `template` is empty.
+    Server,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -146,7 +151,7 @@ impl CustomCommand {
 }
 
 /// Words of `args`, with `"…"` or `'…'` grouping words.
-fn split_args(args: &str) -> Vec<String> {
+pub(crate) fn split_args(args: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
@@ -230,6 +235,36 @@ pub(crate) fn load_markdown<T>(
         problems.extend(linked);
     }
     (found, problems)
+}
+
+/// Adds the prompts of `servers` as commands. A command file of the same name wins.
+pub(crate) fn add_server_prompts(found: &mut Commands, servers: &[Arc<dyn Server>]) {
+    for prompt in servers.iter().flat_map(|s| s.prompts()) {
+        if found.get(&prompt.command).is_none() {
+            found.commands.push(CustomCommand {
+                name: prompt.command.clone(),
+                description: one_line(&prompt.description),
+                argument_hint: prompt_hint(prompt),
+                template: String::new(),
+                source: CommandSource::Server,
+                path: PathBuf::new(),
+            });
+        }
+    }
+    found.commands.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
+/// The arguments of a server's prompt, as they are typed: `<needed> [optional]`.
+pub(crate) fn prompt_hint(prompt: &ServerPrompt) -> Option<String> {
+    let hints = prompt.arguments.iter().map(|a| {
+        let name = one_line(&a.name);
+        if a.required {
+            format!("<{name}>")
+        } else {
+            format!("[{name}]")
+        }
+    });
+    Some(hints.collect::<Vec<_>>().join(" ")).filter(|h| !h.is_empty())
 }
 
 /// The commands shipped with smith.

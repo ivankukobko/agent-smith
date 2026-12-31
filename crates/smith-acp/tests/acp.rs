@@ -99,6 +99,7 @@ impl SessionFactory for Factory {
                 compact_when_full: false,
                 pack: false,
                 fresh_steps: false,
+                images: false,
             },
         );
         Ok(NewSession {

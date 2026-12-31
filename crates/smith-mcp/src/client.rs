@@ -1,10 +1,10 @@
-//! A minimal MCP client: the protocol (handshake, `tools/list`, `tools/call`) over a [`Transport`]. The stdio
+//! A minimal MCP client: the protocol (handshake, tools, prompts, resources) over a [`Transport`]. The stdio
 //! transport is here; streamable HTTP is in `http`.
 //!
 //! Synchronous on purpose: calls can come from any thread (the tool wraps them in `spawn_blocking`) and time out
 //! without the caller's runtime. For stdio, a reader thread routes responses to waiting callers by request id.
-//! Only what tools need is implemented: `initialize`, `tools/list` (paged), `tools/call`,
-//! `notifications/cancelled`. Requests from the server (sampling, roots, elicitation) are answered "method not
+//! Only what smith uses is implemented: `initialize`, the paged lists, `tools/call`, `prompts/get`,
+//! `resources/read`, `notifications/cancelled`. Requests from the server (sampling, roots, elicitation) are answered "method not
 //! found": the client advertises no capabilities.
 
 use std::collections::{HashMap, VecDeque};
@@ -18,12 +18,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use smith_tools::{PromptArgument, ServerContent, ServerImage};
 use smith_util::lock;
 
 /// The protocol revision requested; the server may answer with another one it supports.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Lines of the server's stderr kept for error messages.
 const STDERR_LINES: usize = 20;
+/// Images kept from one answer. More would fill the context without the model asking for it.
+const MAX_IMAGES: usize = 4;
 /// Largest message accepted from a server.
 pub(crate) const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -87,10 +90,35 @@ pub struct ToolDef {
     pub input_schema: Value,
 }
 
+/// A prompt as the server describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptDef {
+    pub name: String,
+    pub description: String,
+    pub arguments: Vec<PromptArgument>,
+}
+
+/// A resource, or a template for the addresses of several (`file:///{path}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceDef {
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub template: bool,
+}
+
+/// What the server said it has in the handshake.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Offers {
+    pub tools: bool,
+    pub prompts: bool,
+    pub resources: bool,
+}
+
 /// What a `tools/call` returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallOutput {
-    pub text: String,
+    pub content: ServerContent,
     pub is_error: bool,
 }
 
@@ -104,6 +132,7 @@ pub struct Client {
     transport: Box<dyn Transport>,
     /// `serverInfo.name` and `.version` from `initialize`.
     pub server_info: String,
+    pub offers: Offers,
     /// How many sessions the server ended. Held while a new one is started, so of the calls that find theirs ended
     /// at the same time only the first starts another.
     expired: Mutex<u64>,
@@ -123,9 +152,11 @@ impl Client {
         let mut client = Self {
             transport,
             server_info: String::new(),
+            offers: Offers::default(),
             expired: Mutex::new(0),
         };
         let init = client.handshake(timeout)?;
+        client.offers = offers(&init);
         let info = &init["serverInfo"];
         client.server_info = format!(
             "{} {}",
@@ -147,12 +178,10 @@ impl Client {
             }),
             timeout,
         )?;
-        if init
-            .get("capabilities")
-            .and_then(|c| c.get("tools"))
-            .is_none()
-        {
-            return Err(McpError::Protocol("the server offers no tools".into()));
+        if offers(&init) == Offers::default() {
+            return Err(McpError::Protocol(
+                "the server offers no tools, prompts or resources".into(),
+            ));
         }
         self.transport
             .notify("notifications/initialized", json!({}))?;
@@ -175,6 +204,15 @@ impl Client {
             }
             other => other,
         }
+    }
+}
+
+fn offers(init: &Value) -> Offers {
+    let has = |what: &str| init["capabilities"].get(what).is_some_and(|v| !v.is_null());
+    Offers {
+        tools: has("tools"),
+        prompts: has("prompts"),
+        resources: has("resources"),
     }
 }
 
@@ -228,38 +266,98 @@ impl StdioServer {
 }
 
 impl Client {
-    /// Every tool the server offers (following `nextCursor`).
-    pub fn list_tools(&self, timeout: Duration) -> Result<Vec<ToolDef>, McpError> {
-        let mut tools = Vec::new();
+    /// Every item of the paged list `method`, which are under `key`.
+    fn list(&self, method: &str, key: &str, timeout: Duration) -> Result<Vec<Value>, McpError> {
+        let mut found = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..100 {
             let params = match &cursor {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
             };
-            let page = self.request("tools/list", params, timeout)?;
-            let Some(items) = page["tools"].as_array() else {
-                return Err(McpError::Protocol("tools/list without `tools`".into()));
+            let mut page = self.request(method, params, timeout)?;
+            let Some(items) = page[key].as_array_mut() else {
+                return Err(McpError::Protocol(format!("{method} without `{key}`")));
             };
-            for t in items {
-                let Some(name) = t["name"].as_str() else {
-                    continue;
-                };
-                tools.push(ToolDef {
-                    name: name.to_owned(),
-                    description: t["description"].as_str().unwrap_or_default().to_owned(),
+            found.append(items);
+            match page["nextCursor"].as_str() {
+                Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
+                _ => return Ok(found),
+            }
+        }
+        Err(McpError::Protocol(format!("{method} never ended")))
+    }
+
+    /// Every tool the server offers; none when it has only prompts or resources.
+    pub fn list_tools(&self, timeout: Duration) -> Result<Vec<ToolDef>, McpError> {
+        if !self.offers.tools {
+            return Ok(Vec::new());
+        }
+        let items = self.list("tools/list", "tools", timeout)?;
+        Ok(items
+            .into_iter()
+            .filter_map(|t| {
+                Some(ToolDef {
+                    name: t["name"].as_str()?.to_owned(),
+                    description: string(&t, "description"),
                     input_schema: t
                         .get("inputSchema")
                         .cloned()
                         .unwrap_or_else(|| json!({"type": "object"})),
-                });
-            }
-            match page["nextCursor"].as_str() {
-                Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
-                _ => return Ok(tools),
-            }
+                })
+            })
+            .collect())
+    }
+
+    /// Every prompt the server offers, if it has any.
+    pub fn list_prompts(&self, timeout: Duration) -> Result<Vec<PromptDef>, McpError> {
+        if !self.offers.prompts {
+            return Ok(Vec::new());
         }
-        Err(McpError::Protocol("tools/list never ended".into()))
+        let items = self.list("prompts/list", "prompts", timeout)?;
+        Ok(items
+            .into_iter()
+            .filter_map(|p| {
+                let arguments = p["arguments"].as_array().into_iter().flatten();
+                Some(PromptDef {
+                    name: p["name"].as_str()?.to_owned(),
+                    description: string(&p, "description"),
+                    arguments: arguments
+                        .filter_map(|a| {
+                            Some(PromptArgument {
+                                name: a["name"].as_str()?.to_owned(),
+                                required: a["required"].as_bool().unwrap_or(false),
+                            })
+                        })
+                        .collect(),
+                })
+            })
+            .collect())
+    }
+
+    /// The resources the server lists, and its templates (which many servers don't have: an error there means
+    /// none).
+    pub fn list_resources(&self, timeout: Duration) -> Result<Vec<ResourceDef>, McpError> {
+        if !self.offers.resources {
+            return Ok(Vec::new());
+        }
+        let def = |r: Value, key: &str, template: bool| {
+            Some(ResourceDef {
+                uri: r[key].as_str()?.to_owned(),
+                name: string(&r, "name"),
+                description: string(&r, "description"),
+                template,
+            })
+        };
+        let listed = self.list("resources/list", "resources", timeout)?;
+        let templates = self
+            .list("resources/templates/list", "resourceTemplates", timeout)
+            .unwrap_or_default();
+        let listed = listed.into_iter().filter_map(|r| def(r, "uri", false));
+        let templates = templates
+            .into_iter()
+            .filter_map(|r| def(r, "uriTemplate", true));
+        Ok(listed.chain(templates).collect())
     }
 
     /// Calls a tool. Text content is returned as is; other content is described.
@@ -274,34 +372,124 @@ impl Client {
             json!({"name": name, "arguments": arguments}),
             timeout,
         )?;
-        let mut text = String::new();
+        let mut content = ServerContent::default();
         for item in result["content"].as_array().into_iter().flatten() {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            match item["type"].as_str() {
-                Some("text") => text.push_str(item["text"].as_str().unwrap_or_default()),
-                Some("resource") => match item["resource"]["text"].as_str() {
-                    Some(t) => text.push_str(t),
-                    None => text.push_str("[binary resource omitted]"),
-                },
-                Some("resource_link") => text.push_str(&format!(
-                    "[resource link: {}]",
-                    item["uri"].as_str().unwrap_or("?")
-                )),
-                Some(other) => text.push_str(&format!("[{other} content omitted]")),
-                None => {}
-            }
+            add_content(&mut content, item);
         }
-        if text.is_empty()
+        if content.text.is_empty()
             && let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null())
         {
-            text = structured.to_string();
+            content.text = structured.to_string();
         }
         Ok(CallOutput {
-            text,
+            content,
             is_error: result["isError"].as_bool().unwrap_or(false),
         })
+    }
+
+    /// The text of a prompt. One made of several messages says who speaks in each.
+    pub fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<ServerContent, McpError> {
+        let arguments: serde_json::Map<String, Value> = arguments
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
+            .collect();
+        let params = json!({"name": name, "arguments": arguments});
+        let result = self.request("prompts/get", params, timeout)?;
+        let Some(messages) = result["messages"].as_array() else {
+            return Err(McpError::Protocol("prompts/get without `messages`".into()));
+        };
+        let mut content = ServerContent::default();
+        for message in messages {
+            if messages.len() > 1 {
+                new_line(&mut content.text);
+                content.text.push_str(match message["role"].as_str() {
+                    Some("assistant") => "Assistant:\n",
+                    _ => "User:\n",
+                });
+            }
+            // One block by the specification; some servers send a list, as for tools.
+            match &message["content"] {
+                Value::Array(items) => items.iter().for_each(|i| add_content(&mut content, i)),
+                item => add_content(&mut content, item),
+            }
+        }
+        Ok(content)
+    }
+
+    pub fn read_resource(&self, uri: &str, timeout: Duration) -> Result<ServerContent, McpError> {
+        let result = self.request("resources/read", json!({"uri": uri}), timeout)?;
+        let Some(parts) = result["contents"].as_array() else {
+            return Err(McpError::Protocol(
+                "resources/read without `contents`".into(),
+            ));
+        };
+        let mut content = ServerContent::default();
+        for part in parts {
+            new_line(&mut content.text);
+            add_resource(&mut content, part);
+        }
+        Ok(content)
+    }
+}
+
+fn string(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or_default().to_owned()
+}
+
+fn new_line(text: &mut String) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+}
+
+/// Adds one content block: its text, or an image, or a note about what smith can't pass on.
+fn add_content(content: &mut ServerContent, item: &Value) {
+    new_line(&mut content.text);
+    match item["type"].as_str() {
+        Some("text") => content
+            .text
+            .push_str(item["text"].as_str().unwrap_or_default()),
+        Some("image") => add_image(content, &string(item, "mimeType"), item["data"].as_str()),
+        Some("resource") => add_resource(content, &item["resource"]),
+        Some("resource_link") => content.text.push_str(&format!(
+            "[resource link: {}]",
+            item["uri"].as_str().unwrap_or("?")
+        )),
+        Some(other) => content.text.push_str(&format!("[{other} content omitted]")),
+        None => {}
+    }
+}
+
+/// Adds a resource's content: `text`, or a base64 `blob`, of which only images can be passed on.
+fn add_resource(content: &mut ServerContent, resource: &Value) {
+    let media_type = string(resource, "mimeType");
+    match resource["text"].as_str() {
+        Some(text) => content.text.push_str(text),
+        None if media_type.starts_with("image/") => {
+            add_image(content, &media_type, resource["blob"].as_str());
+        }
+        None => content.text.push_str("[binary resource omitted]"),
+    }
+}
+
+fn add_image(content: &mut ServerContent, media_type: &str, data: Option<&str>) {
+    match data {
+        Some(data) if content.images.len() < MAX_IMAGES => {
+            content.images.push(ServerImage {
+                media_type: media_type.to_owned(),
+                data: data.to_owned(),
+            });
+            content
+                .text
+                .push_str(&format!("[image {}]", content.images.len()));
+        }
+        Some(_) => content.text.push_str("[image left out: too many]"),
+        None => content.text.push_str("[image without data]"),
     }
 }
 

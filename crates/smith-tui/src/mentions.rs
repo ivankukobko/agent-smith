@@ -30,6 +30,9 @@ pub(crate) fn attach_mentions(
     let mut images = Vec::new();
     let mut total = 0usize;
     for path in complete::mentions(mentions_source) {
+        if session.server_resource(&path).is_some() {
+            continue; // See `attach_resources`.
+        }
         if is_folder(workspace, &path) {
             attached.push(attach_folder(workspace, &path, &mut text));
             continue;
@@ -71,6 +74,35 @@ pub(crate) fn attach_mentions(
         attached.push(format!("{path} ({} lines)", content.lines().count()));
     }
     (text, attached, images)
+}
+
+/// Attaches the servers' resources `@server:uri` in `mentions_source` (what the user typed) to the prompt `text`, as
+/// [`attach_mentions`] does files. `attached` gets a note about each for the transcript.
+pub(crate) async fn attach_resources(
+    session: &Session,
+    mentions_source: &str,
+    cancel: &smith_core::CancellationToken,
+    text: &mut String,
+    attached: &mut Vec<String>,
+    images: &mut Vec<ContentBlock>,
+) {
+    for mention in complete::mentions(mentions_source) {
+        let Some((server, uri)) = session.server_resource(&mention) else {
+            continue;
+        };
+        let read = session.read_server_resource(server.as_ref(), uri, cancel);
+        match read.await {
+            Ok((content, mut found)) => {
+                text.push_str(&format!(
+                    "\n\n<resource server=\"{}\" uri=\"{uri}\">\n{content}\n</resource>",
+                    server.name()
+                ));
+                attached.push(format!("{mention} ({} lines)", content.lines().count()));
+                images.append(&mut found);
+            }
+            Err(why) => attached.push(format!("{mention} (not attached: {why})")),
+        }
+    }
 }
 
 /// Whether a mention names a folder: a trailing `/`, or a real directory (a symlink to one is not followed).

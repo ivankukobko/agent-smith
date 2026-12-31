@@ -234,6 +234,8 @@ the page doesn't mention. Claude stays on API keys and phase 3 unless Anthropic 
 
 ## Phase 6: web search
 
+*(done)* As described, with Brave and SearXNG. Not tried against either service yet.
+
 A `web_search` tool with one backend you choose: Brave, Tavily, Exa, or your own SearXNG.
 
 ```toml
@@ -251,6 +253,9 @@ api_key = "keyring:brave"
 Start with Brave and SearXNG. Until then, document a search MCP server in `mcp.md`.
 
 ## Phase 7: MCP prompts and resources
+
+*(done)* As described. In editors, resources are read by the agent; `@server:uri` is for the terminal UI. Images go to
+models set up to take them (`supports_images`).
 
 - Accept servers that offer prompts or resources but no tools.
 - Prompts become slash commands (`/server:prompt`), marked as the server's, and pinned like tools.

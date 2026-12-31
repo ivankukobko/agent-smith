@@ -26,8 +26,9 @@ pub use model::{
     HarnessConfig, HookConfig, HookEvent, Limits, McpConfig, McpOAuthConfig, McpServerConfig,
     ModelHarness, ModelInfo, NotificationsConfig, NotifyMethod, NotifyWhen, PathRules,
     PolicyConfig, ProviderConfig, ProviderKind, SandboxConfig, SandboxLimits, SandboxMode,
-    SessionsConfig, SkillSource, SkillsConfig, StepMode, ToolLoading, TrustLevel, WebRules,
-    WireApi, WorkspaceConfig, WorkspacePolicy, WorkspaceSandbox, mcp_url_allowed,
+    SearchProvider, SessionsConfig, SkillSource, SkillsConfig, StepMode, ToolLoading, TrustLevel,
+    WebRules, WebSearchConfig, WireApi, WorkspaceConfig, WorkspacePolicy, WorkspaceSandbox,
+    mcp_url_allowed,
 };
 pub use secret::{Secret, SecretError, SecretRef, expand_secrets};
 pub use smith_util::sha256_hex;

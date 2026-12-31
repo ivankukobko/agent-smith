@@ -871,6 +871,7 @@ fn custom_detail(c: &smith_core::CustomCommand) -> String {
         smith_core::CommandSource::Project => "project",
         smith_core::CommandSource::User => "yours",
         smith_core::CommandSource::Builtin => "built in",
+        smith_core::CommandSource::Server => "from its MCP server",
     };
     match &c.argument_hint {
         Some(hint) => format!("{} · {whose} · /{} {hint}", c.description, c.name),

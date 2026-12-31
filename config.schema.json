@@ -196,6 +196,11 @@
         "$ref": "#/$defs/HookConfig"
       }
     },
+    "web_search": {
+      "description": "The search service behind the `web_search` tool; without one, the tool isn't offered. Only your own config can\nset this: a project's is ignored, trusted or not.",
+      "$ref": "#/$defs/WebSearchConfig",
+      "default": {}
+    },
     "workspaces": {
       "description": "Settings for single workspaces, keyed by the folder's full path (`~/` is the home directory). Only your own\nconfig can set these: a project's are ignored, trusted or not.",
       "type": "object",
@@ -366,6 +371,13 @@
         },
         "supports_tools": {
           "description": "Whether the model handles native tool calls. `false`: the tools are described in the system prompt and\nthe model writes `<tool_call>{\"name\": …, \"arguments\": {…}}</tool_call>` blocks instead (for models whose\nnative calls are missing or unreliable). Unset: native calls, and for `openai-compatible` servers the\nsame fallback once the server answers that the model doesn't support tools.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supports_images": {
+          "description": "Whether the model takes images, so that those in MCP tool results are passed on to it. Default: yes for\nAnthropic, OpenAI and Gemini, no for `openai-compatible`, where a model without vision refuses the\nconversation. Images you attach yourself are always sent.",
           "type": [
             "boolean",
             "null"
@@ -774,7 +786,7 @@
       "additionalProperties": false
     },
     "WebRules": {
-      "description": "Domains for `web_fetch`. `docs.rs` also covers its subdomains (`*.docs.rs` means the same); `*` is every\ndomain. Deny beats allow; anything else asks.",
+      "description": "Domains for `web_fetch` and `web_search` (by its service's host). `docs.rs` also covers its subdomains (`*.docs.rs` means the same); `*` is every\ndomain. Deny beats allow; anything else asks.",
       "type": "object",
       "properties": {
         "allow": {
@@ -1115,6 +1127,56 @@
           "description": "When the agent says it's done. Failing gives the output to the model to go on working, up to 3 times\na prompt.",
           "type": "string",
           "const": "prompt_end"
+        }
+      ]
+    },
+    "WebSearchConfig": {
+      "description": "Where `web_search` sends its queries.",
+      "type": "object",
+      "properties": {
+        "provider": {
+          "description": "`brave` (needs `api_key`) or `searxng` (needs `url`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SearchProvider"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "url": {
+          "description": "The address of your SearXNG instance, e.g. `\"http://localhost:8888\"`. It may be on your own network.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api_key": {
+          "description": "Brave API key reference. Literal keys are rejected.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SearchProvider": {
+      "oneOf": [
+        {
+          "description": "The Brave Search API.",
+          "type": "string",
+          "const": "brave"
+        },
+        {
+          "description": "A SearXNG instance with JSON answers turned on.",
+          "type": "string",
+          "const": "searxng"
         }
       ]
     },

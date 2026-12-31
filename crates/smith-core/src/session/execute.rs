@@ -89,6 +89,8 @@ impl Session {
                 end.reached(input)
             })
         });
+        // After all the results: providers want those first.
+        results.append(&mut smith_util::lock(&self.result_images));
         // Every tool call gets a result, even when stopping, so the history stays valid for the next prompt.
         self.messages.push(Message {
             role: Role::User,
@@ -440,13 +442,10 @@ impl Session {
         let sink: smith_tools::OutputSink = Arc::new(move |chunk: &str| {
             let _ = live_tx.send(chunk.to_owned());
         });
-        let call = tokio::time::timeout(
-            budget,
-            smith_tools::CALL_ID.scope(
-                id.to_owned(),
-                smith_tools::OUTPUT_SINK.scope(sink, tool.call(self.workspace.clone(), input)),
-            ),
-        );
+        let images = smith_tools::ImageSink::default();
+        let call = smith_tools::OUTPUT_SINK.scope(sink, tool.call(self.workspace.clone(), input));
+        let call = smith_tools::IMAGE_SINK.scope(images.clone(), call);
+        let call = tokio::time::timeout(budget, smith_tools::CALL_ID.scope(id.to_owned(), call));
         // Redacted here, not in the reader: a secret can straddle two chunks.
         let mut live = smith_tools::StreamRedactor::new((*self.redactor).clone());
         let ran = smith_tools::drive_live(call, &mut live_rx, |raw| {
@@ -477,10 +476,11 @@ impl Session {
                 } else {
                     Keep::MostlyHead
                 };
-                (
-                    redact_and_cut(&self.redactor, output, bounds.output_cap, keep),
-                    false,
-                )
+                let mut output = redact_and_cut(&self.redactor, output, bounds.output_cap, keep);
+                let images = std::mem::take(&mut *smith_util::lock(&images));
+                let mut images = self.take_images(images, &mut output);
+                smith_util::lock(&self.result_images).append(&mut images);
+                (output, false)
             }
             Ok(Err(e)) => (
                 smith_tools::with_args_example(e.to_string(), &tool.input_schema()),
