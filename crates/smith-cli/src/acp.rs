@@ -99,7 +99,7 @@ impl SessionFactory for CliFactory {
 /// When the config sets no model: the one to start with, found on this machine or through an API key in the
 /// environment. An error says what to set up when there is none.
 fn first_run_model(opts: &LoadOptions) -> Result<Option<Found>> {
-    let config = smith_config::load(opts)?.config;
+    let config = crate::setup::load_config(opts)?.config;
     if config.default_model.is_some() {
         return Ok(None);
     }

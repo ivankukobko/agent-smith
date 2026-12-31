@@ -43,6 +43,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "effort",
         "how hard the model thinks · /effort off|low|medium|high|default",
     ),
+    (
+        "trust",
+        "how much the agent may do here without asking · /trust standard|relaxed|open",
+    ),
     ("diff", "the workspace's changes"),
     (
         "context",

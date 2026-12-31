@@ -381,6 +381,7 @@ impl Session {
                 decision: decision.into(),
                 reason: verdict.reason.clone(),
                 approved,
+                level: self.audited_level(),
             };
             if let Err(e) = record(audit, id, name, event).await {
                 return (

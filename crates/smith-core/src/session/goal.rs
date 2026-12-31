@@ -318,6 +318,7 @@ impl Session {
                 decision: "allow".into(),
                 reason: reason.into(),
                 approved: None,
+                level: self.audited_level(),
             };
             if let Err(e) = super::record(audit, &id, "shell", event).await {
                 let output = format!(

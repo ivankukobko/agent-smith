@@ -616,4 +616,41 @@ mod tests {
         assert!(!trusted(&wt_root));
         assert!(trusted(&root), "the main checkout keeps its own");
     }
+
+    #[test]
+    fn a_worktree_stands_for_its_main_checkout() {
+        let repo = repo();
+        let state = tempfile::tempdir().expect("state");
+        std::fs::create_dir_all(repo.path().join("sub/.agent-smith")).expect("mkdir");
+        std::fs::write(
+            repo.path().join("sub/.agent-smith/config.toml"),
+            "version = 1\n",
+        )
+        .expect("write");
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "config"]);
+        let canonical = |p: &Path| dunce::canonicalize(p).expect("canonical");
+        let main = |cwd: &Path| crate::trust::main_checkout_in(cwd, state.path());
+
+        let top = create(repo.path(), state.path(), Some("top")).expect("create");
+        assert_eq!(
+            main(&top.workspace).as_deref().map(canonical),
+            Some(canonical(repo.path()))
+        );
+        // A project inside the repository stands for itself, not for the repository.
+        let sub = create(&repo.path().join("sub"), state.path(), Some("sub")).expect("create");
+        assert_eq!(
+            main(&sub.workspace).as_deref().map(canonical),
+            Some(canonical(&repo.path().join("sub")))
+        );
+        assert_eq!(main(repo.path()), None);
+        // The agent can rewrite the worktree's `.git` file: it can't claim another project's level that way.
+        let other = super::tests::repo();
+        std::fs::write(
+            top.path.join(".git"),
+            format!("gitdir: {}\n", other.path().join(".git").display()),
+        )
+        .expect("write");
+        assert_eq!(main(&top.workspace), None);
+    }
 }

@@ -330,7 +330,7 @@ pub(crate) fn run(
             }
         });
     }
-    let model = smith_config::load(opts)?
+    let model = crate::setup::load_config(opts)?
         .config
         .default_model
         .unwrap_or_default();

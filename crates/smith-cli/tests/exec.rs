@@ -722,3 +722,43 @@ async fn exec_runs_custom_commands() {
     assert_eq!(last_user(0), "Say hello to the team.");
     assert_eq!(last_user(1), "Summarise yesterday's commits.");
 }
+
+/// `echo made-$(echo it)`: a line the parser can't read, which shows whether it ran.
+const UNREADABLE: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"echo made-$(echo it) > made.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_level_lets_unreadable_lines_run_in_the_sandbox() {
+    // Nobody can answer in `smith exec`, so what would ask is refused.
+    for level in ["standard", "relaxed"] {
+        let server = FakeServer::start_model_api(vec![Reply::sse(UNREADABLE), Reply::sse(ANSWER)])
+            .await
+            .expect("server");
+        let fx = fixture(&server.url, "approval = \"auto\"\n");
+        let out = smith(&fx.work, &fx.user, &["trust", "--level", level]).await;
+        assert!(out.status.success(), "{out:?}");
+        let out = smith(&fx.work, &fx.user, &["exec", "make it"]).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if level == "relaxed" && stderr.contains("no OS sandbox is available") {
+            assert!(
+                std::env::var_os("SMITH_REQUIRE_SANDBOX").is_none_or(|v| v.is_empty()),
+                "{stderr}"
+            );
+            return;
+        }
+        let made = fs::read_to_string(fx.work.join("made.txt")).ok();
+        let audit = smith(&fx.work, &fx.user, &["audit"]).await;
+        let audit = String::from_utf8_lossy(&audit.stdout).into_owned();
+        if level == "relaxed" {
+            assert_eq!(made.as_deref(), Some("made-it\n"), "{out:?}");
+            assert!(stderr.contains("level is relaxed"), "{stderr}");
+            assert!(audit.contains("[relaxed]"), "{audit}");
+        } else {
+            assert_eq!(made, None, "{out:?}");
+            assert!(!audit.contains("[standard]"), "{audit}");
+        }
+    }
+}

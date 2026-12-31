@@ -21,8 +21,9 @@ pub(crate) struct Switcher {
     pub mode: Mutex<Mode>,
     pub model: Mutex<String>,
     pub tool_names: Vec<String>,
-    pub sandbox_note: Option<String>,
-    pub sandbox: Option<Arc<smith_sandbox::Sandbox>>,
+    /// What the prompt says about the sandbox, and the sandbox itself; both change with the workspace's level.
+    pub sandbox_note: Mutex<Option<String>>,
+    pub sandbox: Mutex<Option<Arc<smith_sandbox::Sandbox>>>,
     /// What the last listing found.
     pub found: Arc<Mutex<Vec<Found>>>,
     /// Where conversations are saved; `None` when saving is off or there's no state directory.
@@ -56,8 +57,8 @@ impl Switcher {
             mode: Mutex::new(*lock(&self.mode)),
             model: Mutex::new(lock(&self.model).clone()),
             tool_names: self.tool_names.clone(),
-            sandbox_note: self.sandbox_note.clone(),
-            sandbox: self.sandbox.clone(),
+            sandbox_note: Mutex::new(lock(&self.sandbox_note).clone()),
+            sandbox: Mutex::new(lock(&self.sandbox).clone()),
             found: self.found.clone(),
             sessions: self.sessions.clone(),
             conversation: Mutex::new(new_conversation()),
@@ -77,7 +78,7 @@ impl Switcher {
         let names: Vec<&str> = self.tool_names.iter().map(String::as_str).collect();
         let mut prompt =
             smith_core::system_prompt(session.workspace(), mode.approval(), &names, model);
-        prompt.extend(self.sandbox_note.clone());
+        prompt.extend(lock(&self.sandbox_note).clone());
         if mode == Mode::Plan {
             prompt.push_str(smith_core::PLAN_MODE);
         }
@@ -156,10 +157,11 @@ impl SessionHost for Switcher {
     }
 
     fn diff(&self, session: &Session) -> Result<String, String> {
+        let sandbox = lock(&self.sandbox).clone();
         crate::gitdiff::workspace_diff(
             session.workspace().root(),
             Some(session.workspace().guard()),
-            self.sandbox.as_deref(),
+            sandbox.as_deref(),
         )
     }
 
@@ -253,6 +255,66 @@ impl SessionHost for Switcher {
         let prompt = self.prompt(session, &model);
         session.set_approval(mode.approval(), prompt);
         Ok(())
+    }
+
+    fn set_level(
+        &self,
+        level: smith_config::TrustLevel,
+        session: &mut Session,
+    ) -> Result<(Mode, String), String> {
+        let (path, _) =
+            crate::trust::save_level(&self.load, level).map_err(|e| format!("{e:#}"))?;
+        let loaded = crate::setup::load_config(&self.load).map_err(|e| e.to_string())?;
+        // Only what the level decides: the rest of the config stays as this chat started with it.
+        let mut config = lock(&self.config).clone();
+        config.level = loaded.config.level;
+        config.approval = loaded.config.approval;
+        config.sandbox.network = loaded.config.sandbox.network;
+        let policy = smith_policy::Policy::new(&config, smith_policy::home_dir().as_deref())
+            .map_err(|e| e.to_string())?;
+        let (sandbox, _) = crate::setup::command_sandbox(&config, session.workspace(), &policy);
+        // Plan mode stays: it is about this conversation, not about the workspace.
+        let mode = match *lock(&self.mode) {
+            Mode::Plan => Mode::Plan,
+            Mode::Approval(_) => Mode::Approval(config.approval),
+        };
+        let policy = policy
+            .with_sandbox(sandbox.is_some())
+            .with_approval(mode.approval());
+        let allow_unsandboxed = config.sandbox.allow_unsandboxed;
+        let shell =
+            smith_tools::Shell::detect(sandbox.clone()).allowing_escalation(allow_unsandboxed);
+        {
+            let mut note = lock(&self.sandbox_note);
+            let worktree = note.as_deref().is_some_and(|n| n.ends_with(WORKTREE_NOTE));
+            *note = sandbox
+                .as_deref()
+                .map(|sb| crate::setup::sandbox_prompt(sb, allow_unsandboxed));
+            if worktree {
+                note.get_or_insert_default().push_str(WORKTREE_NOTE);
+            }
+        }
+        let mut told = format!(
+            "this workspace is now {level}: {}\nsaved in {}; other open chats keep the level they have",
+            level.describe(),
+            path.display()
+        );
+        if level != smith_config::TrustLevel::Standard {
+            if mode != Mode::Approval(smith_config::ApprovalMode::Auto) {
+                told.push_str(&format!(
+                    "\nit takes effect in auto mode, and this chat is in {mode} mode"
+                ));
+            } else if sandbox.is_none() {
+                told.push_str("\nthere is no sandbox here, so commands still ask");
+            }
+        }
+        *lock(&self.sandbox) = sandbox;
+        *lock(&self.config) = config;
+        *lock(&self.mode) = mode;
+        let model = lock(&self.model).clone();
+        let prompt = self.prompt(session, &model);
+        session.set_policy(policy, vec![Arc::new(shell)], prompt);
+        Ok((mode, told))
     }
 }
 
@@ -429,7 +491,10 @@ fn open_worktree_chat(
         *lock(&host.config) = config;
     }
     host.found = Arc::new(Mutex::new(found));
-    host.sandbox_note = Some(host.sandbox_note.unwrap_or_default() + WORKTREE_NOTE);
+    {
+        let mut note = lock(&host.sandbox_note);
+        *note = Some(note.take().unwrap_or_default() + WORKTREE_NOTE);
+    }
     host.worktree = Some(worktree.clone());
     let mut told = vec![format!(
         "a new chat in its own git worktree, on branch {}: {}\nit starts from the last commit (uncommitted changes in \
@@ -505,6 +570,70 @@ fn status_of(host: &Switcher, session: &Session) -> smith_tui::Status {
         mode: *lock(&host.mode),
         root: crate::tui::shorten_home(&session.workspace().root().display().to_string()),
         effort: session.config().effort,
+        level: lock(&host.config).level,
         ..smith_tui::Status::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use smith_config::{ApprovalMode, CliOverrides, LoadOptions, TrustLevel};
+
+    use super::*;
+
+    #[test]
+    fn a_level_applies_to_the_open_chat_both_ways() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = dunce::canonicalize(tmp.path()).expect("canonical");
+        let (cwd, user) = (home.join("repo"), home.join("user"));
+        std::fs::create_dir_all(cwd.join(".git")).expect("mkdir");
+        std::fs::create_dir_all(&user).expect("mkdir");
+        std::fs::write(
+            user.join("config.toml"),
+            "default_model = \"ollama/x\"\napproval = \"ask\"\n[sessions]\nsave = false\n",
+        )
+        .expect("write");
+        let opts = LoadOptions {
+            cwd,
+            system_file: None,
+            user_dir: Some(user),
+            home: Some(home),
+            entry_from: None,
+            env: BTreeMap::new(),
+            cli: CliOverrides::default(),
+        };
+        let built =
+            crate::setup::build_session(&opts, Arc::new(smith_core::DenyApprovals), None, vec![])
+                .expect("session");
+        let (host, mut session) = (built.models, built.session);
+        let auto = Mode::Approval(ApprovalMode::Auto);
+        let network = |host: &Switcher| lock(&host.sandbox).as_ref().map(|s| s.spec().network);
+        let sandboxed = network(&host).is_some();
+
+        let (mode, told) = host
+            .set_level(TrustLevel::Open, &mut session)
+            .expect("open");
+        assert_eq!(mode, auto);
+        assert!(told.contains("to the internet"), "{told}");
+        assert_eq!(session.approval(), ApprovalMode::Auto);
+        assert_eq!(network(&host), sandboxed.then_some(true));
+
+        // Going back takes effect at once too, in this chat and its sandbox.
+        let (mode, _) = host
+            .set_level(TrustLevel::Standard, &mut session)
+            .expect("standard");
+        assert_eq!(mode, Mode::Approval(ApprovalMode::Ask));
+        assert_eq!(session.approval(), ApprovalMode::Ask);
+        assert_eq!(network(&host), sandboxed.then_some(false));
+
+        // Plan mode stays, and still changes nothing.
+        host.set_mode(Mode::Plan, &mut session).expect("plan");
+        let (mode, _) = host
+            .set_level(TrustLevel::Relaxed, &mut session)
+            .expect("relaxed");
+        assert_eq!(mode, Mode::Plan);
+        assert_eq!(session.approval(), ApprovalMode::ReadOnly);
     }
 }

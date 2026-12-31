@@ -143,6 +143,16 @@ pub trait SessionHost: Send + Sync {
     fn save_default_model(&self, id: &str) -> Result<String, String>;
     /// Puts `session` in `mode` for the next prompts.
     fn set_mode(&self, mode: Mode, session: &mut Session) -> Result<(), String>;
+    /// Gives the workspace this level in the user config, and `session` with it, for the next prompts. Returns the
+    /// mode the session is in now and what to tell the user.
+    fn set_level(
+        &self,
+        level: smith_config::TrustLevel,
+        session: &mut Session,
+    ) -> Result<(Mode, String), String> {
+        let _ = (level, session);
+        Err("setting a level isn't available here".into())
+    }
     /// The changes in `session`'s workspace, as a unified diff (`git diff`, untracked files listed).
     fn diff(&self, session: &Session) -> Result<String, String>;
     /// Saves the conversation so far; called after each prompt.

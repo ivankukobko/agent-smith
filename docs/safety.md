@@ -7,6 +7,7 @@ does so in an OS **sandbox**. This page is how to use that. For what is and isn'
 [threat model](THREAT_MODEL.md).
 
 - [Approval modes](#approval-modes)
+- [Trust levels](#trust-levels)
 - [Commands and the policy](#commands-and-the-policy)
 - [Your own rules](#your-own-rules)
 - [The sandbox](#the-sandbox)
@@ -35,23 +36,60 @@ there it would be `read-only`. `smith exec` can't ask anyone, so in `ask` mode i
 smith --approval auto-edit exec "rename parse_args to parse_cli_args"
 ```
 
+## Trust levels
+
+A level says how much the agent may do in **one workspace** without asking. It is saved in your own config, never
+in the repository.
+
+```bash
+smith trust --level relaxed   # for the workspace you are in; standard goes back
+smith trust --show            # the level here, and what it means
+```
+
+In the terminal UI, `/trust` does the same and applies to the open chat at once.
+
+| | `standard` | `relaxed` | `open` |
+|---|---|---|---|
+| Approval mode a chat starts in | your setting | `auto` | `auto` |
+| Lines smith can't see through (`$(…)`, `python -c`) | ask | run in the sandbox | run in the sandbox |
+| Network for commands | your setting | off | **on** |
+| `web_fetch` | asks | asks | runs |
+| `docker`, `ssh`, `sudo` and others that act outside the sandbox | ask | ask | ask |
+| Leaving the sandbox | asks | asks | asks |
+
+- **`relaxed`** is the one to use in projects you know: without a network, text that tricks the agent still has no
+  way to send your files anywhere.
+- **`open`** gives that up. Commands and web pages can send anything the agent reads to the internet.
+
+At every level the denied files, your `deny` and `ask` rules, limits, redaction, checkpoints and the audit log
+stay. A `deny` rule can't see a command hidden inside a line smith can't read, though; there only the sandbox holds.
+
+- A level works in `auto` mode, and where a sandbox is active. Switch to `ask` mode and every question is back.
+- It covers exactly that folder, not projects inside or beside it. Your home directory can't have one. Chats in
+  smith's worktrees have the level of the main checkout.
+- It doesn't trust the project's own config (that is `smith trust` alone), and an untrusted project can still make
+  things stricter.
+
+More can be set for one workspace; see [configuration](configuration.md#settings-for-one-workspace).
+
 ## Commands and the policy
 
 For each `shell` call the policy decides:
 
 1. **The line is split into its commands.** `cargo test 2>&1 | tail && git status` is `cargo test`, `tail`,
    `git status`. Each is checked against your `[policy.commands]` rules, and the strictest answer wins.
-2. **Lines it can't see through always ask, even in `auto` mode:**
+2. **Lines it can't see through ask, even in `auto` mode** (unless the workspace's [level](#trust-levels) leaves them
+   to the sandbox):
    - `$(…)`, subshells, here-documents, `sh -c`, `xargs`, `env`, `find -exec`, `git -c`;
    - inline code: `python -c`, `node -e`, `perl -ne`, an `awk` program that calls `system()`, pipes or prints
      to a file;
-   - setting a variable that changes what runs: `export PATH=…`, `LD_PRELOAD`, `GIT_*`, `NODE_OPTIONS`;
-   - a program that runs the command somewhere the sandbox doesn't reach: `docker`, `ssh`, `osascript`.
+   - setting a variable that changes what runs: `export PATH=…`, `LD_PRELOAD`, `GIT_*`, `NODE_OPTIONS`.
 
    Scripts run like any other program: `python3 -m pytest` and `node build.js` are decided like `npm test`.
-3. **Files are checked.** Files named in redirects or as arguments are checked against `read_deny` and
+3. **Programs that act outside the sandbox always ask**: `docker`, `ssh`, `osascript`, `sudo` and the like.
+4. **Files are checked.** Files named in redirects or as arguments are checked against `read_deny` and
    `write_deny`, so `cat .env` or `echo x > .git/hooks/pre-commit` are refused outright.
-4. **Otherwise the approval mode decides.**
+5. **Otherwise the approval mode decides.**
 
 Where there is no sandbox (Windows, old kernels), commands always ask unless an allow rule matches.
 
@@ -97,7 +135,8 @@ nothing). With `network = true` it may ask the system whether a server's certifi
 
 **`network = true` opens the network, not this machine's services.** Commands still can't connect to Unix sockets,
 so Docker's daemon (which could mount any folder for them), an ssh agent or a database's socket stay out of reach.
-Reach a local database over TCP (`localhost:5432`).
+Reach a local database over TCP (`localhost:5432`). For `docker`, let the model ask to run the command outside the
+sandbox, or allow it there with [`allow_outside`](#running-a-command-outside-the-sandbox).
 
 **Linux** can't deny those (Landlock can only grant access), so there smith puts `.git/hooks`, `.git/config` and
 `.agent-smith` back after each command that changed them, and tells the model. `.env` stays readable (see the
@@ -136,7 +175,7 @@ Without the network, localhost depends on the system:
 When the sandbox is in the way of something you need (`git init`, a tool that must reach the network), the
 model can ask to run that one command outside it, saying why.
 
-- **That always asks you**, in every approval mode, `auto` included. The prompt says "outside the sandbox" and
+- **That asks you**, in every approval mode, `auto` included, unless you listed the command in `allow_outside`. The prompt says "outside the sandbox" and
   shows the model's reason.
 - "Always" covers only the same program and subcommand outside the sandbox, for the session.
 - Deny rules and `read_deny` / `write_deny` still apply, and read-only mode refuses.
@@ -144,6 +183,21 @@ model can ask to run that one command outside it, saying why.
   with the reduced environment, the timeout and the audit log.
 
 `sandbox.allow_unsandboxed = false` turns this off; a project can only turn it off.
+
+To stop being asked about a command you always approve, list it in your config, best for one workspace:
+
+```toml
+[workspaces."~/projects/app"]
+policy.commands.allow_outside = [["gh", "pr"], ["docker", "compose", "ps"]]
+```
+
+The line must start exactly like that: `./gh pr`, `PAGER=x gh pr` and `gh pr list > file` still ask, and so does a
+line with any other command in it. A project can't set this, trusted or not.
+
+> [!WARNING]
+> Nothing contains what runs this way. Don't list anything that runs code from the project: `["cargo", "test"]`
+> runs build scripts, `["git", "commit"]` runs hooks, and the agent can write both. `["docker"]` alone gives it your
+> whole disk.
 
 ## When smith itself runs in a container
 

@@ -578,8 +578,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, todos: bool, palette: P
     let mut left_spans: Vec<Span<'static>> = vec![
         Span::styled(printable(&format!(" smith · {}{effort} · ", s.model)), dim),
         Span::styled(format!("{} mode", s.mode), palette.mode_style(s.mode)),
-        Span::styled(printable(&format!(" · {}", s.root)), dim),
     ];
+    if s.level != smith_config::TrustLevel::Standard {
+        left_spans.push(Span::styled(
+            format!(" · {}", s.level),
+            Style::new().fg(palette.warn),
+        ));
+    }
+    left_spans.push(Span::styled(printable(&format!(" · {}", s.root)), dim));
     // The hints come last so they are the first thing cut when the terminal is narrow.
     if app.busy {
         let spinner = spinner_glyph(app.busy_since);

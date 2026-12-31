@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use smith_config::{
     ApprovalMode, CliOverrides, ConfigError, ENV_APPROVAL, ENV_MODEL, LayerKind, LoadOptions,
-    LoadedConfig, TRUST_FILE, TrustStore, load,
+    LoadedConfig, TRUST_FILE, TrustLevel, TrustStore, load,
 };
 
 struct Fixture {
@@ -60,6 +60,12 @@ impl Fixture {
             cwd: self.workspace.join("src/deep"),
             system_file: Some(self.system.clone()),
             user_dir: Some(self.user_dir.clone()),
+            home: self
+                .workspace
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_owned),
+            entry_from: None,
             env: BTreeMap::new(),
             cli: CliOverrides::default(),
         }
@@ -637,4 +643,119 @@ fn schema_describes_the_config() {
         schema["additionalProperties"],
         serde_json::Value::Bool(false)
     );
+}
+
+fn rule(words: &str) -> Vec<String> {
+    words.split_whitespace().map(str::to_owned).collect()
+}
+
+#[test]
+fn a_workspace_entry_applies_only_to_its_own_folder() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".git")).expect("mkdir");
+    f.user(&format!(
+        "approval = \"ask\"\n{PROVIDERS}\n[sandbox]\nnetwork = true\nwritable_roots = [\"/a\"]\n\
+         [policy.commands]\nallow = [[\"ls\"]]\n\
+         [workspaces.\"~/work/repo\"]\nlevel = \"relaxed\"\ndefault_model = \"usr/m\"\n\
+         sandbox.writable_roots = [\"/b\"]\npolicy.commands.allow = [[\"make\"]]\n\
+         policy.commands.allow_outside = [[\"gh\", \"pr\"]]\n"
+    ));
+    let loaded = f.load();
+    let c = &loaded.config;
+    assert_eq!(c.level, TrustLevel::Relaxed);
+    assert_eq!(c.approval, ApprovalMode::Auto);
+    assert!(!c.sandbox.network, "relaxed has no network");
+    assert_eq!(c.default_model.as_deref(), Some("usr/m"));
+    assert_eq!(
+        c.sandbox.writable_roots,
+        [PathBuf::from("/a"), PathBuf::from("/b")]
+    );
+    assert_eq!(c.policy.commands.allow, [rule("ls"), rule("make")]);
+    assert_eq!(c.policy.commands.allow_outside, [rule("gh pr")]);
+    assert!(loaded.layers.iter().any(|l| l.kind == LayerKind::Workspace));
+
+    // A repository cloned inside it, or beside it, starts out with the usual settings.
+    for other in [
+        f.workspace.join("vendor/x"),
+        f.workspace.with_file_name("other"),
+    ] {
+        fs::create_dir_all(other.join(".git")).expect("mkdir");
+        let mut opts = f.opts();
+        opts.cwd = other;
+        let c = load(&opts).expect("loads").config;
+        assert_eq!(c.level, TrustLevel::Standard);
+        assert_eq!(c.approval, ApprovalMode::Ask);
+        assert!(c.policy.commands.allow_outside.is_empty());
+        // Unless it is a worktree of the workspace.
+        opts.entry_from = Some(f.workspace.clone());
+        assert_eq!(
+            load(&opts).expect("loads").config.level,
+            TrustLevel::Relaxed
+        );
+    }
+
+    // Flags still win.
+    let mut opts = f.opts();
+    opts.cli.approval = Some(ApprovalMode::Ask);
+    assert_eq!(
+        load(&opts).expect("loads").config.approval,
+        ApprovalMode::Ask
+    );
+}
+
+#[test]
+fn a_project_cannot_give_itself_a_level_even_when_trusted() {
+    let f = Fixture::new();
+    f.project(&format!(
+        "[workspaces.\"{}\"]\nlevel = \"open\"\n[policy.commands]\nallow = [[\"make\"]]\nallow_outside = [[\"sh\"]]\n",
+        f.workspace.display().to_string().replace('\\', "/")
+    ));
+    for trusted in [false, true] {
+        if trusted {
+            f.trust_current_project();
+        }
+        let loaded = f.load();
+        assert_eq!(loaded.project.as_ref().expect("project").trusted, trusted);
+        assert_eq!(loaded.config.level, TrustLevel::Standard);
+        assert!(loaded.config.workspaces.is_empty());
+        assert!(loaded.config.policy.commands.allow_outside.is_empty());
+        assert_eq!(!loaded.config.policy.commands.allow.is_empty(), trusted);
+        assert_eq!(
+            loaded.user_only_keys,
+            ["workspaces", "policy.commands.allow_outside"]
+        );
+    }
+}
+
+#[test]
+fn an_untrusted_project_can_narrow_a_level() {
+    let f = Fixture::new();
+    f.user("[workspaces.\"~/work/repo\"]\nlevel = \"open\"\n");
+    f.project("version = 1\n");
+    let c = f.load().config;
+    assert!(c.sandbox.network && c.approval == ApprovalMode::Auto);
+    f.project("approval = \"ask\"\n[sandbox]\nnetwork = false\n");
+    let c = f.load().config;
+    assert!(!c.sandbox.network && c.approval == ApprovalMode::Ask);
+}
+
+#[test]
+fn broad_or_ambiguous_workspace_entries_are_errors() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".git")).expect("mkdir");
+    let error = |text: &str| {
+        f.user(text);
+        load(&f.opts()).expect_err(text).to_string()
+    };
+    assert!(error("[workspaces.\"~\"]\n").contains("home directory"));
+    assert!(error("[workspaces.\"~/\"]\n").contains("home directory"));
+    assert!(error("[workspaces.\"~/..\"]\n").contains("above your home"));
+    assert!(error("[workspaces.\"work/repo\"]\n").contains("full path"));
+    assert!(
+        error("[workspaces.\"~/work/repo\"]\n[workspaces.\"~/work/../work/repo\"]\n")
+            .contains("same folder")
+    );
+    // A folder that is gone doesn't stop smith.
+    f.user("[workspaces.\"~/gone\"]\nlevel = \"open\"\n");
+    assert_eq!(f.load().config.level, TrustLevel::Standard);
 }

@@ -63,6 +63,13 @@ impl App {
                 PaletteAction::Command("/effort".into()),
             ),
             (
+                Choice::new(
+                    "Trust level of this workspace",
+                    "/trust · standard / relaxed / open",
+                ),
+                PaletteAction::Command("/trust".into()),
+            ),
+            (
                 Choice::new("Show workspace diff", "/diff · git diff against HEAD"),
                 PaletteAction::Command("/diff".into()),
             ),

@@ -93,7 +93,8 @@ like an edit.
 `web_fetch` reads a web page (docs, an issue, an API reference). HTML comes back as Markdown, without scripts,
 navigation and footers, with the page title on top; long pages come in parts.
 
-Each fetch asks first, in every mode (not at all in `read-only`), unless you allow the domain:
+Each fetch asks first, in every mode (not at all in `read-only`), unless the workspace's
+[level](safety.md#trust-levels) is `open` or you allow the domain:
 
 ```toml
 [policy.web]
@@ -104,7 +105,7 @@ deny = ["pastebin.com"]               # never; "*" turns web_fetch off
 - A project can add `deny` entries; its `allow` entries are ignored until you trust it (`smith trust`).
 - Private and local addresses aren't reached, whether a host name points there or the URL has the address itself
   (`10.0.0.1`, `169.254.169.254`). Only this machine is, written as `localhost` or a loopback address, after you
-  approve it.
+  approve it (also at the `open` level).
 - A redirect to another host, another port or from https to http isn't followed: the agent gets the new URL and
   fetches it as a new call.
 

@@ -149,7 +149,8 @@ Rules that hold the shape together:
      directly, also under ACP, for now.
   2. *(done)* `shell` tool. A small parser (`smith_policy::parse_command_line`) splits a line into simple
      commands, redirect targets and `cd` moves; command substitution, subshells, here-documents, control flow
-     and programs that run other commands make it *opaque*, which always asks (deny rules still apply to the
+     and programs that run other commands make it *opaque*, which asks unless the workspace's level leaves it to the
+     sandbox (ADR 0007); programs that act outside the sandbox (`docker`, `ssh`) always ask (deny rules still apply to the
      parts it could read). Redirect targets, existing files named as arguments and arguments of mutating programs
      (`rm`, `mv`, `cp`, `touch`, …) are checked against the path rules, symlinks resolved. Without a sandbox,
      `auto` mode asks before commands; allow rules still allow. Children get an env allowlist plus `CI=1`,

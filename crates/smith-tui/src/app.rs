@@ -36,6 +36,8 @@ pub enum PickerKind {
     Session,
     /// How hard the model thinks: the model's default, then each [`smith_config::Effort`].
     Effort,
+    /// The workspace's level: each [`smith_config::TrustLevel`].
+    Level,
     /// A prompt to go back to before.
     RewindTo,
     /// What goes back (the conversation, the files): for the rewind point at this place in `rewind_points`.
@@ -163,6 +165,8 @@ pub enum Action {
     DeleteSession(String),
     /// Set how hard the model thinks; `None` goes back to the model's default.
     SetEffort(Option<smith_config::Effort>),
+    /// Give the workspace a level, in the user config.
+    SetLevel(smith_config::TrustLevel),
     /// Work towards a goal over as many prompts as it takes.
     Goal(smith_core::Goal),
     /// `/compact`: what to keep especially.
@@ -253,6 +257,8 @@ pub struct Status {
     pub speed: Option<Speed>,
     /// How hard the model thinks; `None` is the model's own default.
     pub effort: Option<smith_config::Effort>,
+    /// The level the user gave the workspace; shown unless it is the usual one.
+    pub level: smith_config::TrustLevel,
 }
 
 /// A local model server, as the footer shows it.
@@ -427,6 +433,7 @@ pub const HELP: &str = "\
 | `/mode` | show the modes |
 | `/model [provider/name]` | pick a model, or switch to one by name |
 | `/effort` | set how hard the model thinks |
+| `/trust [standard\\|relaxed\\|open]` | how much the agent may do in this workspace without asking |
 | `/diff` | show the workspace's changes |
 | `/context` | what fills the context window, by category |
 | `/copy [code\\|all]` | copy the last reply, last code block, or whole chat to clipboard |

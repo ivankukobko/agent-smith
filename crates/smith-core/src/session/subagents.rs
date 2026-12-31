@@ -157,6 +157,7 @@ impl Session {
                 reason: "a subagent changes nothing itself; its calls are checked one by one"
                     .into(),
                 approved: None,
+                level: self.audited_level(),
             };
             if let Err(e) = record(audit, &event_id, name, event).await {
                 return (

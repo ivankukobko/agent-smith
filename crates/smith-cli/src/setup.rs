@@ -32,6 +32,18 @@ pub(crate) struct Built {
 pub(crate) const NO_MODEL: &str = "no model is set up yet: run `smith` in a terminal to pick one (a local model, or \
      a hosted one with an API key), or pass --model <provider>/<model>";
 
+/// The config for `opts.cwd`. One of smith's worktrees has the level of its main checkout: it is the same project,
+/// in a folder smith made.
+pub(crate) fn load_config(
+    opts: &LoadOptions,
+) -> Result<smith_config::LoadedConfig, smith_config::ConfigError> {
+    let mut opts = opts.clone();
+    if opts.entry_from.is_none() {
+        opts.entry_from = crate::trust::main_checkout(&opts.cwd);
+    }
+    smith_config::load(&opts)
+}
+
 /// Loads config for `opts.cwd` and builds a session in its workspace root.
 pub(crate) fn build_session(
     opts: &LoadOptions,
@@ -51,8 +63,10 @@ pub(crate) fn build_session_with(
     editor_servers: Vec<smith_mcp::ServerConfig>,
     unset: Option<&crate::models::Found>,
 ) -> Result<Built> {
-    let loaded = smith_config::load(opts)?;
+    let loaded = load_config(opts)?;
     let mut notices: Vec<String> = ignored_notice(&loaded).into_iter().collect();
+    notices.extend(crate::trust::user_only_notice(&loaded));
+    notices.extend(crate::trust::level_notice(loaded.config.level));
     let mut config = loaded.config;
 
     let mut discovered_context = None;
@@ -149,8 +163,8 @@ pub(crate) fn build_session_with(
         mode: std::sync::Mutex::new(smith_core::Mode::Approval(config.approval)),
         model: std::sync::Mutex::new(model_ref.clone()),
         tool_names: tool_names.iter().map(|&n| n.to_owned()).collect(),
-        sandbox_note,
-        sandbox: sandbox_for_diff,
+        sandbox_note: std::sync::Mutex::new(sandbox_note),
+        sandbox: std::sync::Mutex::new(sandbox_for_diff),
         found: Arc::default(),
         sessions: state_dir().filter(|_| config.sessions.save).map(|state| {
             smith_core::SessionStore::new(&state, workspace.root(), config.sessions.keep)
@@ -440,7 +454,7 @@ pub(crate) fn localhost_status(sandbox: &Sandbox) -> &'static str {
 }
 
 /// What the model should know about the sandbox, so it doesn't fight it.
-fn sandbox_prompt(sandbox: &Sandbox, allow_unsandboxed: bool) -> String {
+pub(crate) fn sandbox_prompt(sandbox: &Sandbox, allow_unsandboxed: bool) -> String {
     let spec = sandbox.spec();
     let network = match (spec.network, sandbox.localhost()) {
         (true, _) => "they have network access",

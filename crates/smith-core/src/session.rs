@@ -610,6 +610,24 @@ impl Session {
         self.config.system_prompt = system_prompt;
     }
 
+    /// Puts the session under `policy`, for a workspace whose level changed: `tools` take the place of those with
+    /// the same name (the shell, whose sandbox the level decides), and `system_prompt` describes it all.
+    pub fn set_policy(&mut self, policy: Policy, tools: Vec<Arc<dyn Tool>>, system_prompt: String) {
+        self.policy = Arc::new(policy);
+        for tool in tools {
+            if let Some(old) = self.tools.iter_mut().find(|t| t.name() == tool.name()) {
+                *old = tool;
+            }
+        }
+        self.config.system_prompt = system_prompt;
+    }
+
+    /// The workspace's level for the audit log, when it isn't the usual one.
+    pub(crate) fn audited_level(&self) -> Option<String> {
+        let level = self.policy.level();
+        (level != smith_config::TrustLevel::Standard).then(|| level.to_string())
+    }
+
     pub fn approval(&self) -> ApprovalMode {
         self.policy.approval()
     }

@@ -31,7 +31,7 @@ pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
         bail!("the interactive UI needs a terminal; for scripts and pipes use `smith exec`");
     }
     // Errors before the terminal is taken over print normally.
-    let loaded = smith_config::load(opts)?;
+    let loaded = crate::setup::load_config(opts)?;
     let mut tui = Tui::start()?;
 
     if let Some(review) = trust_review(&loaded)? {
@@ -42,7 +42,7 @@ pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
         }
     }
 
-    let loaded = smith_config::load(opts)?;
+    let loaded = crate::setup::load_config(opts)?;
     if let Some(problem) = model_problem(&loaded.config)
         && !choose_model(&mut tui, opts, &loaded, &problem)?
     {
@@ -84,9 +84,11 @@ pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
             latest.map(|s| s.id)
         }
     };
+    let level = smith_util::lock(&models.config).level;
     let status = smith_tui::Status {
         model,
         mode: smith_tui::Mode::Approval(approval),
+        level,
         root: shorten_home(&root.display().to_string()),
         effort: session.config().effort,
         ..smith_tui::Status::default()
@@ -390,7 +392,7 @@ fn save_choice(
     }
     models::save_default(path, chosen)?;
     // A config that doesn't load is put back the way it was.
-    if let Err(e) = smith_config::load(opts) {
+    if let Err(e) = crate::setup::load_config(opts) {
         if !existed {
             let _ = std::fs::remove_file(path);
         } else {

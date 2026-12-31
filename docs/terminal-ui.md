@@ -87,6 +87,7 @@ Prompt history is saved as typed, without redaction, so a secret pasted into a p
 | Command | |
 |---|---|
 | `/model` | pick another model; see [switching models](models.md#switching-models) |
+| `/trust` | how much the agent may do in this workspace without asking; see [trust levels](safety.md#trust-levels) |
 | `/effort` | how hard the model thinks; see [effort](models.md#effort-thinking) |
 | `/reload` | reload an LM Studio model with the configured context; see [models](models.md#local-models-need-a-bigger-context) |
 | `/mode` | list or switch modes (`/mode plan`, `/mode read-only`, …) |

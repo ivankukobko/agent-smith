@@ -53,6 +53,100 @@ pub struct Config {
     /// Commands run at points of the agent's work (an untrusted project's are ignored).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
+    /// Settings for single workspaces, keyed by the folder's full path (`~/` is the home directory). Only your own
+    /// config can set these: a project's are ignored, trusted or not.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspaces: BTreeMap<String, WorkspaceConfig>,
+    /// The level of the workspace this config was loaded for, from its entry in `workspaces`. Not a setting itself.
+    #[serde(skip)]
+    pub level: TrustLevel,
+}
+
+/// Your settings for one workspace, applied over the rest of your config.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    /// How much the agent may do here without asking.
+    pub level: TrustLevel,
+    /// The model to start with here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    pub sandbox: WorkspaceSandbox,
+    pub policy: WorkspacePolicy,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceSandbox {
+    /// Writable directories for commands here, added to `sandbox.writable_roots`.
+    pub writable_roots: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspacePolicy {
+    /// Command rules here, added to `policy.commands`.
+    pub commands: CommandRules,
+}
+
+/// How far you trust the agent in a workspace. A level takes away questions, and walls only where it says so.
+/// Denied paths, `deny` and `ask` rules, limits, redaction, checkpoints and the audit log stay at every level.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustLevel {
+    /// Your usual settings.
+    #[default]
+    Standard,
+    /// Starts in `auto` mode, and command lines smith can't check run in the sandbox without asking. Commands
+    /// have no network.
+    Relaxed,
+    /// `relaxed`, and commands have the network and web pages are fetched without asking: commands and web pages
+    /// can send anything the agent reads to the internet.
+    Open,
+}
+
+impl TrustLevel {
+    pub const ALL: [TrustLevel; 3] = [TrustLevel::Standard, TrustLevel::Relaxed, TrustLevel::Open];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrustLevel::Standard => "standard",
+            TrustLevel::Relaxed => "relaxed",
+            TrustLevel::Open => "open",
+        }
+    }
+
+    /// What the level does, for the user.
+    pub fn describe(self) -> &'static str {
+        match self {
+            TrustLevel::Standard => "your usual settings",
+            TrustLevel::Relaxed => {
+                "edits and runs sandboxed commands without asking, also ones it can't check; no network"
+            }
+            TrustLevel::Open => {
+                "relaxed, with the network: commands and web pages can send anything the agent reads to the internet"
+            }
+        }
+    }
+}
+
+impl fmt::Display for TrustLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TrustLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|l| l.as_str() == s)
+            .ok_or_else(|| format!("unknown level {s:?}; expected standard, relaxed or open"))
+    }
 }
 
 /// A command smith runs at a point of the agent's work: in the command sandbox, without asking (you wrote it),
@@ -297,6 +391,8 @@ impl Default for Config {
             hooks: Vec::new(),
             subagents: true,
             max_child_sessions: 3,
+            workspaces: BTreeMap::new(),
+            level: TrustLevel::default(),
         }
     }
 }
@@ -699,6 +795,12 @@ pub struct CommandRules {
     pub ask: Vec<Vec<String>>,
     /// Never run.
     pub deny: Vec<Vec<String>>,
+    /// Leave the sandbox without asking when the model asks to, for example `["gh", "pr"]`. What runs has your
+    /// full permissions, so never list what runs code from the project: `["cargo", "test"]` runs build scripts and
+    /// `["git", "commit"]` hooks the agent may have written. The program must be written exactly as here. Only
+    /// your own config can set this.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_outside: Vec<Vec<String>>,
 }
 
 /// Glob patterns for the built-in file tools and the sandbox. `~` is the home directory.

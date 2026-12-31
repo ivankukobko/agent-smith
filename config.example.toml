@@ -70,7 +70,7 @@ max_goal_rounds = 20
 
 [sandbox]
 mode = "os"        # os | container (smith runs in a container, e.g. scripts/smith-docker) | none
-network = false    # sandboxed commands get no network unless you turn this on
+network = false    # sandboxed commands get no network unless you turn this on (never Unix sockets, such as Docker's)
 allow_unsandboxed = true  # the model may ask to run a command outside the sandbox; it always asks you
 allow_localhost = false   # macOS: let commands use localhost, which opens every local service to them
 
@@ -174,3 +174,13 @@ network = true   # only so npx can download the package; install it globally and
 url = "https://mcp.example.com/mcp"
 # headers = { Authorization = "Bearer ${env:EXAMPLE_MCP_TOKEN}" }
 enabled = false
+
+# Settings for one workspace, over the ones above. Only your own config can have these, never a project's.
+# `smith trust --level relaxed` writes the level for the folder you are in.
+# [workspaces."~/projects/app"]
+# level = "relaxed"      # standard | relaxed (auto mode, unreadable lines run sandboxed, no network) | open (+ network)
+# default_model = "ollama/qwen3-coder"
+# sandbox.writable_roots = ["~/go/pkg/mod"]
+# policy.commands.allow = [["cargo", "test"]]
+# # May leave the sandbox without asking. Never list what runs code from the project (cargo test, git commit).
+# policy.commands.allow_outside = [["gh", "pr"]]
