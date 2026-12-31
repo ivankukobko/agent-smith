@@ -136,6 +136,11 @@ pub struct Spec {
     pub protected: Vec<PathBuf>,
     /// Allow network access.
     pub network: bool,
+    /// With `network`: also let it use Unix sockets. Behind them are this machine's services, among them Docker's
+    /// daemon, which can mount any folder and so undoes the sandbox. For MCP servers the user gave the network to;
+    /// commands never get it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unix_sockets: bool,
     /// macOS, without `network`: commands may still use localhost, the same one every service on the machine
     /// listens on. Linux ignores it: there commands without the network always get a private localhost, where
     /// the kernel allows one (see [`Sandbox::localhost`]).
@@ -224,6 +229,7 @@ impl Spec {
             deny,
             protected,
             network,
+            unix_sockets: false,
             localhost: false,
             container: false,
             limits: Limits::default(),
@@ -327,6 +333,13 @@ impl Sandbox {
         let mut sb = self.clone();
         sb.spec.network = network;
         sb
+    }
+
+    /// The same sandbox with Unix sockets allowed or not, for when the network is on (see [`Spec::unix_sockets`]).
+    #[must_use]
+    pub fn with_unix_sockets(mut self, unix_sockets: bool) -> Self {
+        self.spec.unix_sockets = unix_sockets;
+        self
     }
 
     pub fn backend(&self) -> Backend {

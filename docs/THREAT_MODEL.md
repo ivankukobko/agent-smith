@@ -81,6 +81,7 @@ runs on Linux (Landlock ABI 8 in Docker) and macOS and must not skip in CI.
 | … nor inside them (`**/.env` in the workspace) | ❌ Landlock can only grant, so a writable dir is wholly readable | ✅ | ❌ |
 | Commands can't change `.git/hooks`, `.git/config`, `.agent-smith` (the edit tools can't on any OS) | ⚠️ the writes succeed, but smith snapshots these paths before each command and puts them back after it, telling the model; it reads and writes them only through directories opened without following links, so a link swapped in meanwhile makes it fail rather than read or write outside; a process the command leaves running in its own session, or a stdio MCP server, can still write them | ✅ denied | ❌ |
 | No network by default: no TCP/UDP sockets, no `connect` (also not to Unix sockets such as Docker's), no io_uring | ✅ seccomp | ✅ `deny network*` | ❌ |
+| With `network = true`, commands still can't connect to Unix sockets (Docker's daemon, an ssh agent) | ✅ seccomp refuses the socket kind | ✅ all but the DNS one | ❌ |
 | Commands can't read the agent's environment (API keys): not passed to them, and other processes' `/proc/*/environ` / `ps -E` blocked | ✅ (Landlock blocks ptrace-class access to processes outside the sandbox) | ✅ (`process-info*`, `kern.procargs*`) | env allowlist only |
 | Auto mode runs commands without asking only inside a sandbox | ✅ | ✅ | asks |
 | Without the network, localhost is private to each command (Linux, its own network namespace; other Unix sockets refused) or closed (macOS, unless `sandbox.allow_localhost`, which only the user can set) | ✅ where user namespaces are allowed, otherwise closed | ✅ closed by default | n/a |
@@ -136,6 +137,7 @@ the sandbox; on Windows v1 it does not.
   also hides a secret only when it appears whole; output that splits or encodes one gets through.
 - Seatbelt (`sandbox-exec`) is deprecated by Apple, though still functional and widely used.
 - A trusted workspace's config is fully trusted.
+- MCP servers with `network = true` can use Unix sockets, Docker's included, so such a server can leave the sandbox.
 - Approving `spawn_session` approves the session's first prompt, not what that session then does: it runs in its
   own folder under that folder's rules and asks in its own tab, but a model prompt-injected into asking for a
   session in a folder you didn't expect depends on you reading the folder in the prompt. A background process in
