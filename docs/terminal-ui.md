@@ -325,7 +325,7 @@ It refreshes every 2 seconds, and only while shown. Servers are only asked when 
   | compacts automatically here   ~ kept for the answer   · free
 
 █ System prompt                         1.2k   12%
-▓ Project instructions (AGENTS.md)      1.1k   11%
+▓ Project instructions                  1.1k   11%
 ▒ Tools                                  900    9%
       shell                              300
 ░ MCP tools                             1.5k   15%
@@ -353,7 +353,7 @@ It refreshes every 2 seconds, and only while shown. Servers are only asked when 
 - **Tips** appear only when a category is large:
   - MCP tools over 10% of the window: set `tool_loading = "lazy"` under `[mcp]` so they load on demand;
   - tool results over half of what is used: `/compact`, or let old output drop out when the window fills;
-  - `AGENTS.md` over 10%: a shorter file leaves more room;
+  - `AGENTS.md` (or `CLAUDE.md`) over 10%: a shorter file leaves more room;
   - a nearly full window: `/compact`.
 
 In an editor, `/context [all]` gives the same table as a message ([Editors](editors.md)). Nothing is sent to the

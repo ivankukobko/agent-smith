@@ -36,6 +36,8 @@ pub struct Config {
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     /// How MCP tools reach the model, and whether editors may add servers.
     pub mcp: McpConfig,
+    /// Where skills and custom commands are read from.
+    pub skills: SkillsConfig,
     /// Saved conversations, for `/resume` and `smith --continue`.
     pub sessions: SessionsConfig,
     /// The local model server behind the current model, which the footer and `/model` report on.
@@ -60,6 +62,47 @@ pub struct Config {
     /// The level of the workspace this config was loaded for, from its entry in `workspaces`. Not a setting itself.
     #[serde(skip)]
     pub level: TrustLevel,
+}
+
+/// Where skills and custom commands are read from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsConfig {
+    /// Folder names to look in, in the project and in your home directory. When two have a skill of the same name,
+    /// the project's wins, then `agent-smith` before `agents` before `claude`. An untrusted project can only leave
+    /// some out.
+    pub sources: Vec<SkillSource>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            sources: SkillSource::ALL.to_vec(),
+        }
+    }
+}
+
+/// A place skills and commands are kept in.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkillSource {
+    /// `.agent-smith/` in the project, and your smith config directory.
+    AgentSmith,
+    /// `.agents/skills`, which agents share.
+    Agents,
+    /// `.claude/skills` and `.claude/commands`.
+    Claude,
+}
+
+impl SkillSource {
+    /// The first one wins.
+    pub const ALL: [SkillSource; 3] = [
+        SkillSource::AgentSmith,
+        SkillSource::Agents,
+        SkillSource::Claude,
+    ];
 }
 
 /// Your settings for one workspace, applied over the rest of your config.
@@ -383,6 +426,7 @@ impl Default for Config {
             policy: PolicyConfig::default(),
             mcp_servers: BTreeMap::new(),
             mcp: McpConfig::default(),
+            skills: SkillsConfig::default(),
             sessions: SessionsConfig::default(),
             server: ServerConfig::default(),
             notifications: NotificationsConfig::default(),

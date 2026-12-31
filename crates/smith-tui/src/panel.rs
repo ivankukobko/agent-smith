@@ -670,7 +670,7 @@ fn context_lines(
     let dim = palette.dim();
     let short = |kind: PartKind| match kind {
         PartKind::SystemPrompt => "System",
-        PartKind::ProjectInstructions => "AGENTS.md",
+        PartKind::ProjectInstructions => "instructions",
         PartKind::Tools => "Tools",
         PartKind::McpTools => "MCP tools",
         PartKind::Skills => "Skills",

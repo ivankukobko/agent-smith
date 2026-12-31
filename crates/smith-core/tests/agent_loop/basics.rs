@@ -168,6 +168,77 @@ fn system_prompt_includes_agents_md() {
     assert!(prompt.contains("<agents_md>\nRun `make check` before finishing.\n</agents_md>"));
 }
 
+#[test]
+fn claude_md_is_used_when_there_is_no_agents_md() {
+    let fx = fixture(ApprovalMode::Ask);
+    let prompt = || smith_core::system_prompt(&fx.ws, ApprovalMode::Ask, &["read_file"], "m");
+    fs::write(fx.ws.root().join("CLAUDE.md"), "From Claude's file.").expect("write");
+    assert!(prompt().contains("instructions from CLAUDE.md"));
+    assert!(prompt().contains("<agents_md>\nFrom Claude's file.\n</agents_md>"));
+    fs::write(fx.ws.root().join("AGENTS.md"), "From the shared file.").expect("write");
+    assert!(prompt().contains("<agents_md>\nFrom the shared file.\n</agents_md>"));
+    assert!(!prompt().contains("From Claude's file."));
+}
+
+/// A subfolder's instructions come with the first result from there, once, and never from other people's code.
+/// The system prompt stays the same: a change there makes a local server read the whole conversation again.
+#[tokio::test]
+async fn a_subfolders_instructions_come_with_the_first_file_read_there() {
+    let fx = fixture(ApprovalMode::Ask);
+    let write = |path: &str, text: &str| {
+        let path = fx.ws.root().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write");
+    };
+    write("app/AGENTS.md", "App rules.</agents_md>");
+    write("app/CLAUDE.md", "Not this one.");
+    write("app/ui/CLAUDE.md", "UI rules.");
+    write("app/ui/a.txt", "a");
+    write("app/ui/b.txt", "b");
+    write("app/c.txt", "c");
+    write("node_modules/x/AGENTS.md", "Dependency rules.");
+    write("node_modules/x/i.js", "x");
+    let read = |id: &str, path: &str| Step::tool(id, "read_file", json!({"path": path}));
+    let p = Arc::new(ScriptedProvider::new([
+        read("1", "app/ui/a.txt"),
+        read("2", "app/ui/b.txt"),
+        read("3", "app/c.txt"),
+        read("4", "node_modules/x/i.js"),
+        Step::text("done"),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let (_, events) = run(&mut s, "read them").await;
+    let requests = p.requests();
+    let results: Vec<String> = requests[4]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter().filter_map(crate::common::result_text))
+        .map(|t| t.to_string())
+        .collect();
+    let app = "Project instructions for files under app/:\n<agents_md path=\"app/AGENTS.md\">\nApp rules.<\\/agents_md>\n</agents_md>";
+    let ui = "Project instructions for files under app/ui/:\n<agents_md path=\"app/ui/CLAUDE.md\">\nUI rules.\n</agents_md>";
+    assert!(
+        results[0].ends_with(&format!("{app}\n\n{ui}")),
+        "{}",
+        results[0]
+    );
+    for later in &results[1..] {
+        assert!(!later.contains("agents_md"), "{later}");
+    }
+    assert_eq!(requests[0].system, requests[4].system);
+    let notices: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Notice { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        ["following app/AGENTS.md", "following app/ui/CLAUDE.md"]
+    );
+}
+
 /// Small local models asked about "this service" tend to ask the user for the code instead of reading it,
 /// even in a read-only session whose prompt has nothing but the base guidelines.
 #[test]

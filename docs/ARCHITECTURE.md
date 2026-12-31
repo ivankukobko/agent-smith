@@ -296,7 +296,11 @@ Rules that hold the shape together:
   14. *(done)* Skills (`smith_core::skills`): `load_skills` reads `<user config>/skills/*/SKILL.md` and
       `.agent-smith/skills/*/SKILL.md` at the start of each prompt; with any, the session offers a `skill` tool
       whose description lists them. It's handled by the session (like `subagent`): it returns the instructions
-      and the list of the skill's other files, or one of them.
+      and the list of the skill's other files, or one of them. Skills and commands are also read from `.agents` and
+      `.claude`, in the project and the home directory (`smith_core::Sources`, `[skills] sources`); the first
+      folder with a name wins. The list's descriptions are cut to fit the context window.
+      Instructions from subfolders (`AGENTS.md`, else `CLAUDE.md`) are put after the first result from there,
+      never into the system prompt, whose change would make a local server read the conversation again.
   15. *(done)* Web fetch (`smith_tools::WebFetch`, `web_fetch`): reqwest through `smith_tools::Egress` (a resolver
       that returns only public addresses, `localhost` excepted; proxies from the environment only, checked per
       request), redirects followed by hand only on the same host and checked per hop, a
@@ -373,4 +377,4 @@ blocked on stdin is prevented up front (`CI=1`, `GIT_EDITOR=true`, `PAGER=cat`, 
 
 - Running inference. Local models are reached over HTTP ([ADR 0006](adr/0006-connect-only-local-models.md)).
 - Docker as a requirement ([ADR 0003](adr/0003-native-binary-docker-for-dev-and-sandbox.md)).
-- Our own project-instructions format. We read `AGENTS.md`.
+- Our own project-instructions format. We read `AGENTS.md`, or `CLAUDE.md` without one.

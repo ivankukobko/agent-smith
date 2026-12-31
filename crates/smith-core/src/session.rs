@@ -150,10 +150,10 @@ pub struct Session {
     /// Shared by sibling sessions (chats on one workspace): a prompt takes it before its first call that can
     /// change the workspace and keeps it to the end, so only one chat changes files or runs commands at a time.
     edit_lock: Arc<tokio::sync::Mutex<()>>,
-    /// `<user config>/commands`, for custom commands (the project's are under the workspace).
-    user_commands: Option<std::path::PathBuf>,
-    /// `<user config>/skills`, for the user's skills (the project's are under the workspace).
-    user_skills: Option<std::path::PathBuf>,
+    /// Where skills and custom commands are read from.
+    sources: Arc<crate::Sources>,
+    /// Subfolders' instructions added to results of the calls that are running now, which aren't in `messages` yet.
+    instructions_given: Vec<std::path::PathBuf>,
     /// The skills found when the current prompt started.
     skills: Arc<crate::Skills>,
     hooks: Arc<crate::Hooks>,
@@ -200,8 +200,7 @@ pub struct SessionTemplate {
     audit: Option<Arc<AuditLog>>,
     redactor: Arc<smith_tools::Redactor>,
     edit_lock: Arc<tokio::sync::Mutex<()>>,
-    user_commands: Option<std::path::PathBuf>,
-    user_skills: Option<std::path::PathBuf>,
+    sources: Arc<crate::Sources>,
     hooks: Arc<crate::Hooks>,
     context_probe: Option<(Arc<dyn crate::ContextProbe>, Option<u64>)>,
     subagents: bool,
@@ -245,8 +244,8 @@ impl SessionTemplate {
             audit: self.audit.clone(),
             redactor: self.redactor.clone(),
             edit_lock: self.edit_lock.clone(),
-            user_commands: self.user_commands.clone(),
-            user_skills: self.user_skills.clone(),
+            sources: self.sources.clone(),
+            instructions_given: Vec::new(),
             skills: Arc::default(),
             hooks: self.hooks.clone(),
             context_probe: self.context_probe.clone(),
@@ -297,8 +296,8 @@ impl Session {
             audit: None,
             redactor: Arc::default(),
             edit_lock: Arc::default(),
-            user_commands: None,
-            user_skills: None,
+            sources: Arc::default(),
+            instructions_given: Vec::new(),
             skills: Arc::default(),
             hooks: Arc::default(),
             context_probe: None,
@@ -337,31 +336,23 @@ impl Session {
             audit: self.audit.clone(),
             redactor: self.redactor.clone(),
             edit_lock: self.edit_lock.clone(),
-            user_commands: self.user_commands.clone(),
-            user_skills: self.user_skills.clone(),
+            sources: self.sources.clone(),
             hooks: self.hooks.clone(),
             context_probe: self.context_probe.clone(),
             subagents: self.subagents,
         }
     }
 
-    /// Reads the user's custom commands from `dir` (`<user config>/commands`).
+    /// Reads skills and custom commands from `sources` (by default, only from the project's folders).
     #[must_use]
-    pub fn with_user_commands(mut self, dir: Option<std::path::PathBuf>) -> Self {
-        self.user_commands = dir;
-        self
-    }
-
-    /// Where the user's skills are (`<user config>/skills`); the project's are always read.
-    #[must_use]
-    pub fn with_user_skills(mut self, dir: Option<std::path::PathBuf>) -> Self {
-        self.user_skills = dir;
+    pub fn with_sources(mut self, sources: crate::Sources) -> Self {
+        self.sources = Arc::new(sources);
         self
     }
 
     /// The skills the model can load (read again at the start of every prompt).
     pub fn skills(&self) -> crate::Skills {
-        crate::load_skills(self.workspace.root(), self.user_skills.as_deref())
+        crate::load_skills(self.workspace.root(), &self.sources)
     }
 
     /// Takes turns changing the workspace with every other session holding this lock, instead of with the
@@ -401,11 +392,8 @@ impl Session {
 
     /// [`Session::custom_commands`], to run on another thread.
     pub fn commands_reader(&self) -> impl FnOnce() -> crate::Commands + Send + use<> {
-        let (root, user) = (
-            self.workspace.root().to_path_buf(),
-            self.user_commands.clone(),
-        );
-        move || crate::load_commands(&root, user.as_deref())
+        let (root, sources) = (self.workspace.root().to_path_buf(), self.sources.clone());
+        move || crate::load_commands(&root, &sources)
     }
 
     /// Starts a checkpoint of the workspace's files, labelled `label`; its id.
@@ -714,6 +702,42 @@ impl Session {
             .unwrap_or_else(|| self.messages.clone())
     }
 
+    /// Instructions the model doesn't have yet from the folders these paths are in, to put after a tool's result.
+    /// They go there and not into the system prompt, which must stay the same or a local server reads the whole
+    /// conversation again. Once trimming or compaction drops them, the next call there brings them back.
+    pub(super) fn folder_instructions(
+        &mut self,
+        paths: &[String],
+        output_cap: usize,
+    ) -> Vec<(std::path::PathBuf, String)> {
+        let mut found: Vec<(std::path::PathBuf, String)> = Vec::new();
+        let sent = self.sent_messages();
+        let has = |path: &std::path::Path| {
+            let marker = crate::prompt::folder_marker(path);
+            sent.iter().flat_map(|m| &m.content).any(
+                |block| matches!(block, ContentBlock::ToolResult { content, .. } if content.contains(&marker)),
+            )
+        };
+        for path in paths {
+            let Ok(rel) = self.workspace.relative(path) else {
+                continue;
+            };
+            let max = crate::prompt::FOLDER_INSTRUCTIONS_MAX_BYTES.min(output_cap / 2);
+            let given = &self.instructions_given;
+            let more = crate::prompt::folder_instructions(&self.workspace, &rel, max, |path| {
+                given
+                    .iter()
+                    .chain(found.iter().map(|(p, _)| p))
+                    .any(|p| p == path)
+                    || has(path)
+            });
+            found.extend(more);
+        }
+        self.instructions_given
+            .extend(found.iter().map(|(path, _)| path.clone()));
+        found
+    }
+
     /// What fills the context window, by category, as the next request would carry it (see
     /// [`ContextBreakdown`]). Reads what the session holds: no request is made and nothing changes.
     pub fn context_breakdown(&self) -> crate::ContextBreakdown {
@@ -784,7 +808,12 @@ impl Session {
         if self.subagents {
             defs.push(crate::subagent::tool_def());
         }
-        defs.extend(self.skills.tool_def());
+        // About a twentieth of the window, at 3 to 4 characters a token.
+        let max_chars = self
+            .config
+            .context_window
+            .map(|tokens| usize::try_from(tokens / 6).unwrap_or(usize::MAX));
+        defs.extend(self.skills.tool_def(max_chars));
         if let Some(tool) = self.spawn_tool(crate::SPAWN_TOOL) {
             defs.push(ToolDef {
                 name: tool.name().to_owned(),
@@ -834,14 +863,10 @@ impl Session {
     ) -> Result<TurnReport, CoreError> {
         self.check_loaded_context(on_event).await;
         self.compact_if_full(prompt, on_event, cancel).await;
-        let (root, user) = (
-            self.workspace.root().to_path_buf(),
-            self.user_skills.clone(),
-        );
-        let skills =
-            tokio::task::spawn_blocking(move || crate::load_skills(&root, user.as_deref()))
-                .await
-                .unwrap_or_default();
+        let (root, sources) = (self.workspace.root().to_path_buf(), self.sources.clone());
+        let skills = tokio::task::spawn_blocking(move || crate::load_skills(&root, &sources))
+            .await
+            .unwrap_or_default();
         for problem in &skills.problems {
             if !self.skills.problems.contains(problem) {
                 on_event(AgentEvent::Notice {

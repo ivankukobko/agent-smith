@@ -101,7 +101,7 @@ smith audit
 | [Safety](docs/safety.md) | approval modes, command rules, the sandbox, undo, the audit log |
 | [Configuration](docs/configuration.md) | config layers, secrets, trusting a project, limits |
 | [Tools](docs/tools.md) | what the agent can do: files, commands, web pages, subagents |
-| [Customizing](docs/customizing.md) | your own slash commands, skills, hooks |
+| [Customizing](docs/customizing.md) | project instructions, your own slash commands, skills, hooks |
 | [MCP servers](docs/mcp.md) | local and remote MCP servers |
 
 **How it's built**

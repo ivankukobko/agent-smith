@@ -24,6 +24,7 @@ mod prompt;
 mod rewind;
 mod session;
 mod skills;
+mod sources;
 mod spawn;
 mod store;
 mod stuck;
@@ -43,11 +44,12 @@ pub use compact::Compacted;
 pub use frontend::{Choice, LoadedModel, Mode, Server, SessionHost, blocking};
 pub use goal::{BLOCKED_MARK, DONE_MARK, Goal, GoalOutcome, GoalReport, GoalState, STALL_ROUNDS};
 pub use hooks::{Hooks, MAX_PROMPT_END_RETRIES};
-pub use prompt::{AGENTS_MD_MAX_BYTES, PLAN_MODE, system_prompt};
+pub use prompt::{AGENTS_MD_MAX_BYTES, INSTRUCTION_FILES, PLAN_MODE, system_prompt};
 pub use rewind::{PromptMark, RewindPoint, Rewound};
 pub use session::{Price, Session, SessionConfig, SessionTemplate};
 pub use skills::{PROJECT_SKILLS_DIR, SKILL_TOOL, Skill, Skills, load_skills};
 pub use smith_providers::Usage;
+pub use sources::Sources;
 pub use spawn::{SPAWN_TOOL, SessionSpawner, SpawnRequest, resolve_folder};
 pub use store::{
     SESSION_FILE_VERSION, SavedSession, SessionInfo, SessionStore, is_prompt, title_of, unix_now,
