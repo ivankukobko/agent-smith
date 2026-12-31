@@ -1,4 +1,4 @@
-# Customizing: instructions, commands, skills and hooks
+# Customizing: instructions, commands, skills, agents and hooks
 
 [← README](../README.md)
 
@@ -6,6 +6,7 @@
 - [Custom commands](#custom-commands): your own slash commands, as Markdown prompts
 - [Built-in commands](#built-in-commands): `/init` and `/review`
 - [Skills](#skills): instructions the agent loads when a task needs them
+- [Agents](#agents): helpers set up for one kind of task
 - [Folders shared with other agents](#folders-shared-with-other-agents): `.agents` and `.claude`
 - [Hooks](#hooks): your commands, run at points of the agent's work
 
@@ -101,6 +102,45 @@ description: How to cut a release of this project
   log records it.
 - Files inside a skill folder are read without following symlinks; your own skill folders may themselves be
   symlinks.
+
+## Agents
+
+The agent can hand a task to a helper with a fresh context ([subagents](tools.md#subagents)). A named agent is such
+a helper set up for one kind of task: a Markdown file with its instructions, and optionally its model and tools.
+
+| Where | Whose |
+|---|---|
+| `.agent-smith/agents/<name>.md` | the project's |
+| `<config dir>/agents/<name>.md` | yours |
+
+```markdown
+---
+description: Reviews a change for bugs. Use it after a larger edit.
+model: plan
+tools: read_file, grep, glob
+---
+Look for wrong logic, missed edge cases and missing tests. Report each problem with its path and line, most severe
+first. Say so if you find none.
+```
+
+The agent sees each name and description, and picks one when a task matches or when you ask ("have the reviewer look
+at this").
+
+- `description` is required.
+- `model` is a kind of work, not a model: `subagent` (the default), `plan`, `compact`, or `chat` for the model the
+  chat is on. Your `[models]` says which model that is ([models](models.md#a-model-for-each-kind-of-work)). A kind
+  you haven't set goes to your `subagent` model, or the chat's.
+- `tools` are the only tools it gets, by the names in [tools](tools.md); without it, it has all of the chat's. A list
+  can only take tools away, and every call is still checked and approved as usual. Names that don't exist are
+  reported.
+- A project agent replaces one of yours with the same name. Files are read again at every prompt, and ones with a
+  mistake are left out with a notice.
+- `[skills] sources` without `"agent-smith"` leaves these out too. Agents written for other tools
+  (`.claude/agents`) aren't read.
+
+> A project's agents came with the repository: they deserve the same trust as its `AGENTS.md`. They can't choose a
+> model you haven't configured or gain a tool or permission, but they can use the most expensive model in your
+> `[models]`; `max_cost_usd` still applies.
 
 ## Folders shared with other agents
 

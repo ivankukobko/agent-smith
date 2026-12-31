@@ -21,7 +21,7 @@ pub(crate) use probe::{
     context_probe, is_loopback, read_bounded_text, reload_model, same_model, server_status,
 };
 use probe::{get_json, is_lmstudio_port, probe};
-pub(crate) use roles::{Roles, notices as role_notices};
+pub(crate) use roles::{notices as role_notices, set_up as set_up_roles};
 pub(crate) use switcher::{Switcher, new_conversation};
 
 const LMSTUDIO_URL: &str = "http://localhost:1234/v1";

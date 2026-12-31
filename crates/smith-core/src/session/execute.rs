@@ -291,11 +291,15 @@ impl Session {
             return spawn.summarize(input);
         }
         if name == crate::SUBAGENT_TOOL && self.subagents {
-            let what = crate::subagent::parse(input).map_or_else(|_| "?".to_owned(), |(d, _)| d);
-            return smith_tools::CallSummary::new(
-                format!("Subagent: {what}"),
-                smith_tools::Activity::Other,
-            );
+            let what = crate::subagent::parse(input);
+            let title = match what {
+                Ok(call) => match call.agent {
+                    Some(agent) => format!("Subagent {agent}: {}", call.description),
+                    None => format!("Subagent: {}", call.description),
+                },
+                Err(_) => "Subagent: ?".to_owned(),
+            };
+            return smith_tools::CallSummary::new(title, smith_tools::Activity::Other);
         }
         match self.find_tool(name) {
             Some(tool) => tool.summarize(input),

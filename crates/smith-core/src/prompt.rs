@@ -37,6 +37,20 @@ pub(crate) fn on_model(prompt: &str, model: &str) -> String {
     }
 }
 
+/// Before the list of tools in the system prompt.
+const TOOLS_LINE: &str = "Available tools: ";
+
+/// `prompt` for a session with only the tools `keep` accepts.
+pub(crate) fn with_tools(prompt: &str, keep: impl Fn(&str) -> bool) -> String {
+    let line = format!("\n{TOOLS_LINE}");
+    let Some((before, rest)) = prompt.split_once(&line) else {
+        return prompt.to_owned();
+    };
+    let (tools, after) = rest.split_once('\n').unwrap_or((rest, ""));
+    let tools: Vec<&str> = tools.split(", ").filter(|t| keep(t)).collect();
+    format!("{before}{line}{}\n{after}", tools.join(", "))
+}
+
 /// Builds the system prompt, including the workspace's `AGENTS.md` (or `CLAUDE.md`) if readable. `model` is what
 /// runs the agent (`provider/model`), so the model can say what it is.
 pub fn system_prompt(
@@ -60,7 +74,7 @@ pub fn system_prompt(
          Operating system: {os}\n\
          Today's date (UTC): {today}\n\
          Approval mode: {approval}\n\
-         Available tools: {tools}\n\
+         {TOOLS_LINE}{tools}\n\
          \n",
         root = workspace.root().display(),
         today = utc_date(SystemTime::now()),
@@ -201,6 +215,15 @@ pub(crate) fn folder_instructions(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_prompt_lists_only_the_tools_there_are() {
+        let prompt = "head\nAvailable tools: grep, shell, glob\n\nAvailable tools: shell\n";
+        assert_eq!(
+            with_tools(prompt, |t| t != "shell"),
+            "head\nAvailable tools: grep, glob\n\nAvailable tools: shell\n"
+        );
+    }
 
     #[test]
     fn the_prompt_names_the_model_it_is_for() {

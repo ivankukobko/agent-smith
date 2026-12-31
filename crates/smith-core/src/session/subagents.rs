@@ -25,13 +25,43 @@ impl Session {
         cancel: &'a CancellationToken,
     ) -> futures_util::future::BoxFuture<'a, (String, bool)> {
         Box::pin(async move {
-            let (description, prompt) = match crate::subagent::parse(input) {
+            let call = match crate::subagent::parse(input) {
                 Ok(parsed) => parsed,
                 Err(e) => return (e, true),
             };
+            let agent = match call
+                .agent
+                .as_deref()
+                .map(|name| (name, self.agents.get(name)))
+            {
+                None => None,
+                Some((_, Some(agent))) => Some(agent.clone()),
+                Some((name, None)) => {
+                    let names = self.agents.names();
+                    let why = if names.is_empty() {
+                        "there are no named agents here; leave `agent` out".to_owned()
+                    } else {
+                        format!("there are: {}", names.join(", "))
+                    };
+                    return (format!("no agent {name:?}; {why}"), true);
+                }
+            };
+            let (description, prompt) = (call.description, call.prompt);
             let mut template = self.template();
-            if let Some(role) = &self.roles.subagent {
+            let model = agent.as_ref().map(|a| a.model).unwrap_or_default();
+            if let Some(role) = self.roles.for_agent(model) {
                 template.use_model(role);
+            }
+            if let Some(tools) = agent.as_ref().and_then(|a| a.tools.as_deref()) {
+                let missing = template.keep_tools(tools);
+                if !missing.is_empty() {
+                    on_event(AgentEvent::Notice {
+                        message: format!(
+                            "subagent ({description}): its file lists tools that aren't here: {}",
+                            missing.join(", ")
+                        ),
+                    });
+                }
             }
             let mut sub = match template.session(self.approver.clone()) {
                 Ok(sub) => sub,
@@ -48,6 +78,11 @@ impl Session {
             sub.config
                 .system_prompt
                 .push_str(crate::subagent::SUBAGENT_NOTE);
+            if let Some(agent) = &agent {
+                sub.config
+                    .system_prompt
+                    .push_str(&crate::subagent::instructions(agent));
+            }
             sub.usage = self.usage;
             sub.cost = self.cost;
             sub.tool_calls = self.tool_calls;

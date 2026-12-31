@@ -7,7 +7,7 @@ use smith_config::SkillSource;
 /// The user's folders, and which kinds of folders to look in (also in the project).
 #[derive(Debug, Clone)]
 pub struct Sources {
-    /// smith's config directory, with `skills/` and `commands/`.
+    /// smith's config directory, with `skills/`, `commands/` and `agents/`.
     pub config_dir: Option<PathBuf>,
     /// The home directory, for `~/.agents` and `~/.claude`.
     pub home: Option<PathBuf>,
@@ -47,6 +47,14 @@ impl Sources {
             SkillSource::AgentSmith => Some(crate::PROJECT_COMMANDS_DIR),
             SkillSource::Agents => None,
             SkillSource::Claude => Some(".claude/commands"),
+        })
+    }
+
+    /// The folders for named agents. Other agents' files for them name models and tools smith doesn't have.
+    pub(crate) fn agents(&self) -> Vec<Folder> {
+        self.folders("agents", |source| match source {
+            SkillSource::AgentSmith => Some(crate::PROJECT_AGENTS_DIR),
+            SkillSource::Agents | SkillSource::Claude => None,
         })
     }
 

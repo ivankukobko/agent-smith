@@ -59,22 +59,19 @@ impl Skills {
         if self.skills.is_empty() {
             return None;
         }
-        let longest = self.description_chars(max_chars.unwrap_or(usize::MAX));
-        let list: Vec<String> = self
+        let list: Vec<(&str, &str)> = self
             .skills
             .iter()
-            .map(|s| match clip(&s.description, longest) {
-                None => format!("- {}", s.name),
-                Some(description) => format!("- {}: {description}", s.name),
-            })
+            .map(|s| (s.name.as_str(), s.description.as_str()))
             .collect();
+        let list = described(&list, max_chars);
         Some(ToolDef {
             name: SKILL_TOOL.into(),
             description: format!(
                 "Load a skill: instructions (and files) for a kind of task. When a task matches a skill below, \
 load it first and follow it. Give `name`; give `file` too to read another file of the skill (the instructions \
 list them).\n\nSkills:\n{}",
-                list.join("\n")
+                list
             ),
             input_schema: json!({
                 "type": "object",
@@ -85,22 +82,6 @@ list them).\n\nSkills:\n{}",
                 "required": ["name"],
             }),
         })
-    }
-
-    /// How many characters of each description fit when the whole list may take `max_chars`.
-    fn description_chars(&self, max_chars: usize) -> usize {
-        let lengths: Vec<usize> = self
-            .skills
-            .iter()
-            .map(|s| s.description.chars().count())
-            .collect();
-        let names: usize = self.skills.iter().map(|s| s.name.len() + 5).sum();
-        let room = max_chars.saturating_sub(names);
-        // The most that fits: short descriptions leave their room to the long ones.
-        (0..=MAX_DESCRIPTION_CHARS + 1)
-            .rev()
-            .find(|&cap| lengths.iter().map(|&l| l.min(cap)).sum::<usize>() <= room)
-            .unwrap_or(0)
     }
 
     /// The skill and the file (relative to its folder) a `skill` call asks for: `SKILL.md` without `file`.
@@ -290,6 +271,27 @@ fn files(dir: &Dir) -> Vec<String> {
     out.sort();
     out.truncate(50);
     out
+}
+
+/// A line for each name and its description. With `max_chars`, long descriptions are cut so that the list stays
+/// about that long.
+pub(crate) fn described(items: &[(&str, &str)], max_chars: Option<usize>) -> String {
+    let lengths: Vec<usize> = items.iter().map(|(_, d)| d.chars().count()).collect();
+    let names: usize = items.iter().map(|(name, _)| name.len() + 5).sum();
+    let room = max_chars.unwrap_or(usize::MAX).saturating_sub(names);
+    // The most that fits: short descriptions leave their room to the long ones.
+    let longest = (0..=MAX_DESCRIPTION_CHARS + 1)
+        .rev()
+        .find(|&cap| lengths.iter().map(|&l| l.min(cap)).sum::<usize>() <= room)
+        .unwrap_or(0);
+    let lines: Vec<String> = items
+        .iter()
+        .map(|(name, description)| match clip(description, longest) {
+            None => format!("- {name}"),
+            Some(description) => format!("- {name}: {description}"),
+        })
+        .collect();
+    lines.join("\n")
 }
 
 /// `text` up to `max` characters; `None` when nothing useful is left of it.

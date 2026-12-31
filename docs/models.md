@@ -122,6 +122,7 @@ plan = "anthropic/claude-opus-5-6"        # takes over in plan mode
   on. All of it counts towards the session's limits, `max_cost_usd` included.
 - When the chat's model runs on your machine and one of these doesn't, smith says at the start what is sent to
   it. It also says when one local server has to run several models, which may not fit in memory together.
+- A [named agent](customizing.md#agents) says which of these it runs on.
 - If one can't be used (its key is missing, say), smith tells you and the chat's model does that work.
 - These are your choice: an untrusted project's `[models]` is ignored.
 
