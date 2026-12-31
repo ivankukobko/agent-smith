@@ -498,6 +498,20 @@ fn apply_untrusted(config: &mut Config, raw: &Table, project: &Config) -> Vec<St
                 &project.policy,
                 &mut ignored,
             ),
+            // Leaving a source out only narrows; adding one the user left out doesn't.
+            "skills" => {
+                for key in sub("skills").into_iter().flat_map(Table::keys) {
+                    if key == "sources" {
+                        let theirs = &project.skills.sources;
+                        if theirs.iter().any(|s| !config.skills.sources.contains(s)) {
+                            ignored.push("skills.sources (adds a source)".to_owned());
+                        }
+                        config.skills.sources.retain(|s| theirs.contains(s));
+                    } else {
+                        ignored.push(format!("skills.{key}"));
+                    }
+                }
+            }
             // Turning subagents off only narrows what the agent does.
             "subagents" if !project.subagents => config.subagents = false,
             // Fewer sessions the agent may start is narrower; more is the user's to allow.
@@ -1006,6 +1020,7 @@ mod tests {
                 "sandbox",
                 "server",
                 "sessions",
+                "skills",
                 "subagents",
                 "version",
             ]
@@ -1038,6 +1053,7 @@ mod tests {
             ]
         );
         assert_eq!(sorted_keys(sub(&root, "sessions")), ["keep", "save"]);
+        assert_eq!(sorted_keys(sub(&root, "skills")), ["sources"]);
         let policy = sub(&root, "policy");
         assert_eq!(
             sorted_keys(policy),
@@ -1052,6 +1068,21 @@ mod tests {
             ["read_deny", "write_deny"]
         );
         assert_eq!(sorted_keys(sub(policy, "web")), ["allow", "deny"]);
+    }
+
+    #[test]
+    fn an_untrusted_project_can_only_leave_skill_sources_out() {
+        use crate::SkillSource::{AgentSmith, Agents, Claude};
+        let mut cfg = Config::default();
+        let project = table("[skills]\nsources = [\"claude\", \"agent-smith\"]\n");
+        let typed: Config = Value::Table(project.clone()).try_into().expect("config");
+        assert!(apply_untrusted(&mut cfg, &project, &typed).is_empty());
+        assert_eq!(cfg.skills.sources, [AgentSmith, Claude]);
+
+        cfg.skills.sources = vec![AgentSmith, Agents];
+        let ignored = apply_untrusted(&mut cfg, &project, &typed);
+        assert_eq!(ignored, ["skills.sources (adds a source)"]);
+        assert_eq!(cfg.skills.sources, [AgentSmith]);
     }
 
     #[test]

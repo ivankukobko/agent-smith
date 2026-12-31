@@ -32,6 +32,7 @@ impl Session {
         cancel: &CancellationToken,
     ) -> Option<StopReason> {
         let mut results = Vec::with_capacity(calls.len());
+        self.instructions_given.clear();
         let todo_inputs: Vec<Option<Value>> = calls
             .iter()
             .map(|(_, name, input)| (name == smith_tools::TODO_TOOL).then(|| input.clone()))
@@ -263,6 +264,21 @@ impl Session {
             && let Ok(items) = smith_tools::parse_todos(&input)
         {
             on_event(AgentEvent::Todos { items });
+        }
+        // After the event: the user sees what the tool returned, and a line about the rest.
+        if !is_error
+            && self
+                .find_tool(name)
+                .is_some_and(|t| matches!(t.kind(), ToolKind::Read | ToolKind::Edit))
+        {
+            let more =
+                crate::blocking(|| self.folder_instructions(&summary.paths, bounds.output_cap));
+            for (path, text) in more {
+                on_event(AgentEvent::Notice {
+                    message: format!("following {}", Workspace::display(&path)),
+                });
+                output.push_str(&self.redactor.redact_owned(text));
+            }
         }
         (output, is_error)
     }

@@ -197,8 +197,11 @@ pub(crate) fn build_session_with(
         },
     )
     .with_deferred_tools(deferred)
-    .with_user_commands(opts.user_dir.as_ref().map(|d| d.join("commands")))
-    .with_user_skills(opts.user_dir.as_ref().map(|d| d.join("skills")))
+    .with_sources(smith_core::Sources {
+        config_dir: opts.user_dir.clone(),
+        home: opts.home.clone(),
+        enabled: config.skills.sources.clone(),
+    })
     .with_subagents(config.subagents)
     .with_edit_lock(crate::edit_locks::for_root(&root))
     .with_redactor(if config.policy.redact_secrets {

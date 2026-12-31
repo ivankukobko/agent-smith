@@ -51,7 +51,7 @@ pub fn glyph(kind: PartKind) -> char {
 fn label(kind: PartKind) -> &'static str {
     match kind {
         PartKind::SystemPrompt => "System prompt",
-        PartKind::ProjectInstructions => "Project instructions (AGENTS.md)",
+        PartKind::ProjectInstructions => "Project instructions",
         PartKind::Tools => "Tools",
         PartKind::McpTools => "MCP tools",
         PartKind::Skills => "Skills",
@@ -167,7 +167,8 @@ fn hints(b: &ContextBreakdown) -> Vec<String> {
         && notable(agents.tokens)
     {
         out.push(format!(
-            "AGENTS.md takes {} of the window and is sent with every request. A shorter file leaves more room.",
+            "The project's instructions (AGENTS.md or CLAUDE.md) take {} of the window and are sent with every \
+             request. A shorter file leaves more room.",
             percent(b, agents.tokens)
         ));
     }
@@ -391,7 +392,7 @@ mod tests {
         let tips = text(&report(&busy, false));
         assert!(tips.contains("tool_loading = \"lazy\""), "{tips}");
         assert!(tips.contains("Tool results are 50%"), "{tips}");
-        assert!(tips.contains("AGENTS.md takes 11%"), "{tips}");
+        assert!(tips.contains("CLAUDE.md) take 11%"), "{tips}");
 
         // Tools already loaded on demand need no advice to do it.
         let mut lazy = busy.clone();

@@ -1,7 +1,8 @@
 //! Skills: folders with a `SKILL.md` (the Agent Skills format) that the model loads when a task matches.
 //!
 //! `<workspace>/.agent-smith/skills/<name>/SKILL.md` (the project's) and `<user config>/skills/<name>/SKILL.md`
-//! (the user's); a project skill replaces a user one of the same name. Front matter gives `name` (default: the
+//! (the user's); a project skill replaces a user one of the same name. `.agents/skills` and `.claude/skills`, in the
+//! project and in the home directory, are read too (see [`Sources`]). Front matter gives `name` (default: the
 //! folder's) and `description` (required: it's how the model knows when to use the skill). The model sees the
 //! list in the `skill` tool's description and loads a skill's instructions, or one of its other files, with it.
 
@@ -16,6 +17,8 @@ use smith_providers::ToolDef;
 use smith_tools::{Activity, CallSummary, Tool, ToolError, ToolResult, Workspace};
 use smith_util::nofollow::{self, Dir};
 
+use crate::sources::{Folder, Sources};
+
 pub const SKILL_TOOL: &str = "skill";
 /// The project's skills, under the workspace root.
 pub const PROJECT_SKILLS_DIR: &str = ".agent-smith/skills";
@@ -23,6 +26,8 @@ const SKILL_FILE: &str = "SKILL.md";
 /// Skills listed at most (their descriptions cost context on every request).
 const MAX_SKILLS: usize = 100;
 const MAX_DESCRIPTION_CHARS: usize = 300;
+/// A description cut shorter than this says nothing: the name alone is listed.
+const MIN_DESCRIPTION_CHARS: usize = 20;
 /// A skill's files are returned up to this size.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 
@@ -47,15 +52,21 @@ impl Skills {
         self.skills.iter().find(|s| s.name == name)
     }
 
-    /// The `skill` tool, listing the skills; `None` without any.
-    pub(crate) fn tool_def(&self) -> Option<ToolDef> {
+    /// The `skill` tool, listing the skills; `None` without any. With `max_chars`, long descriptions are cut so that
+    /// the list stays about that long: a folder shared with other agents can hold dozens of skills, and the list is
+    /// sent with every request.
+    pub(crate) fn tool_def(&self, max_chars: Option<usize>) -> Option<ToolDef> {
         if self.skills.is_empty() {
             return None;
         }
+        let longest = self.description_chars(max_chars.unwrap_or(usize::MAX));
         let list: Vec<String> = self
             .skills
             .iter()
-            .map(|s| format!("- {}: {}", s.name, s.description))
+            .map(|s| match clip(&s.description, longest) {
+                None => format!("- {}", s.name),
+                Some(description) => format!("- {}: {description}", s.name),
+            })
             .collect();
         Some(ToolDef {
             name: SKILL_TOOL.into(),
@@ -74,6 +85,22 @@ list them).\n\nSkills:\n{}",
                 "required": ["name"],
             }),
         })
+    }
+
+    /// How many characters of each description fit when the whole list may take `max_chars`.
+    fn description_chars(&self, max_chars: usize) -> usize {
+        let lengths: Vec<usize> = self
+            .skills
+            .iter()
+            .map(|s| s.description.chars().count())
+            .collect();
+        let names: usize = self.skills.iter().map(|s| s.name.len() + 5).sum();
+        let room = max_chars.saturating_sub(names);
+        // The most that fits: short descriptions leave their room to the long ones.
+        (0..=MAX_DESCRIPTION_CHARS + 1)
+            .rev()
+            .find(|&cap| lengths.iter().map(|&l| l.min(cap)).sum::<usize>() <= room)
+            .unwrap_or(0)
     }
 
     /// The skill and the file (relative to its folder) a `skill` call asks for: `SKILL.md` without `file`.
@@ -135,12 +162,16 @@ list them).\n\nSkills:\n{}",
             return Ok(text);
         }
         let (_, body) = crate::commands::front_matter(&text);
-        let safe_body = body.trim().replace("</skill>", "<\\/skill>");
+        let folder = skill.dir.display().to_string();
+        let safe_body = body
+            .trim()
+            .replace("${CLAUDE_SKILL_DIR}", &folder)
+            .replace("</skill>", "<\\/skill>");
         let files = files(&dir);
         let mut out = format!("<skill name=\"{}\">\n{safe_body}\n</skill>", skill.name);
         if !files.is_empty() {
             out.push_str(&format!(
-                "\n\nOther files of this skill (read them with this tool's `file`): {}",
+                "\n\nOther files of this skill, in {folder} (read them with this tool's `file`): {}",
                 files.join(", ")
             ));
         }
@@ -159,7 +190,7 @@ pub(crate) struct SkillTool {
 impl SkillTool {
     /// `None` without any skills: then there is no `skill` tool.
     pub(crate) fn new(skills: Arc<Skills>) -> Option<Self> {
-        let def = skills.tool_def()?;
+        let def = skills.tool_def(None)?;
         Some(Self { skills, def })
     }
 }
@@ -261,29 +292,53 @@ fn files(dir: &Dir) -> Vec<String> {
     out
 }
 
-/// Reads the user's skills from `user_dir` (`<user config>/skills`) and the project's from `workspace`.
-pub fn load_skills(workspace: &Path, user_dir: Option<&Path>) -> Skills {
-    let mut found = Skills::default();
-    if let Some(dir) = user_dir {
-        read_dir(dir, None, &mut found);
+/// `text` up to `max` characters; `None` when nothing useful is left of it.
+fn clip(text: &str, max: usize) -> Option<String> {
+    if text.chars().count() <= max {
+        return Some(text.to_owned());
     }
-    let mut project = Skills::default();
-    read_dir(
-        &workspace.join(PROJECT_SKILLS_DIR),
-        Some(workspace),
-        &mut project,
-    );
-    found.skills.retain(|s| project.get(&s.name).is_none());
-    found.skills.extend(project.skills);
-    found.problems.extend(project.problems);
-    found.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    (max >= MIN_DESCRIPTION_CHARS).then(|| {
+        let cut: String = text.chars().take(max - 1).collect();
+        format!("{}…", cut.trim_end())
+    })
+}
+
+/// Reads the project's skills in `workspace` and the user's, from `sources`. For one name the first folder wins.
+pub fn load_skills(workspace: &Path, sources: &Sources) -> Skills {
+    let mut found = Skills::default();
+    let mut links = Links::default();
+    for folder in sources.skills() {
+        let mut here = Skills::default();
+        read_dir(&folder, workspace, &mut here, &mut links);
+        here.skills.retain(|s| found.get(&s.name).is_none());
+        found.skills.extend(here.skills);
+        found.problems.extend(here.problems);
+    }
+    // Agents share skills by linking one folder to another. A link isn't followed in a project, but there is
+    // nothing to report when the skill was found where it really is.
+    for (name, problem) in links.skills {
+        if found.get(&name).is_none() {
+            found.problems.push(problem);
+        }
+    }
+    if !found.skills.iter().any(|s| s.project) {
+        found.problems.extend(links.folders);
+    }
     if found.skills.len() > MAX_SKILLS {
         found.problems.push(format!(
             "more than {MAX_SKILLS} skills; the rest are left out"
         ));
         found.skills.truncate(MAX_SKILLS);
     }
+    found.skills.sort_by(|a, b| a.name.cmp(&b.name));
     found
+}
+
+/// Symlinks in a project's skill folders, which are not followed: single skills by name, and whole folders.
+#[derive(Default)]
+struct Links {
+    skills: Vec<(String, String)>,
+    folders: Vec<String>,
 }
 
 /// A folder with skills in it, and the names of the folders and symlinks there.
@@ -301,10 +356,10 @@ fn user_folders(dir: &Path) -> io::Result<SkillFolders> {
 }
 
 /// The project's skill folders, listed without following a symlink on the way to them; `true` marks a symlink.
-fn project_folders(workspace: &Path) -> io::Result<SkillFolders> {
+fn project_folders(workspace: &Path, rel: &str) -> io::Result<SkillFolders> {
     let workspace = dunce::canonicalize(workspace)?;
     let root = nofollow::open_root(&workspace)?;
-    let names = nofollow::open_dir(&root, Path::new(PROJECT_SKILLS_DIR))?
+    let names = nofollow::open_dir(&root, Path::new(rel))?
         .entries()?
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -312,31 +367,43 @@ fn project_folders(workspace: &Path) -> io::Result<SkillFolders> {
             (ft.is_dir() || ft.is_symlink()).then(|| (e.file_name(), ft.is_symlink()))
         })
         .collect();
-    Ok((workspace.join(PROJECT_SKILLS_DIR), names))
+    Ok((workspace.join(rel), names))
 }
 
-/// The skills in `dir`: the project's when `workspace` is given, else the user's.
-fn read_dir(dir: &Path, workspace: Option<&Path>, found: &mut Skills) {
-    let listed = match workspace {
-        Some(workspace) => project_folders(workspace),
-        None => user_folders(dir),
+/// The skills in `folder`.
+fn read_dir(folder: &Folder, workspace: &Path, found: &mut Skills, links: &mut Links) {
+    let (listed, workspace, shown) = match folder {
+        Folder::Project(rel) => (
+            project_folders(workspace, rel),
+            Some(workspace),
+            workspace.join(rel),
+        ),
+        Folder::User(dir) => (user_folders(dir), None, dir.clone()),
     };
     let (dir, mut names) = match listed {
         Ok(listed) => listed,
         Err(e) => {
-            if e.kind() != io::ErrorKind::NotFound {
-                found.problems.push(format!("{}: {e}", dir.display()));
+            let problem = format!("{}: {e}", shown.display());
+            match e.kind() {
+                io::ErrorKind::NotFound => {}
+                io::ErrorKind::PermissionDenied if workspace.is_some() => {
+                    links.folders.push(problem);
+                }
+                _ => found.problems.push(problem),
             }
             return;
         }
     };
     names.sort();
     for (name, symlink) in names {
-        let skill_dir = dir.join(name);
+        let skill_dir = dir.join(&name);
         if symlink {
-            found.problems.push(format!(
-                "{}: symlinks are not allowed in project skills",
-                skill_dir.display()
+            links.skills.push((
+                name.to_string_lossy().into_owned(),
+                format!(
+                    "{}: symlinks are not allowed in project skills",
+                    skill_dir.display()
+                ),
             ));
             continue;
         }
@@ -350,7 +417,9 @@ fn read_dir(dir: &Path, workspace: Option<&Path>, found: &mut Skills) {
             Err(e) => Err(e.to_string()),
         };
         match text.and_then(|text| read_skill(&skill_dir, &text, workspace.is_some())) {
-            Ok(skill) => {
+            // Meant to be started by the user, not the model.
+            Ok(None) => {}
+            Ok(Some(skill)) => {
                 if found.get(&skill.name).is_some() {
                     found.problems.push(format!(
                         "{}: duplicate skill name {:?}",
@@ -368,24 +437,14 @@ fn read_dir(dir: &Path, workspace: Option<&Path>, found: &mut Skills) {
     }
 }
 
-fn read_skill(dir: &Path, text: &str, project: bool) -> Result<Skill, String> {
+/// The skill in `dir`; `None` for one the model isn't to load by itself.
+fn read_skill(dir: &Path, text: &str, project: bool) -> Result<Option<Skill>, String> {
     let (front, _) = crate::commands::front_matter(text);
-    let mut name = None;
-    let mut description = None;
-    for line in front.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .to_owned();
-        match key.trim() {
-            "name" => name = Some(value),
-            "description" => description = Some(value),
-            _ => {}
-        }
+    let value = |key| crate::commands::front_value(front, key);
+    if value("disable-model-invocation").as_deref() == Some("true") {
+        return Ok(None);
     }
+    let (name, description) = (value("name"), value("description"));
     let name = name
         .filter(|n| !n.is_empty())
         .or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -406,12 +465,12 @@ fn read_skill(dir: &Path, text: &str, project: bool) -> Result<Skill, String> {
     } else {
         description
     };
-    Ok(Skill {
+    Ok(Some(Skill {
         name,
         description,
         dir: dir.to_owned(),
         project,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -422,7 +481,8 @@ mod tests {
     #[test]
     fn skills_load_list_and_read_their_files() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let user = tmp.path().join("user");
+        let config = tmp.path().join("config");
+        let user = config.join("skills");
         let root = tmp.path().join("repo");
         let pdf = user.join("pdf");
         fs::create_dir_all(pdf.join("scripts")).expect("mkdir");
@@ -443,12 +503,12 @@ mod tests {
         .expect("write");
         fs::write(tmp.path().join("secret.txt"), "no").expect("write");
 
-        let skills = load_skills(&root, Some(&user));
+        let skills = load_skills(&root, &from(Some(&config), None));
         let names: Vec<&str> = skills.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["pdf", "release"]);
         assert!(skills.get("release").expect("release").project);
         assert_eq!(skills.problems.len(), 1, "{:?}", skills.problems);
-        let def = skills.tool_def().expect("tool");
+        let def = skills.tool_def(None).expect("tool");
         assert!(
             def.description
                 .contains("- pdf: Fill and read PDF forms\n- release: How we cut a release")
@@ -459,7 +519,10 @@ mod tests {
             .expect("load");
         assert_eq!(
             loaded,
-            "<skill name=\"pdf\">\n# PDF\nRun scripts/fill.py.\n</skill>\n\nOther files of this skill (read them with this tool's `file`): scripts/fill.py"
+            format!(
+                "<skill name=\"pdf\">\n# PDF\nRun scripts/fill.py.\n</skill>\n\nOther files of this skill, in {} (read them with this tool's `file`): scripts/fill.py",
+                dunce::canonicalize(&pdf).expect("canonical").display()
+            )
         );
         assert_eq!(
             skills
@@ -485,7 +548,7 @@ mod tests {
                 .call(&json!({"name": "nope"}), &root, None)
                 .is_err_and(|e| e.contains("pdf, release"))
         );
-        assert_eq!(Skills::default().tool_def(), None);
+        assert_eq!(Skills::default().tool_def(None), None);
     }
 
     /// A command left running in the workspace swaps a skill's file for a symlink to a secret outside it, over
@@ -503,7 +566,7 @@ mod tests {
         fs::write(dir.join("notes.md"), "plain notes").expect("write");
         let secret = tmp.path().join("id_rsa");
         fs::write(&secret, "TOPSECRET").expect("write");
-        let skills = load_skills(&root, None);
+        let skills = load_skills(&root, &Sources::default());
         assert!(skills.get("ok").is_some(), "{:?}", skills.problems);
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -554,7 +617,7 @@ mod tests {
         let outside = tmp.path().join("outside");
         fs::create_dir_all(&outside).expect("mkdir");
         fs::write(outside.join("id_rsa"), "secret").expect("write");
-        let skills = load_skills(&root, None);
+        let skills = load_skills(&root, &Sources::default());
 
         let stop = Arc::new(AtomicBool::new(false));
         let swapper = {
@@ -594,7 +657,7 @@ mod tests {
         fs::write(external.join("ext/SKILL.md"), "---\ndescription: x\n---\n").expect("write");
         fs::create_dir_all(root.join(".agent-smith")).expect("mkdir");
         std::os::unix::fs::symlink(&external, root.join(PROJECT_SKILLS_DIR)).expect("symlink");
-        let skills = load_skills(&root, None);
+        let skills = load_skills(&root, &Sources::default());
         assert_eq!(skills.skills, []);
         assert_eq!(skills.problems.len(), 1, "{:?}", skills.problems);
         assert!(
@@ -627,7 +690,7 @@ mod tests {
         std::os::unix::fs::symlink(&external, skills_root.join("ext")).expect("symlink");
         std::os::unix::fs::symlink(&external, skills_root.join("ok/linked")).expect("symlink");
 
-        let skills = load_skills(&root, None);
+        let skills = load_skills(&root, &Sources::default());
         assert!(skills.get("ext").is_none(), "symlinked skill dir rejected");
         let loaded = skills
             .call(&json!({"name": "ok"}), &root, None)
@@ -636,5 +699,139 @@ mod tests {
             !loaded.contains("id_rsa"),
             "symlinked dir must not be listed: {loaded}"
         );
+    }
+
+    fn from(config_dir: Option<&Path>, home: Option<&Path>) -> Sources {
+        Sources {
+            config_dir: config_dir.map(Path::to_owned),
+            home: home.map(Path::to_owned),
+            ..Sources::default()
+        }
+    }
+
+    fn write_skill(folder: &Path, name: &str, description: &str) {
+        let dir = folder.join(name);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join(SKILL_FILE),
+            format!("---\ndescription: {description}\n---\nIn ${{CLAUDE_SKILL_DIR}}.\n"),
+        )
+        .expect("write");
+    }
+
+    #[test]
+    fn skills_shared_with_other_agents_are_read_in_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, home) = (tmp.path().join("repo"), tmp.path().join("home"));
+        write_skill(&root.join(PROJECT_SKILLS_DIR), "a", "project smith");
+        write_skill(&root.join(".agents/skills"), "a", "project agents");
+        write_skill(&root.join(".agents/skills"), "b", "project agents");
+        write_skill(&root.join(".claude/skills"), "b", "project claude");
+        write_skill(&root.join(".claude/skills"), "c", "project claude");
+        write_skill(&home.join(".agents/skills"), "c", "user agents");
+        write_skill(&home.join(".agents/skills"), "d", "user agents");
+        write_skill(&home.join(".claude/skills"), "d", "user claude");
+        write_skill(&home.join(".claude/skills"), "e", "user claude");
+        write_skill(
+            &home.join(".claude/skills"),
+            "deploy",
+            "x\ndisable-model-invocation: true",
+        );
+        let mut sources = from(None, Some(&home));
+        let listed = |sources: &Sources| -> Vec<String> {
+            let skills = load_skills(&root, sources);
+            assert_eq!(skills.problems, [""; 0]);
+            skills
+                .skills
+                .iter()
+                .map(|s| format!("{} {}", s.name, s.description))
+                .collect()
+        };
+        assert_eq!(
+            listed(&sources),
+            [
+                "a project smith",
+                "b project agents",
+                "c project claude",
+                "d user agents",
+                "e user claude"
+            ]
+        );
+        sources.enabled = vec![smith_config::SkillSource::Claude];
+        assert_eq!(
+            listed(&sources),
+            [
+                "b project claude",
+                "c project claude",
+                "d user claude",
+                "e user claude"
+            ]
+        );
+
+        let text = load_skills(&root, &sources)
+            .call(&json!({"name": "e"}), &root, None)
+            .expect("load");
+        let folder = dunce::canonicalize(home.join(".claude/skills/e")).expect("canonical");
+        assert!(
+            text.contains(&format!("In {}.", folder.display())),
+            "{text}"
+        );
+    }
+
+    /// `npx skills` keeps a skill in `.agents/skills` and links it from `.claude/skills`.
+    #[cfg(unix)]
+    #[test]
+    fn links_between_shared_folders_are_no_problem_but_are_not_followed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        write_skill(&root.join(".agents/skills"), "shared", "x");
+        write_skill(&tmp.path().join("outside"), "stolen", "x");
+        fs::create_dir_all(root.join(".claude/skills")).expect("mkdir");
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(to, root.join(at)).expect("symlink");
+        };
+        link("../../.agents/skills/shared", ".claude/skills/shared");
+        link("../../../outside/stolen", ".claude/skills/stolen");
+        let skills = load_skills(&root, &Sources::default());
+        assert_eq!(skills.skills.len(), 1);
+        assert_eq!(skills.problems.len(), 1, "{:?}", skills.problems);
+        assert!(skills.problems[0].contains("stolen"));
+
+        // The whole folder.
+        fs::remove_dir_all(root.join(".claude")).expect("remove");
+        fs::create_dir(root.join(".claude")).expect("mkdir");
+        link("../.agents/skills", ".claude/skills");
+        let skills = load_skills(&root, &Sources::default());
+        assert_eq!(skills.skills.len(), 1);
+        assert_eq!(skills.problems, [""; 0]);
+    }
+
+    #[test]
+    fn the_list_of_many_skills_is_cut_to_fit_a_small_window() {
+        let skill = |name: &str, description: String| Skill {
+            name: name.into(),
+            description,
+            dir: PathBuf::new(),
+            project: false,
+        };
+        let mut skills = Skills::default();
+        skills.skills.push(skill("short", "Fits as it is".into()));
+        for i in 0..20 {
+            skills
+                .skills
+                .push(skill(&format!("long-{i:02}"), "d".repeat(280)));
+        }
+        let list = |max| {
+            let def = skills.tool_def(max).expect("tool").description;
+            def.split_once("Skills:\n").expect("list").1.to_owned()
+        };
+        assert!(list(None).contains(&"d".repeat(280)));
+        assert_eq!(list(Some(100_000)), list(None));
+        let cut = list(Some(2_000));
+        assert!(cut.chars().count() <= 2_020, "{}", cut.chars().count());
+        assert!(cut.contains("- short: Fits as it is\n"), "{cut}");
+        assert!(cut.contains("- long-19: ddd"), "{cut}");
+        // No room for descriptions: every skill can still be found by its name.
+        assert_eq!(list(Some(10)).lines().last(), Some("- long-19"));
     }
 }

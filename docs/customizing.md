@@ -1,11 +1,26 @@
-# Customizing: commands, skills and hooks
+# Customizing: instructions, commands, skills and hooks
 
 [← README](../README.md)
 
+- [Project instructions](#project-instructions): `AGENTS.md`, or `CLAUDE.md`
 - [Custom commands](#custom-commands): your own slash commands, as Markdown prompts
 - [Built-in commands](#built-in-commands): `/init` and `/review`
 - [Skills](#skills): instructions the agent loads when a task needs them
+- [Folders shared with other agents](#folders-shared-with-other-agents): `.agents` and `.claude`
 - [Hooks](#hooks): your commands, run at points of the agent's work
+
+## Project instructions
+
+`AGENTS.md` at the top of the workspace is sent with every request: how to build and test, conventions, what to be
+careful with. Without one, `CLAUDE.md` is used. `/init` writes one.
+
+A subfolder can have its own. The agent gets it with the first file it reads or changes there, and a line in the
+conversation says so ("following app/AGENTS.md").
+
+- In each folder `AGENTS.md` comes before `CLAUDE.md`; only one is used.
+- They are cut at 32 KiB, and in subfolders at 8 KiB. `@file` imports are not followed.
+- Files in hidden folders, `node_modules`, `vendor`, `third_party` and `site-packages` are left out: they are for
+  working on someone else's code.
 
 ## Custom commands
 
@@ -15,6 +30,7 @@ A Markdown file becomes a slash command named after the file:
 |---|---|
 | `.agent-smith/commands/` | the project's, shared with your team |
 | `~/.config/agent-smith/commands/` (`commands/` of your config directory) | yours, in every project |
+| `.claude/commands/`, in the project and in your home directory | [shared](#folders-shared-with-other-agents) with Claude Code |
 
 A project's commands are read without following symlinks (the `commands` folder included), since they come with
 the repository; yours may be symlinks.
@@ -65,6 +81,7 @@ context.
 |---|---|
 | `.agent-smith/skills/<name>/` | the project's |
 | `<config dir>/skills/<name>/` | yours |
+| `.agents/skills/<name>/` and `.claude/skills/<name>/`, in the project and in your home directory | [shared](#folders-shared-with-other-agents) with other agents |
 
 ```markdown
 ---
@@ -77,10 +94,33 @@ description: How to cut a release of this project
 
 - A project skill replaces one of yours with the same name.
 - Skills are read again at every prompt.
+- The list of skills takes about a twentieth of the context window at most: with many skills on a small model,
+  descriptions are cut, and names stay. `/context` shows what the list costs.
+- A skill with `disable-model-invocation: true` isn't offered to the model.
 - Loading a skill is a tool call like any other: the policy (`read_deny` included) decides on it and the audit
   log records it.
 - Files inside a skill folder are read without following symlinks; your own skill folders may themselves be
   symlinks.
+
+## Folders shared with other agents
+
+Skills and commands you have for other agents work in smith as they are. For one name, the project's wins over
+yours, and then `.agent-smith` over `.agents` over `.claude`.
+
+To leave some out, for example to save context on a small model:
+
+```toml
+[skills]
+sources = ["agent-smith", "agents"]   # default: also "claude"
+```
+
+- This goes for skills and for commands. An untrusted project can only leave sources out.
+- Links are not followed in a project. A link from one of these folders to another is fine: the skill is read where
+  it really is.
+- What a file says about another agent's permissions (`allowed-tools`) has no effect here: smith's policy decides.
+- ``!`command` `` in a command file isn't run beforehand; the model sees it as text.
+- smith reads these folders only. It doesn't use other agents' settings, hooks or MCP servers, and
+  [asks before changing them](safety.md#settings-that-run-commands-elsewhere).
 
 ## Hooks
 

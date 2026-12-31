@@ -125,6 +125,17 @@
         "editor_servers": true
       }
     },
+    "skills": {
+      "description": "Where skills and custom commands are read from.",
+      "$ref": "#/$defs/SkillsConfig",
+      "default": {
+        "sources": [
+          "agent-smith",
+          "agents",
+          "claude"
+        ]
+      }
+    },
     "sessions": {
       "description": "Saved conversations, for `/resume` and `smith --continue`.",
       "$ref": "#/$defs/SessionsConfig",
@@ -866,6 +877,45 @@
         "auto",
         "eager",
         "lazy"
+      ]
+    },
+    "SkillsConfig": {
+      "description": "Where skills and custom commands are read from.",
+      "type": "object",
+      "properties": {
+        "sources": {
+          "description": "Folder names to look in, in the project and in your home directory. When two have a skill of the same name,\nthe project's wins, then `agent-smith` before `agents` before `claude`. An untrusted project can only leave\nsome out.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SkillSource"
+          },
+          "default": [
+            "agent-smith",
+            "agents",
+            "claude"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SkillSource": {
+      "description": "A place skills and commands are kept in.",
+      "oneOf": [
+        {
+          "description": "`.agent-smith/` in the project, and your smith config directory.",
+          "type": "string",
+          "const": "agent-smith"
+        },
+        {
+          "description": "`.agents/skills`, which agents share.",
+          "type": "string",
+          "const": "agents"
+        },
+        {
+          "description": "`.claude/skills` and `.claude/commands`.",
+          "type": "string",
+          "const": "claude"
+        }
       ]
     },
     "SessionsConfig": {

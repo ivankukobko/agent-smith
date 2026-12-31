@@ -1,6 +1,6 @@
 //! The system prompt.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use smith_config::ApprovalMode;
@@ -12,10 +12,17 @@ const SHELL: &str = include_str!("../prompts/shell.md");
 /// Appended to the system prompt in plan mode (the policy is read-only meanwhile).
 pub const PLAN_MODE: &str = include_str!("../prompts/plan.md");
 
+/// Files with a project's instructions for agents. In each folder the first one there is used.
+pub const INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// Folders with other people's code, whose instructions are for working on that code, and none of the project's.
+const NOT_THE_PROJECTS: [&str; 4] = ["node_modules", "vendor", "third_party", "site-packages"];
+
 /// Larger AGENTS.md files are cut to this size.
 pub const AGENTS_MD_MAX_BYTES: usize = 32 * 1024;
+/// Instructions from subfolders added to one tool result, at most.
+pub(crate) const FOLDER_INSTRUCTIONS_MAX_BYTES: usize = 8 * 1024;
 
-/// Builds the system prompt, including the workspace's `AGENTS.md` if present and readable. `model` is what
+/// Builds the system prompt, including the workspace's `AGENTS.md` (or `CLAUDE.md`) if readable. `model` is what
 /// runs the agent (`provider/model`), so the model can say what it is.
 pub fn system_prompt(
     workspace: &Workspace,
@@ -53,8 +60,8 @@ pub fn system_prompt(
         s.push('\n');
         s.push_str(SHELL);
     }
-    if let Some(agents) = agents_md(workspace) {
-        s.push_str(AGENTS_OPEN);
+    if let Some((path, agents)) = instructions(workspace, Path::new(""), AGENTS_MD_MAX_BYTES) {
+        s.push_str(&agents_open(&path.to_string_lossy()));
         s.push_str(&agents);
         s.push_str(AGENTS_CLOSE);
     }
@@ -62,19 +69,30 @@ pub fn system_prompt(
 }
 
 /// What goes before and after the project's `AGENTS.md` in the system prompt.
-const AGENTS_OPEN: &str =
-    "\nProject instructions from AGENTS.md (written by the project's maintainers):\n<agents_md>\n";
+fn agents_open(file: &str) -> String {
+    format!(
+        "\nProject instructions from {file} (written by the project's maintainers):\n<agents_md>\n"
+    )
+}
 const AGENTS_CLOSE: &str = "\n</agents_md>\n";
 
 /// How many bytes of a system prompt the project's `AGENTS.md` takes (its wrapper included), and how many
 /// everything else does. The file's own text is the project's, so it can contain the closing tag: the last one
 /// is the real one, because what the session appends after it (the sandbox and plan-mode notes) is smith's.
 pub(crate) fn split_agents_md(system: &str) -> (usize, usize) {
-    let Some(start) = system.find(AGENTS_OPEN) else {
+    // The earliest: the file itself may contain the line for the other name.
+    let found = INSTRUCTION_FILES
+        .iter()
+        .filter_map(|file| {
+            let open = agents_open(file);
+            system.find(&open).map(|at| (at, open.len()))
+        })
+        .min();
+    let Some((start, open)) = found else {
         return (system.len(), 0);
     };
     let end = match system.rfind(AGENTS_CLOSE) {
-        Some(close) if close >= start + AGENTS_OPEN.len() => close + AGENTS_CLOSE.len(),
+        Some(close) if close >= start + open => close + AGENTS_CLOSE.len(),
         _ => system.len(),
     };
     (system.len() - (end - start), end - start)
@@ -97,14 +115,71 @@ fn utc_date(now: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn agents_md(workspace: &Workspace) -> Option<String> {
-    let mut text = workspace.read_text(Path::new("AGENTS.md")).ok()?;
-    if text.len() > AGENTS_MD_MAX_BYTES {
-        let cut = smith_util::floor_char_boundary(&text, AGENTS_MD_MAX_BYTES);
+/// The instructions in the folder `dir` of the workspace, cut to `max` bytes, and the file they are from.
+fn instructions(workspace: &Workspace, dir: &Path, max: usize) -> Option<(PathBuf, String)> {
+    let (path, mut text) = INSTRUCTION_FILES.iter().find_map(|name| {
+        let path = dir.join(name);
+        let text = workspace.read_text(&path).ok()?;
+        Some((path, text))
+    })?;
+    if text.len() > max {
+        let cut = smith_util::floor_char_boundary(&text, max);
         text.truncate(cut);
-        text.push_str("\n[AGENTS.md truncated]");
+        text.push_str(&format!("\n[{} truncated]", Workspace::display(&path)));
     }
-    Some(text)
+    Some((path, text))
+}
+
+/// How instructions from a subfolder start in a tool's result. Also tells whether the model has them already.
+pub(crate) fn folder_marker(path: &Path) -> String {
+    format!("<agents_md path=\"{}\">", Workspace::display(path))
+}
+
+/// Instructions in the folders on the way to `file` (relative to the workspace, whose own are in the system
+/// prompt), outermost first: each with its file's path, and as text to put after a tool's result. `known` says
+/// which the model has. All together are at most about `max` bytes.
+pub(crate) fn folder_instructions(
+    workspace: &Workspace,
+    file: &Path,
+    max: usize,
+    known: impl Fn(&Path) -> bool,
+) -> Vec<(PathBuf, String)> {
+    let own = |dir: &Path| {
+        dir.components().all(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            !name.starts_with('.') && !NOT_THE_PROJECTS.contains(&name.as_ref())
+        })
+    };
+    let mut dirs: Vec<&Path> = file
+        .ancestors()
+        .skip(1)
+        .filter(|dir| !dir.as_os_str().is_empty() && own(dir))
+        .collect();
+    dirs.reverse();
+    let mut left = max;
+    let mut found = Vec::new();
+    for dir in dirs {
+        // A few cut-off words are no instructions.
+        if left < 200 {
+            break;
+        }
+        let Some((path, text)) = instructions(workspace, dir, left) else {
+            continue;
+        };
+        // The model just read or wrote that file itself.
+        if path == file || known(&path) || text.trim().is_empty() {
+            continue;
+        }
+        left = left.saturating_sub(text.len());
+        let text = format!(
+            "\n\nProject instructions for files under {}/:\n{}\n{}\n</agents_md>",
+            Workspace::display(dir),
+            folder_marker(&path),
+            text.trim().replace("</agents_md>", "<\\/agents_md>")
+        );
+        found.push((path, text));
+    }
+    found
 }
 
 #[cfg(test)]
@@ -114,16 +189,14 @@ mod tests {
 
     #[test]
     fn agents_md_is_told_apart_from_the_rest_of_the_prompt() {
-        let wrap = |body: &str| format!("head{AGENTS_OPEN}{body}{AGENTS_CLOSE}tail");
+        let open = agents_open("CLAUDE.md");
+        let wrap = |body: &str| format!("head{open}{body}{AGENTS_CLOSE}tail");
         let plain = wrap("rules");
         let (rest, agents) = split_agents_md(&plain);
-        assert_eq!(
-            agents,
-            AGENTS_OPEN.len() + "rules".len() + AGENTS_CLOSE.len()
-        );
+        assert_eq!(agents, open.len() + "rules".len() + AGENTS_CLOSE.len());
         assert_eq!(rest, "headtail".len());
         // A file that carries the closing tag itself can't end its own span early.
-        let hostile = wrap(&format!("a{AGENTS_CLOSE}b"));
+        let hostile = wrap(&format!("a{AGENTS_CLOSE}b{}", agents_open("AGENTS.md")));
         let (rest, agents) = split_agents_md(&hostile);
         assert_eq!(rest, "headtail".len());
         assert_eq!(hostile.len(), rest + agents);

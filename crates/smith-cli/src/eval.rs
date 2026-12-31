@@ -251,6 +251,8 @@ fn run_once(
     git_init(&root)?;
     let mut opts = opts.clone();
     opts.cwd = root.clone();
+    // Results shouldn't depend on the skills this machine has for other agents.
+    opts.home = None;
     opts.cli.approval = Some(task.file.approval.unwrap_or(ApprovalMode::Auto));
     let Built { mut session, .. } =
         build_session(&opts, Arc::new(DenyApprovals), None, Vec::new())?;

@@ -24,7 +24,7 @@ const MAX_RESULT_ITEMS: usize = 20;
 pub enum PartKind {
     /// The fixed guidance, the environment and the notes the session adds.
     SystemPrompt,
-    /// The project's `AGENTS.md`.
+    /// The project's `AGENTS.md` or `CLAUDE.md`.
     ProjectInstructions,
     /// Definitions of smith's own tools (and the model-callable ones it adds: `subagent`, `tool_search`).
     Tools,

@@ -580,14 +580,15 @@ fn check_levels(findings: &mut Vec<(Level, String)>, config: &Config, home: Opti
 
 fn check_workspace(findings: &mut Vec<(Level, String)>, root: &Path) {
     findings.push((Level::Ok, format!("{}", root.display())));
-    let agents = root.join("AGENTS.md");
-    findings.push(if agents.is_file() {
-        (Level::Ok, "AGENTS.md found (project instructions)".into())
-    } else {
-        (
+    let instructions = smith_core::INSTRUCTION_FILES
+        .into_iter()
+        .find(|name| root.join(name).is_file());
+    findings.push(match instructions {
+        Some(name) => (Level::Ok, format!("{name} found (project instructions)")),
+        None => (
             Level::Info,
             "no AGENTS.md (optional: project instructions for the agent)".into(),
-        )
+        ),
     });
     match setup::state_dir() {
         Some(dir) => findings.push((

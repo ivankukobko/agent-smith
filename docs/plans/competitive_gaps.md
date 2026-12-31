@@ -2,7 +2,7 @@
 
 [← Architecture](../ARCHITECTURE.md)
 
-Status: phases 0 and 1 done, the rest proposed. Code checked at `31e01f9`, provider pages read on 2026-12-31.
+Status: phases 0 to 2 done, the rest proposed. Code checked at `31e01f9`, provider pages read on 2026-12-31.
 
 Out of scope for now: a VS Code extension, a Homebrew tap, signed and notarized binaries, Windows sandboxing.
 
@@ -146,6 +146,10 @@ an opaque line asks when there is no sandbox; a sandboxed command can't connect 
 network on; `read_deny` holds in `open`.
 
 ## Phase 2: other agents' files
+
+*(done)* As described below, except: the file tools ask before changing other programs' settings instead of refusing
+(a `write_deny` default can't be removed by the user), and the list of skills is cut to fit a small context window.
+`smith skills add` is not started.
 
 - **Skills** from `.agents/skills` and `.claude/skills`, in the project and in the home directory. The Agent Skills
   guide recommends `.agents/skills` for sharing between clients. For one name, the project beats the user, and then

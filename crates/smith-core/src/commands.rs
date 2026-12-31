@@ -1,7 +1,8 @@
 //! Custom slash commands: Markdown files whose body is a prompt template.
 //!
 //! `<workspace>/.agent-smith/commands/<name>.md` (the project's) and `<user config>/commands/<name>.md` (the
-//! user's, for every project); a project command replaces a user one of the same name. A subdirectory makes a
+//! user's, for every project); a project command replaces a user one of the same name. `.claude/commands`, in the
+//! project and in the home directory, is read too (see [`Sources`]). A subdirectory makes a
 //! namespace: `git/commit.md` is `/git:commit`. Optional front matter between `---` lines sets
 //! `description` and `argument-hint`. In the body, `$ARGUMENTS` is everything typed after the name and `$1` to
 //! `$9` the separate arguments (quotes group words); a body with neither gets the arguments appended.
@@ -15,6 +16,8 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+
+use crate::sources::{Folder, Sources};
 use smith_util::nofollow::{self, Dir};
 
 /// The project's commands, under the workspace root.
@@ -174,27 +177,38 @@ fn split_args(args: &str) -> Vec<String> {
     words
 }
 
-/// Reads the user's commands from `user_dir` (`<user config>/commands`) and the project's from `workspace`;
-/// the project's replace the user's of the same name.
-pub fn load_commands(workspace: &Path, user_dir: Option<&Path>) -> Commands {
+/// Reads the project's commands and the user's from `sources`, and adds the built-in ones. For one name the
+/// project's wins, then the user's.
+pub fn load_commands(workspace: &Path, sources: &Sources) -> Commands {
     let mut found = Commands::default();
-    if let Some(dir) = user_dir {
-        read_files(&Files::User(dir.to_owned()), &mut found);
+    let mut linked = Vec::new();
+    for folder in sources.commands() {
+        let mut here = Commands::default();
+        match folder {
+            Folder::User(dir) => read_files(&Files::User(dir), &mut here),
+            Folder::Project(rel) => match project_files(workspace, rel) {
+                Ok(Some(files)) => read_files(&files, &mut here),
+                Ok(None) => {}
+                Err(problem) => linked.push(problem),
+            },
+        }
+        here.commands.retain(|c| found.get(&c.name).is_none());
+        found.commands.extend(here.commands);
+        found.problems.extend(here.problems);
     }
-    let builtin = builtin_commands()
+    // One folder is often a link to the other, so that several agents share it: it was read there.
+    if !found
+        .commands
+        .iter()
+        .any(|c| c.source == CommandSource::Project)
+    {
+        found.problems.extend(linked);
+    }
+    let builtin: Vec<CustomCommand> = builtin_commands()
         .into_iter()
         .filter(|b| found.get(&b.name).is_none())
-        .collect::<Vec<_>>();
+        .collect();
     found.commands.extend(builtin);
-    let mut project = Commands::default();
-    match project_files(workspace) {
-        Ok(Some(files)) => read_files(&files, &mut project),
-        Ok(None) => {}
-        Err(problem) => project.problems.push(problem),
-    }
-    found.commands.retain(|c| project.get(&c.name).is_none());
-    found.commands.extend(project.commands);
-    found.problems.extend(project.problems);
     found.commands.sort_by(|a, b| a.name.cmp(&b.name));
     found
 }
@@ -339,11 +353,11 @@ impl Files {
     }
 }
 
-/// The project's command files, if it has any; a problem when they can't be used.
-fn project_files(workspace: &Path) -> Result<Option<Files>, String> {
-    let shown = workspace.join(PROJECT_COMMANDS_DIR);
-    let opened = nofollow::open_root(workspace)
-        .and_then(|root| nofollow::open_dir(&root, Path::new(PROJECT_COMMANDS_DIR)));
+/// The project's command files in its folder `rel`, if it has any; a problem when they can't be used.
+fn project_files(workspace: &Path, rel: &str) -> Result<Option<Files>, String> {
+    let shown = workspace.join(rel);
+    let opened =
+        nofollow::open_root(workspace).and_then(|root| nofollow::open_dir(&root, Path::new(rel)));
     match opened {
         Ok(dir) => Ok(Some(Files::Project { dir, shown })),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -421,22 +435,9 @@ fn read_command(
         return Err("a command name may only use letters, digits, - and _".into());
     }
     let (front, body) = front_matter(text);
-    let mut description = None;
-    let mut argument_hint = None;
-    for line in front.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .to_owned();
-        match key.trim() {
-            "description" => description = Some(value),
-            "argument-hint" | "argument_hint" => argument_hint = Some(value),
-            _ => {}
-        }
-    }
+    let description = front_value(front, "description");
+    let argument_hint =
+        front_value(front, "argument-hint").or_else(|| front_value(front, "argument_hint"));
     let template = body.trim().to_owned();
     if template.is_empty() {
         return Err("the prompt is empty".into());
@@ -469,6 +470,28 @@ fn read_command(
         source,
         path: path.to_owned(),
     })
+}
+
+/// The value of `key` in front matter. A value that goes on over indented lines (also after `>` or `|`, as other
+/// agents write long descriptions) becomes one line.
+pub(crate) fn front_value(front: &str, key: &str) -> Option<String> {
+    let mut lines = front.lines();
+    let first = lines.find_map(|line| {
+        let (k, value) = line.split_once(':')?;
+        (k.trim_end() == key).then(|| value.trim())
+    })?;
+    let block = matches!(first, "" | ">" | "|" | ">-" | "|-" | ">+" | "|+");
+    let more = lines
+        .take_while(|l| l.trim().is_empty() || l.starts_with([' ', '\t']))
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    let value = (!block)
+        .then_some(first)
+        .into_iter()
+        .chain(more)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(value.trim_matches(|c| c == '"' || c == '\'').to_owned())
 }
 
 /// The front matter between `---` lines at the start, and the rest. No front matter: `("", text)`.
@@ -525,10 +548,65 @@ mod tests {
         assert_eq!(command("Explain this.").expand(""), "Explain this.");
     }
 
+    fn from(config_dir: &Path) -> Sources {
+        Sources {
+            config_dir: Some(config_dir.to_owned()),
+            ..Sources::default()
+        }
+    }
+
+    #[test]
+    fn front_matter_values_may_go_over_several_lines() {
+        let front = "name: x\ndescription: >-\n  Use this when\n  the build: fails.\n\nmodel: y\nhint: one\n  two\nlast:\n";
+        let value = |key| front_value(front, key);
+        assert_eq!(
+            value("description").as_deref(),
+            Some("Use this when the build: fails.")
+        );
+        assert_eq!(value("hint").as_deref(), Some("one two"));
+        assert_eq!(value("name").as_deref(), Some("x"));
+        assert_eq!(value("last").as_deref(), Some(""));
+        assert_eq!(value("the build"), None, "that is part of another value");
+    }
+
+    #[test]
+    fn commands_written_for_claude_are_read_too() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, home) = (tmp.path().join("repo"), tmp.path().join("home"));
+        let write = |path: PathBuf, text: &str| {
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+        };
+        write(root.join(".claude/commands/ship.md"), "project claude");
+        write(root.join(".claude/commands/both.md"), "project claude");
+        write(
+            root.join(PROJECT_COMMANDS_DIR).join("both.md"),
+            "project smith",
+        );
+        write(home.join(".claude/commands/ship.md"), "user claude");
+        write(home.join(".claude/commands/mine.md"), "user claude");
+        let mut sources = Sources {
+            home: Some(home),
+            ..Sources::default()
+        };
+        let found = load_commands(&root, &sources);
+        let text = |name: &str| found.get(name).map(|c| c.template.as_str());
+        assert_eq!(text("both"), Some("project smith"));
+        assert_eq!(text("ship"), Some("project claude"));
+        assert_eq!(text("mine"), Some("user claude"));
+        assert_eq!(found.problems, [""; 0]);
+
+        sources.enabled = vec![smith_config::SkillSource::AgentSmith];
+        let found = load_commands(&root, &sources);
+        assert!(found.get("ship").is_none() && found.get("mine").is_none());
+        assert!(found.get("both").is_some());
+    }
+
     #[test]
     fn loads_project_and_user_commands() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let user = tmp.path().join("user");
+        let config = tmp.path().join("config");
+        let user = config.join("commands");
         let root = tmp.path().join("repo");
         let project = root.join(PROJECT_COMMANDS_DIR);
         fs::create_dir_all(user.join("git")).expect("mkdir");
@@ -548,7 +626,7 @@ mod tests {
         .expect("write");
         fs::write(project.join("empty.md"), "---\ndescription: x\n---\n\n").expect("write");
 
-        let found = load_commands(&root, Some(&user));
+        let found = load_commands(&root, &from(&config));
         let names: Vec<&str> = found.commands.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["git:commit", "init", "review"]);
         assert_eq!(
@@ -587,7 +665,7 @@ mod tests {
         fs::write(&secret, "AWS_SECRET_ACCESS_KEY=hunter2\n").expect("write");
         std::os::unix::fs::symlink(&secret, project.join("leak.md")).expect("symlink");
 
-        let found = load_commands(&root, None);
+        let found = load_commands(&root, &Sources::default());
         assert!(found.get("leak").is_none());
         assert!(found.problems.iter().any(|p| p.contains("symlinks")));
     }
@@ -604,7 +682,7 @@ mod tests {
         fs::write(notes.join("private.md"), "my diary\n").expect("write");
         std::os::unix::fs::symlink(&notes, root.join(PROJECT_COMMANDS_DIR)).expect("symlink");
 
-        let found = load_commands(&root, None);
+        let found = load_commands(&root, &Sources::default());
         assert!(found.get("private").is_none());
         assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
     }
@@ -617,7 +695,7 @@ mod builtin_tests {
     #[test]
     fn built_in_commands_take_what_follows() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let found = load_commands(tmp.path(), None);
+        let found = load_commands(tmp.path(), &Sources::default());
         let review = found.expand("/review main..HEAD").expect("review");
         assert!(review.starts_with("Review code changes"));
         assert!(
