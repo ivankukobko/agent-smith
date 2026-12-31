@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use smith_policy::{Action, ToolKind};
 use smith_providers::ToolDef;
 use smith_tools::{Activity, CallSummary, Tool, ToolError, ToolResult, Workspace};
-use smith_util::nofollow;
+use smith_util::nofollow::{self, Dir};
 
 pub const SKILL_TOOL: &str = "skill";
 /// The project's skills, under the workspace root.
@@ -124,8 +124,9 @@ list them).\n\nSkills:\n{}",
         if guard.is_some_and(|g| g.is_read_denied(&skill.dir.join(&rel))) {
             return Err(format!("{shown} is denied by policy.paths.read_deny"));
         }
-        let text = read_in_skill(&skill.dir, skill.project.then_some(workspace), &rel)
+        let dir = open_skill(&skill.dir, skill.project.then_some(workspace))
             .map_err(|e| format!("{shown}: {e}"))?;
+        let text = read_in_skill(&dir, &rel).map_err(|e| format!("{shown}: {e}"))?;
         if input
             .get("file")
             .and_then(Value::as_str)
@@ -135,7 +136,7 @@ list them).\n\nSkills:\n{}",
         }
         let (_, body) = crate::commands::front_matter(&text);
         let safe_body = body.trim().replace("</skill>", "<\\/skill>");
-        let files = files(&skill.dir);
+        let files = files(&dir);
         let mut out = format!("<skill name=\"{}\">\n{safe_body}\n</skill>", skill.name);
         if !files.is_empty() {
             out.push_str(&format!(
@@ -207,57 +208,50 @@ impl Tool for SkillTool {
     }
 }
 
-/// Reads `rel` in the skill folder `dir` without following a symlink anywhere on the way. A project's skills
+/// Opens the skill folder `dir` without following a symlink anywhere on the way. A project's skills
 /// (`workspace` is given) are in the workspace, where a command left running can swap a file or folder for a
 /// symlink at any moment, so the path is walked from the workspace root one part at a time, and each part that
 /// is opened must be the one that was checked. The user's skill folders may be symlinks (to a dotfiles
 /// repository, say); the files in them may not.
-fn read_in_skill(dir: &Path, workspace: Option<&Path>, rel: &Path) -> io::Result<String> {
-    let (root, path) = match workspace {
-        Some(workspace) => {
-            let workspace = dunce::canonicalize(workspace)?;
-            let inside = dir.strip_prefix(&workspace).map_err(|_| {
-                io::Error::new(io::ErrorKind::NotFound, "the skill isn't in the workspace")
-            })?;
-            (workspace, inside.join(rel))
-        }
-        None => (dunce::canonicalize(dir)?, rel.to_path_buf()),
+fn open_skill(dir: &Path, workspace: Option<&Path>) -> io::Result<Dir> {
+    let Some(workspace) = workspace else {
+        return nofollow::open_root(&dunce::canonicalize(dir)?);
     };
-    let root = nofollow::open_root(&root)?;
-    let bytes = nofollow::read(&root, &path, MAX_FILE_BYTES)?;
+    let workspace = dunce::canonicalize(workspace)?;
+    let inside = dir
+        .strip_prefix(&workspace)
+        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "the skill isn't in the workspace"))?;
+    nofollow::open_dir(&nofollow::open_root(&workspace)?, inside)
+}
+
+/// The text of `rel` in the opened skill folder `dir`; no symlink on the way is followed.
+fn read_in_skill(dir: &Dir, rel: &Path) -> io::Result<String> {
+    let bytes = nofollow::read(dir, rel, MAX_FILE_BYTES)?;
     String::from_utf8(bytes).map_err(|_| io::Error::other("not valid UTF-8 text"))
 }
 
-/// The skill's files other than SKILL.md, relative to its folder (two levels deep, at most 50).
-/// Ignores symlinks so an untrusted skill cannot list external directories.
-fn files(dir: &Path) -> Vec<String> {
-    let Ok(canon_dir) = dunce::canonicalize(dir) else {
-        return Vec::new();
-    };
+/// The skill's files other than SKILL.md, relative to its folder (two levels deep, at most 50). Symlinks are left
+/// out, and folders are opened below `dir` without following one swapped in meanwhile, so nothing outside the
+/// skill is listed.
+fn files(dir: &Dir) -> Vec<String> {
     let mut out = Vec::new();
-    let mut stack = vec![(canon_dir.clone(), 0)];
+    let mut stack = vec![(PathBuf::new(), 0)];
     while let Some((at, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&at) else {
+        let Ok(entries) = nofollow::open_dir(dir, &at).and_then(|d| d.entries()) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
             }
+            let rel = at.join(entry.file_name());
             if ft.is_dir() && depth < 2 {
-                stack.push((path, depth + 1));
-            } else if ft.is_file()
-                && !(depth == 0 && name == SKILL_FILE)
-                && let Ok(rel) = path.strip_prefix(&canon_dir)
-            {
+                stack.push((rel, depth + 1));
+            } else if ft.is_file() && !(depth == 0 && name == SKILL_FILE) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
@@ -292,60 +286,70 @@ pub fn load_skills(workspace: &Path, user_dir: Option<&Path>) -> Skills {
     found
 }
 
+/// A folder with skills in it, and the names of the folders and symlinks there.
+type SkillFolders = (PathBuf, Vec<(std::ffi::OsString, bool)>);
+
+/// The user's skill folders. They may be symlinks, and are listed as folders.
+fn user_folders(dir: &Path) -> io::Result<SkillFolders> {
+    let dir = dunce::canonicalize(dir)?;
+    let names = std::fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.file_name(), false))
+        .collect();
+    Ok((dir, names))
+}
+
+/// The project's skill folders, listed without following a symlink on the way to them; `true` marks a symlink.
+fn project_folders(workspace: &Path) -> io::Result<SkillFolders> {
+    let workspace = dunce::canonicalize(workspace)?;
+    let root = nofollow::open_root(&workspace)?;
+    let names = nofollow::open_dir(&root, Path::new(PROJECT_SKILLS_DIR))?
+        .entries()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            (ft.is_dir() || ft.is_symlink()).then(|| (e.file_name(), ft.is_symlink()))
+        })
+        .collect();
+    Ok((workspace.join(PROJECT_SKILLS_DIR), names))
+}
+
 /// The skills in `dir`: the project's when `workspace` is given, else the user's.
 fn read_dir(dir: &Path, workspace: Option<&Path>, found: &mut Skills) {
-    let project = workspace.is_some();
-    let Ok(canon_dir) = dunce::canonicalize(dir) else {
-        return;
+    let listed = match workspace {
+        Some(workspace) => project_folders(workspace),
+        None => user_folders(dir),
     };
-    let Ok(entries) = std::fs::read_dir(&canon_dir) else {
-        return;
+    let (dir, mut names) = match listed {
+        Ok(listed) => listed,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                found.problems.push(format!("{}: {e}", dir.display()));
+            }
+            return;
+        }
     };
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if project && ft.is_symlink() {
+    names.sort();
+    for (name, symlink) in names {
+        let skill_dir = dir.join(name);
+        if symlink {
             found.problems.push(format!(
                 "{}: symlinks are not allowed in project skills",
-                entry.path().display()
+                skill_dir.display()
             ));
             continue;
         }
-        let path = entry.path();
-        if path.is_dir() {
-            dirs.push(path);
-        }
-    }
-    dirs.sort();
-    for skill_dir in dirs {
         let file = skill_dir.join(SKILL_FILE);
-        if project {
-            if file
-                .symlink_metadata()
-                .ok()
-                .is_some_and(|m| m.file_type().is_symlink())
-            {
-                found.problems.push(format!(
-                    "{}: symlinks are not allowed in project skills",
-                    file.display()
-                ));
-                continue;
-            }
-            let Ok(real_dir) = dunce::canonicalize(&skill_dir) else {
-                continue;
-            };
-            if !real_dir.starts_with(&canon_dir) {
-                continue;
-            }
-        }
-        if !file.is_file() {
-            continue;
-        }
-        let text =
-            read_in_skill(&skill_dir, workspace, Path::new(SKILL_FILE)).map_err(|e| e.to_string());
-        match text.and_then(|text| read_skill(&skill_dir, &text, project)) {
+        let text = match open_skill(&skill_dir, workspace)
+            .and_then(|d| read_in_skill(&d, Path::new(SKILL_FILE)))
+        {
+            Ok(text) => Ok(text),
+            // A folder without a SKILL.md isn't a skill.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e.to_string()),
+        };
+        match text.and_then(|text| read_skill(&skill_dir, &text, workspace.is_some())) {
             Ok(skill) => {
                 if found.get(&skill.name).is_some() {
                     found.problems.push(format!(
@@ -530,6 +534,74 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         swapper.join().expect("swapper");
         assert!(plain > 0, "the plain file was never read");
+    }
+
+    /// The same with a folder of the skill: its listing must never show what is in the folder outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_symlink_is_never_listed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        let dir = root.join(PROJECT_SKILLS_DIR).join("ok");
+        fs::create_dir_all(dir.join("sub")).expect("mkdir");
+        fs::write(dir.join("SKILL.md"), "---\ndescription: ok\n---\nhi\n").expect("write");
+        fs::write(dir.join("sub/plain.md"), "plain").expect("write");
+        // Folders to go through between listing `sub` and opening it, which is when the swap matters.
+        for i in 0..200 {
+            fs::create_dir(dir.join(format!("empty{i}"))).expect("mkdir");
+        }
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir");
+        fs::write(outside.join("id_rsa"), "secret").expect("write");
+        let skills = load_skills(&root, None);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, dir) = (stop.clone(), dir.clone());
+            std::thread::spawn(move || {
+                let (sub, aside, link) = (dir.join("sub"), dir.join(".aside"), dir.join(".link"));
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::os::unix::fs::symlink(&outside, &link);
+                    let _ = fs::rename(&sub, &aside);
+                    let _ = fs::rename(&link, &sub);
+                    let _ = fs::remove_file(&sub);
+                    let _ = fs::rename(&aside, &sub);
+                }
+            })
+        };
+        let input = json!({"name": "ok"});
+        let (mut plain, mut leaked) = (0, false);
+        for _ in 0..120 {
+            let text = skills.call(&input, &root, None).unwrap_or_default();
+            leaked |= text.contains("id_rsa");
+            plain += usize::from(text.contains("sub/plain.md"));
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().expect("swapper");
+        assert!(!leaked, "listed a folder outside the skill");
+        assert!(plain > 0, "the skill's own folder was never listed");
+    }
+
+    /// The skills folder itself, or `.agent-smith`, may be a link to skills elsewhere: nothing there is offered.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_skills_folder_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        let external = tmp.path().join("external");
+        fs::create_dir_all(external.join("ext")).expect("mkdir");
+        fs::write(external.join("ext/SKILL.md"), "---\ndescription: x\n---\n").expect("write");
+        fs::create_dir_all(root.join(".agent-smith")).expect("mkdir");
+        std::os::unix::fs::symlink(&external, root.join(PROJECT_SKILLS_DIR)).expect("symlink");
+        let skills = load_skills(&root, None);
+        assert_eq!(skills.skills, []);
+        assert_eq!(skills.problems.len(), 1, "{:?}", skills.problems);
+        assert!(
+            !skills.problems[0].contains("ext/"),
+            "{:?}",
+            skills.problems
+        );
     }
 
     #[cfg(unix)]

@@ -219,10 +219,10 @@ Rules that hold the shape together:
      environment, asked at their own API only; the list also takes an API key through a hidden `SecretInput`,
      checked by listing the provider's models and stored in the OS keyring; the choice is written with
      `toml_edit`, validated, and put back if it doesn't load; `smith acp` starts on `models::first_choice` instead,
-     since an editor can't show the picker); and `/model`, through a `Models`
-     trait the CLI implements: `Session::switch_model` swaps provider and settings and keeps the conversation.
+     since an editor can't show the picker); and `/model`, through the
+     `SessionHost` trait the CLI implements (`models`, `switch_model`): `Session::switch_model` swaps provider and settings and keeps the conversation.
   3. *(done)* Modes. Shift+Tab and `/mode` switch between ask, auto-edit, auto and plan (read-only via
-     `/mode`): `Host::set_mode` rebuilds the policy (`Policy::with_approval`) and the system prompt
+     `/mode`): `SessionHost::set_mode` rebuilds the policy (`Policy::with_approval`) and the system prompt
      (`Session::set_approval`). Plan mode runs read-only with `prompts/plan.md` appended; a finished answer
      there opens a picker to carry the plan out, which switches mode and sends the go-ahead.
   4. *(done)* Diffs. `Tool::preview` works out an edit's unified diff before it runs (`smith_tools::unified_diff`,
@@ -231,7 +231,7 @@ Rules that hold the shape together:
      `/diff`, which runs git with external diff drivers, textconv and fsmonitor off (it runs unsandboxed).
   5. *(done)* Saved conversations. `smith_core::SessionStore` writes one JSON file per conversation
      (`<state>/sessions/<workspace key>/<id>.json`, rewritten atomically after each prompt, 0600, newest
-     `sessions.keep` kept). `Host::{save_session, saved_sessions, resume_session, new_session}`; resuming
+     `sessions.keep` kept). `SessionHost::{save_session, saved_sessions, resume_session, new_session}`; resuming
      calls `Session::restore` and rebuilds the transcript from the messages. `/resume`, `/new`, `--continue`,
      `--resume <id>`. ACP sessions use the same store, ids and all: `session/list`, `session/load` (replays the
      messages as updates), `session/resume`, `session/close`, `session/delete`.
@@ -254,9 +254,9 @@ Rules that hold the shape together:
      Answers render as Markdown (`smith-tui/src/markdown.rs`, on `pulldown-cmark`), wrapped by the TUI itself
      so scrolling still counts lines.
      A side panel (`smith-tui/src/panel.rs`; F2): `AgentEvent::Usage` carries each request's `Speed`;
-     `Host::server` asks the current model's loopback server (LM Studio's `/api/v1/models`, Ollama's
+     `SessionHost::server` asks the current model's loopback server (LM Studio's `/api/v1/models`, Ollama's
      `/api/ps`, llama.cpp's `/props`); `sysinfo` plus `ioreg`/`nvidia-smi`/sysfs read the machine. Its Chats section lists the chats and
-     `Host::saved_sessions` minus those open (`Host::conversation`); clicks map to rows via `panel::target_at`.
+     `SessionHost::saved_sessions` minus those open (`SessionHost::conversation`); clicks map to rows via `panel::target_at`.
   8. *(done)* Rewind. `Session` keeps a `PromptMark` per prompt (where it starts in the conversation, as
      typed, and its checkpoints; saved with the conversation). `Session::rewind` truncates the conversation
      and/or undoes those checkpoints newest first, under the edit lock; marks a conversation-only rewind
@@ -290,7 +290,8 @@ Rules that hold the shape together:
       `Tool`: `Session::run_subagent` starts a session from the template (same provider, tools, policy,
       approver, hooks; no `subagent` tool; a note added to the system prompt), runs the task, and returns its
       final text. Usage and tool-call counts carry over both ways, its checkpoints join the parent's prompt
-      mark, the parent lets go of the edit lock first, and its tool calls are forwarded with `<call id>/` ids.
+      mark, the parent hands it the edit lock and takes it back at the end, and its tool calls are forwarded with
+      `<call id>/` ids.
   14. *(done)* Skills (`smith_core::skills`): `load_skills` reads `<user config>/skills/*/SKILL.md` and
       `.agent-smith/skills/*/SKILL.md` at the start of each prompt; with any, the session offers a `skill` tool
       whose description lists them. It's handled by the session (like `subagent`): it returns the instructions
@@ -308,7 +309,7 @@ Rules that hold the shape together:
   17. *(done)* Loaded context: `smith_core::ContextProbe`, implemented by the CLI for OpenAI-compatible servers
       on loopback (the side panel's `server_status`). Before each prompt the session asks what context the
       model is loaded with and uses it as the window (resizing the budget, keeping the bytes-per-token estimate),
-      with a notice comparing it with the configured `context_window`. `/reload [tokens]` (`Host::reload_model`) loads the model
+      with a notice comparing it with the configured `context_window`. `/reload [tokens]` (`SessionHost::reload_model`) loads the model
       again through LM Studio's `/api/v1/models/unload` and `/load` (unload first, so two copies never share
       memory) and sets the session's window to the loaded `context_length`.
   18. *(done)* Several projects. `Host::open_workspace` (`/open <path>`) and `Host::worktree_chat` with a

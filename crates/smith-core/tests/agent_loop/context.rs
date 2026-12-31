@@ -5,8 +5,8 @@ use smith_config::{ApprovalMode, Limits};
 use smith_core::{
     AgentEvent, CancellationToken, DenyApprovals, Price, Session, SessionConfig, StopReason,
 };
-use smith_providers::ContentBlock;
 use smith_providers::mock::{ScriptedProvider, Step};
+use smith_providers::{ContentBlock, FinishReason, StreamEvent};
 
 use crate::common::{Fx, fixture, result_text, run, session_with, windowed, write_lines};
 
@@ -791,6 +791,28 @@ async fn the_estimate_is_learned_from_what_was_sent() {
     assert!(s.context_view().is_some(), "trimmed");
     let used = s.context_breakdown().used;
     assert!((900..=1100).contains(&used), "{used} of 1000");
+}
+
+/// The same with a server that doesn't report how many tokens it was sent.
+#[tokio::test]
+async fn a_larger_loaded_context_counts_without_reported_usage() {
+    let fx = fixture(ApprovalMode::Ask);
+    let provider = Arc::new(ScriptedProvider::new(["1", "2", "3", "4", "5"].map(|t| {
+        Step::Events(vec![
+            StreamEvent::TextDelta(t.into()),
+            StreamEvent::Finish(FinishReason::EndTurn),
+        ])
+    })));
+    let answers = [6000, 6000, 6000, 6000, 64_000].map(Some);
+    let probe = Loaded(std::sync::Mutex::new(answers.into()));
+    let mut s = windowed(&fx, provider.clone()).with_context_probe(Arc::new(probe), None);
+    let long = "long request ".repeat(600);
+    for _ in 0..4 {
+        run(&mut s, &long).await;
+    }
+    assert!(s.context_view().is_some(), "trimmed to 6000");
+    run(&mut s, "last").await;
+    assert_eq!(provider.requests()[4].messages[0].text(), long);
 }
 
 /// A model loaded again with a larger context gets back what was trimmed for the smaller one.

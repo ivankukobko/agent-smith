@@ -13,10 +13,8 @@ impl App {
     /// Dispatches a submitted `/` line.
     pub(super) fn slash_command(&mut self, text: &str) -> Action {
         self.set_input(String::new());
-        let command = text.strip_prefix('/').unwrap_or(text).trim();
-        let (command, arg) = command
-            .split_once(' ')
-            .map_or((command, ""), |(c, a)| (c, a.trim()));
+        let (command, arg) = smith_core::split_command(text).unwrap_or((text, ""));
+        let arg = arg.trim();
         match command {
             "quit" | "exit" | "q" => Action::Quit,
             "help" | "?" => {

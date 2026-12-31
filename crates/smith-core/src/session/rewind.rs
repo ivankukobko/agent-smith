@@ -138,6 +138,7 @@ impl Session {
     /// view that doesn't fit the conversation is ignored.
     pub fn restore_view(&mut self, view: Option<crate::ContextView>) {
         self.view = view.filter(|v| v.project(&self.messages).is_some());
+        self.view_restored = self.view.is_some();
     }
 
     /// Takes back the prompt just sent (nothing was answered): its messages and its mark.

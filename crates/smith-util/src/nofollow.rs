@@ -31,9 +31,10 @@ pub fn open_file(root: &Dir, rel: &Path) -> io::Result<File> {
     }
     let mut options = OpenOptions::new();
     options.read(true);
-    // A file swapped for a FIFO after the check would block the open forever.
+    // A file swapped for a FIFO after the check would block the open forever; one swapped for a symlink is refused
+    // by the open itself, before the comparison below.
     #[cfg(unix)]
-    cap_std::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    cap_std::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOFOLLOW);
     let file = dir.open_with(name, &options)?;
     same_file(&seen, &file.metadata()?)?;
     Ok(file)

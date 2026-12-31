@@ -1018,8 +1018,11 @@ async fn run_prompt(job: PromptJob<'_>) -> Result<acp::PromptResponse, Error> {
     let builtin =
         smith_core::split_command(typed_text).filter(|(name, _)| BUILTIN_COMMANDS.contains(name));
     let expanded = match builtin {
-        Some(_) => None,
-        None => custom_commands(&session).await.expand(typed_text),
+        // Reading the command files is only worth it for a line that could name one.
+        None if smith_core::split_command(typed_text).is_some() => {
+            custom_commands(&session).await.expand(typed_text)
+        }
+        _ => None,
     };
     // A custom command's prompt runs as a prompt, even if it starts with "/goal" (as in the TUI and exec).
     let goal = match builtin {

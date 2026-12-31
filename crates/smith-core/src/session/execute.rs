@@ -169,9 +169,6 @@ impl Session {
                     cancel,
                 )
                 .await;
-            if cancel.is_cancelled() {
-                state.stop_after = Some(StopReason::Cancelled);
-            }
             Some(done)
         } else {
             None
@@ -203,14 +200,15 @@ impl Session {
                 let notes = self
                     .after_edit_hooks(&summary.paths, on_event, cancel)
                     .await;
-                // The edit is done and keeps its result, but nothing comes after it.
-                if cancel.is_cancelled() {
-                    state.stop_after = Some(StopReason::Cancelled);
-                }
                 Some((output + &notes, false))
             }
             other => other,
         };
+        // Cancelled in a hook, a subagent or the call itself: what is done keeps its result, but the model's next
+        // call isn't even announced.
+        if cancel.is_cancelled() {
+            state.stop_after = Some(StopReason::Cancelled);
+        }
         // Every result, also a subagent's or an after-edit hook's, goes through the redactor.
         let executed =
             executed.map(|(output, is_error)| (self.redactor.redact_owned(output), is_error));

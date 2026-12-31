@@ -167,7 +167,10 @@ impl smith_tools::Tool for Recorder {
 async fn a_cancelled_before_command_hook_blocks_the_command() {
     let fx = fixture(ApprovalMode::Ask);
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool("c1", "shell", json!({"command": "guarded"})),
+        Step::tools(&[
+            ("c1", "shell", json!({"command": "guarded"})),
+            ("c2", "shell", json!({"command": "next"})),
+        ]),
         Step::text("done"),
     ]));
     let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -185,10 +188,13 @@ async fn a_cancelled_before_command_hook_blocks_the_command() {
     );
     let cancel = tokio_util::sync::CancellationToken::new();
     let token = cancel.clone();
-    let mut on_event = move |event: AgentEvent| {
-        if matches!(&event, AgentEvent::ToolCall { title, .. } if title.starts_with("before_command hook"))
-        {
-            token.cancel();
+    let mut announced = Vec::new();
+    let mut on_event = |event: AgentEvent| {
+        if let AgentEvent::ToolCall { id, title, .. } = event {
+            if title.starts_with("before_command hook") {
+                token.cancel();
+            }
+            announced.push(id);
         }
     };
     let report = s.run("go", &mut on_event, &cancel).await.expect("run");
@@ -196,6 +202,10 @@ async fn a_cancelled_before_command_hook_blocks_the_command() {
     assert!(
         !ran.lock().expect("lock").iter().any(|c| c == "guarded"),
         "{report:?}"
+    );
+    assert!(
+        !announced.iter().any(|id| id == "c2"),
+        "the next call was announced: {announced:?}"
     );
 }
 
