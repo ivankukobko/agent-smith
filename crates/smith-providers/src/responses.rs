@@ -8,6 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use reqwest::header::{ACCEPT, HeaderValue};
 use serde_json::{Value, json};
 use smith_config::Secret;
+use smith_oauth::chatgpt::explain;
 
 use crate::http::{Decoder, Http};
 use crate::openai::{OpenAiFlavor, bearer_headers};
@@ -68,7 +69,12 @@ impl LlmProvider for ResponsesProvider {
 /// request that asks for it).
 fn reasons(model: &str) -> bool {
     let id = model.rsplit('/').next().unwrap_or(model);
-    id.starts_with("gpt-5")
+    // `gpt-35-turbo` is how Azure spells 3.5.
+    let generation = id
+        .strip_prefix("gpt-")
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse::<u32>().ok());
+    generation.is_some_and(|n| (5..35).contains(&n))
         || id.contains("codex")
         || (id.starts_with('o') && id[1..].starts_with(|c: char| c.is_ascii_digit()))
 }
@@ -138,8 +144,11 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
         "input": input,
         "stream": true,
         "store": false,
-        "max_output_tokens": req.max_output_tokens,
     });
+    // A plan sets its own limit, and refuses requests that name one.
+    if flavor != OpenAiFlavor::ChatGpt {
+        body["max_output_tokens"] = json!(req.max_output_tokens);
+    }
     if !req.system.is_empty() {
         body["instructions"] = json!(req.system);
     }
@@ -150,7 +159,7 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
             .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.input_schema}))
             .collect();
     }
-    if flavor == OpenAiFlavor::OpenAi && reasons(&req.model) {
+    if flavor != OpenAiFlavor::Compatible && reasons(&req.model) {
         // With nothing stored on the server, the reasoning has to come back to be sent again.
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
@@ -252,7 +261,14 @@ impl Decoder for ResponsesDecoder {
                     .get("message")
                     .and_then(Value::as_str)
                     .map_or_else(|| error.to_string(), str::to_owned);
-                out.push_back(Err(ProviderError::Api(message)));
+                let explained = error
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .and_then(|code| explain(code, error.get("param").and_then(Value::as_str)));
+                out.push_back(Err(match explained {
+                    Some(why) => ProviderError::Plan(why),
+                    None => ProviderError::Api(message),
+                }));
                 self.finished = true;
             }
             _ => {}
@@ -337,7 +353,9 @@ mod tests {
             ("o3", true),
             ("o4-mini", true),
             ("gpt-5.1-codex", true),
+            ("gpt-6.1-sol", true),
             ("gpt-4.1", false),
+            ("gpt-35-turbo", false),
             ("gpt-4o", false),
             ("omni-moderation-latest", false),
         ] {

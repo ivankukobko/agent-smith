@@ -98,7 +98,13 @@ kind = "anthropic"
 fn defaults_load_with_no_files() {
     let f = Fixture::new();
     let loaded = f.load();
-    assert_eq!(loaded.config, smith_config::Config::default());
+    let mut expected = smith_config::Config::default();
+    // Built in, but added after the layers are merged.
+    expected.providers.insert(
+        smith_config::CHATGPT_PROVIDER.to_owned(),
+        smith_config::ProviderConfig::chatgpt(),
+    );
+    assert_eq!(loaded.config, expected);
     assert!(loaded.project.is_none());
     assert_eq!(loaded.layers.len(), 1);
 }

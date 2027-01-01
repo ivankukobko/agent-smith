@@ -1,13 +1,15 @@
 //! Shared HTTP plumbing: POST with retries, then SSE bytes → provider events.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde_json::Value;
+use smith_oauth::chatgpt::{self, ChatGpt};
 
 use crate::sse::{SseEvent, SseParser};
 use crate::{EventStream, HttpOptions, ProviderError, StreamEvent};
@@ -19,6 +21,8 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 pub(crate) struct Http {
     client: reqwest::Client,
     options: HttpOptions,
+    /// The sign-in whose token goes with each request, in place of a fixed key in the headers.
+    sign_in: Option<Arc<ChatGpt>>,
 }
 
 impl Http {
@@ -29,7 +33,17 @@ impl Http {
             .user_agent(concat!("agent-smith/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| ProviderError::Config(format!("HTTP client: {}", error_chain(&e))))?;
-        Ok(Self { client, options })
+        Ok(Self {
+            client,
+            options,
+            sign_in: None,
+        })
+    }
+
+    /// The same, sending `sign_in`'s token with each request.
+    pub(crate) fn signed_in(mut self, sign_in: Arc<ChatGpt>) -> Self {
+        self.sign_in = Some(sign_in);
+        self
     }
 
     /// POSTs `body` and returns the provider's event stream, retrying transient failures before it starts.
@@ -63,7 +77,21 @@ impl Http {
         let mut headers = headers;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let mut attempt = 0;
+        // The token OpenAI refused, once: the next request goes with a renewed one.
+        let mut refused: Option<String> = None;
         loop {
+            let mut token = None;
+            if let Some(sign_in) = &self.sign_in {
+                let current = sign_in
+                    .access_token(refused.as_deref())
+                    .await
+                    .map_err(sign_in_error)?;
+                let mut value = HeaderValue::from_str(&format!("Bearer {current}"))
+                    .map_err(|_| ProviderError::Plan("the saved sign-in is damaged".into()))?;
+                value.set_sensitive(true);
+                headers.insert(AUTHORIZATION, value);
+                token = Some(current);
+            }
             let send = self
                 .client
                 .post(url)
@@ -80,10 +108,36 @@ impl Http {
             };
             let retry_in = match sent {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) if resp.status() == 401 && token.is_some() && refused.is_none() => {
+                    refused = token;
+                    continue;
+                }
+                // On a plan, what the error says decides whether to ask again, not its status alone.
+                Ok(resp) if self.sign_in.is_some() => {
+                    let status = resp.status().as_u16();
+                    let wait = retry_after(resp.headers()).unwrap_or_else(|| backoff(attempt));
+                    let body = error_body(resp, self.options.idle_timeout).await;
+                    let json: Value = serde_json::from_str(&body).unwrap_or_default();
+                    let code = chatgpt::error_code(&json).unwrap_or_default();
+                    if !retryable(status)
+                        || chatgpt::is_final(&code)
+                        || attempt >= self.options.max_retries
+                    {
+                        let param = json["error"]["param"].as_str();
+                        return Err(match chatgpt::explain(&code, param) {
+                            Some(why) => ProviderError::Plan(why),
+                            None => ProviderError::Http {
+                                url: url.to_owned(),
+                                status,
+                                body,
+                            },
+                        });
+                    }
+                    wait
+                }
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let retryable = matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529);
-                    if !retryable || attempt >= self.options.max_retries {
+                    if !retryable(status) || attempt >= self.options.max_retries {
                         let body = error_body(resp, self.options.idle_timeout).await;
                         return Err(ProviderError::Http {
                             url: url.to_owned(),
@@ -116,6 +170,17 @@ fn error_chain(e: &dyn std::error::Error) -> String {
         source = s.source();
     }
     msg
+}
+
+fn sign_in_error(e: chatgpt::Error) -> ProviderError {
+    match e {
+        chatgpt::Error::Network(_) => ProviderError::Network(e.to_string()),
+        e => ProviderError::Plan(e.to_string()),
+    }
+}
+
+fn retryable(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
 fn backoff(attempt: u32) -> Duration {

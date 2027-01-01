@@ -74,6 +74,7 @@ impl NewProvider {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(LMSTUDIO_URL.to_owned()),
                 api_key: None,
+                auth: None,
                 api: None,
                 models: BTreeMap::new(),
             },
@@ -84,6 +85,7 @@ impl NewProvider {
                     KeyFrom::Env(var) => SecretRef::Env(var.to_owned()),
                     KeyFrom::Keyring => SecretRef::Keyring(hosted.name().to_owned()),
                 }),
+                auth: None,
                 api: None,
                 models: BTreeMap::new(),
             },
@@ -136,9 +138,16 @@ fn hosted_keys_from_env() -> BTreeMap<String, String> {
         .collect()
 }
 
+/// How long the list waits for the ChatGPT plan's models.
+const PLAN_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// Everything smith could use now, configured models first.
 pub(crate) async fn find(config: &Config) -> Vec<Found> {
-    find_at(config, &hosted_keys_from_env(), Some(LMSTUDIO_URL), None).await
+    let chatgpt = crate::signin::client_for_requests()
+        .ok()
+        .filter(|c| matches!(c.account(), Ok(Some(_))));
+    let keys = hosted_keys_from_env();
+    find_at(config, &keys, Some(LMSTUDIO_URL), None, chatgpt.as_deref()).await
 }
 
 /// [`find`] with the hosted providers' keys `keys` (by environment variable), looking for an unconfigured LM
@@ -148,6 +157,7 @@ async fn find_at(
     keys: &BTreeMap<String, String>,
     lmstudio: Option<&str>,
     hosted_origin: Option<&str>,
+    chatgpt: Option<&smith_oauth::chatgpt::ChatGpt>,
 ) -> Vec<Found> {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
@@ -172,6 +182,7 @@ async fn find_at(
     let mut lmstudio_configured = false;
     // Hosted providers to ask for their models: (provider name, which, key, provider to add).
     let mut hosted_asks: Vec<(String, Hosted, String, Option<NewProvider>)> = Vec::new();
+    let mut plans: Vec<&String> = Vec::new();
     for (name, provider) in &config.providers {
         for (model, info) in &provider.models {
             add(Found {
@@ -181,6 +192,10 @@ async fn find_at(
                 new_provider: None,
                 loaded: false,
             });
+        }
+        if provider.uses_chatgpt() {
+            plans.push(name);
+            continue;
         }
         match provider.kind {
             ProviderKind::OpenaiCompatible => {
@@ -276,6 +291,26 @@ async fn find_at(
             hosted_asks.push((hosted.name().to_owned(), hosted, key.clone(), new));
         }
     }
+    // The models of the ChatGPT plan, when the user is signed in with one.
+    if let Some(client) = chatgpt.filter(|_| !plans.is_empty()) {
+        // Renewing the sign-in goes on by itself when this gives up.
+        let asked = tokio::time::timeout(PLAN_TIMEOUT, client.models()).await;
+        for (model, label) in asked.ok().and_then(Result::ok).unwrap_or_default() {
+            for name in &plans {
+                let detail = match label.as_str() {
+                    "" => "ChatGPT plan".to_owned(),
+                    label => format!("ChatGPT plan · {label}"),
+                };
+                add(Found {
+                    id: format!("{name}/{model}"),
+                    detail,
+                    context_window: None,
+                    new_provider: None,
+                    loaded: false,
+                });
+            }
+        }
+    }
     let lists = futures_util::future::join_all(hosted_asks.into_iter().map(
         |(name, hosted, key, new)| async move {
             let listed = match hosted_origin {
@@ -319,6 +354,40 @@ mod tests {
             new_provider: new,
             loaded: false,
         }
+    }
+
+    #[tokio::test]
+    async fn the_models_of_a_chatgpt_plan_are_listed() {
+        use smith_testkit::{FakeServer, Reply};
+        let models =
+            r#"{"models": [{"slug": "gpt-6.1-sol", "display_name": "Sol", "visibility": "list"}]}"#;
+        let server = FakeServer::start(vec![Reply::status(200, models)])
+            .await
+            .expect("server");
+        let tmp = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir(tmp.path().join("auth")).expect("mkdir");
+        std::fs::write(
+            tmp.path().join("auth/chatgpt.json"),
+            r#"{"client_id": "c", "tokens": {"issuer": "i", "subject": "s", "id_token": "t", "access_token": "a",
+                "refresh_token": "r", "scope": "x", "saved_at": 0, "expires_at": 32503680000}}"#,
+        )
+        .expect("write");
+        let client = smith_oauth::chatgpt::ChatGpt::new(
+            tmp.path(),
+            smith_oauth::chatgpt::Endpoints::fake(&server.url),
+        )
+        .expect("client");
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("chatgpt".into(), ProviderConfig::chatgpt());
+        config.providers.remove("ollama");
+        let found = find_at(&config, &BTreeMap::new(), None, None, Some(&client)).await;
+        let found: Vec<(&str, &str)> = found
+            .iter()
+            .map(|f| (f.id.as_str(), f.detail.as_str()))
+            .collect();
+        assert_eq!(found, [("chatgpt/gpt-6.1-sol", "ChatGPT plan · Sol")]);
     }
 
     #[test]
@@ -421,12 +490,13 @@ mod tests {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(format!("{}/v1", lm.url)),
                 api_key: None,
+                auth: None,
                 api: None,
                 models: BTreeMap::from([("gemma".to_owned(), smith_config::ModelInfo::default())]),
             },
         );
         let env = BTreeMap::from([("ANTHROPIC_API_KEY".to_owned(), "x".to_owned())]);
-        let found = find_at(&config, &env, None, None).await;
+        let found = find_at(&config, &env, None, None, None).await;
         let ids: Vec<&str> = found.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids[..2], ["lm/gemma", "lm/qwen"], "{found:#?}");
         assert_eq!(found[0].detail, "loaded · 16K context");
@@ -473,11 +543,12 @@ mod tests {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(format!("http://127.0.0.1:{port}/v1")),
                 api_key: None,
+                auth: None,
                 api: None,
                 models: BTreeMap::from([("gemma".to_owned(), smith_config::ModelInfo::default())]),
             },
         );
-        let found = find_at(&config, &BTreeMap::new(), None, None).await;
+        let found = find_at(&config, &BTreeMap::new(), None, None, None).await;
         let row = found
             .iter()
             .find(|f| f.id == "lm/gemma")
@@ -500,7 +571,7 @@ mod tests {
             ("OPENAI_API_KEY".to_owned(), "sk-o".to_owned()),
             ("ANTHROPIC_API_KEY".to_owned(), "sk-a".to_owned()),
         ]);
-        let found = find_at(&config, &keys, None, Some(&api.url)).await;
+        let found = find_at(&config, &keys, None, Some(&api.url), None).await;
         let openai = found
             .iter()
             .find(|f| f.id == "openai/gpt-9")
@@ -561,6 +632,7 @@ mod tests {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(format!("{url}/v1")),
                 api_key: None,
+                auth: None,
                 api: None,
                 models: BTreeMap::new(),
             },

@@ -575,8 +575,16 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, todos: bool, palette: P
         .effort
         .map(|e| format!(" · effort {}", e.as_str()))
         .unwrap_or_default();
+    let plan = if s.on_plan() {
+        " · Using ChatGPT plan"
+    } else {
+        ""
+    };
     let mut left_spans: Vec<Span<'static>> = vec![
-        Span::styled(printable(&format!(" smith · {}{effort} · ", s.model)), dim),
+        Span::styled(
+            printable(&format!(" smith · {}{effort}{plan} · ", s.model)),
+            dim,
+        ),
         Span::styled(format!("{} mode", s.mode), palette.mode_style(s.mode)),
     ];
     if s.level != smith_config::TrustLevel::Standard {

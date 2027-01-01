@@ -11,10 +11,10 @@ things are the way they are.
 - `smith-core`: agent loop, sessions, limits, prompts. `smith-tools`: built-in tools (files via `cap-std`,
   `shell`, `web_fetch`), redaction, audit log, checkpoints. `smith-policy`: allow/ask/deny for every tool call,
   the shell command-line parser. `smith-sandbox`: Landlock + seccomp (Linux), Seatbelt (macOS), container mode.
-- `smith-config`: layered TOML config, trust store, secrets. `smith-providers`: model APIs. `smith-mcp`: MCP
-  client. `smith-acp`: editor protocol. `smith-tui`: terminal UI. `smith-cli`: the `smith` binary and its
-  subcommands. `smith-testkit`: fake model server for tests. `smith-util`: shared helpers (hashing, reading files
-  without following links, private atomic writes).
+- `smith-config`: layered TOML config, trust store, secrets. `smith-providers`: model APIs. `smith-oauth`:
+  browser sign-in, the ChatGPT plan's tokens. `smith-mcp`: MCP client. `smith-acp`: editor protocol.
+  `smith-tui`: terminal UI. `smith-cli`: the `smith` binary and its subcommands. `smith-testkit`: fake model server
+  for tests. `smith-util`: shared helpers (hashing, reading files without following links, private atomic writes).
 
 ## Rules that keep it safe
 

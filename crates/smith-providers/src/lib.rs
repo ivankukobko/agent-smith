@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures_util::stream::BoxStream;
 use smith_config::{ProviderConfig, ProviderKind, Secret, SecretError, SecretRef, WireApi};
+use smith_oauth::chatgpt::ChatGpt;
 
 mod anthropic;
 mod http;
@@ -47,6 +48,9 @@ pub enum ProviderError {
     Protocol(String),
     #[error("provider reported an error: {0}")]
     Api(String),
+    /// A problem with the user's ChatGPT sign-in or plan, in words for the user.
+    #[error("{0}")]
+    Plan(String),
     #[error("{0}")]
     Config(String),
 }
@@ -91,6 +95,23 @@ pub fn default_base_url(kind: ProviderKind) -> Option<&'static str> {
     }
 }
 
+/// OpenAI on the ChatGPT plan that `sign_in` is for. Requests go to OpenAI's own API, whatever the config says.
+pub fn chatgpt_provider(
+    name: &str,
+    sign_in: Arc<ChatGpt>,
+    options: HttpOptions,
+) -> Result<Arc<dyn LlmProvider>, ProviderError> {
+    let base = sign_in.api().to_owned();
+    let http = http::Http::new(options)?.signed_in(sign_in);
+    Ok(Arc::new(ResponsesProvider::new(
+        name,
+        base,
+        None,
+        OpenAiFlavor::ChatGpt,
+        http,
+    )))
+}
+
 /// Builds a provider from config. `resolve` turns secret references into values (injected for tests).
 pub fn build_provider(
     name: &str,
@@ -117,6 +138,11 @@ pub fn build_provider(
             .map(|u| u.trim_end_matches('/').to_owned())
             .ok_or_else(|| ProviderError::Config(format!("providers.{name} needs base_url")))
     };
+    if config.uses_chatgpt() {
+        return Err(ProviderError::Config(format!(
+            "providers.{name} uses a ChatGPT sign-in, which isn't available here"
+        )));
+    }
     let http = http::Http::new(options)?;
     Ok(match config.kind {
         ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(

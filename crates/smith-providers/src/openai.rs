@@ -18,6 +18,8 @@ use crate::{
 pub enum OpenAiFlavor {
     OpenAi,
     Compatible,
+    /// OpenAI's own API on a ChatGPT plan, which takes fewer settings. Responses only.
+    ChatGpt,
 }
 
 #[derive(Debug)]
@@ -174,7 +176,7 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
         }
     }
     let limit_key = match flavor {
-        OpenAiFlavor::OpenAi => "max_completion_tokens",
+        OpenAiFlavor::OpenAi | OpenAiFlavor::ChatGpt => "max_completion_tokens",
         OpenAiFlavor::Compatible => "max_tokens",
     };
     let mut body = json!({

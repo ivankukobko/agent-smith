@@ -829,3 +829,133 @@ async fn a_level_lets_unreadable_lines_run_in_the_sandbox() {
         }
     }
 }
+
+const PLAN_ANSWER: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"delta\":\"The answer is 42.\"}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+);
+
+/// Runs smith with the stand-in for OpenAI at `openai`.
+async fn smith_on_plan(fx: &Fx, openai: &str, ci: Option<&str>, args: &[&str]) -> Output {
+    let (work, user, openai) = (fx.work.clone(), fx.user.clone(), openai.to_owned());
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let ci = ci.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_smith"));
+        command
+            .args(&args)
+            .current_dir(work)
+            .env("AGENT_SMITH_STATE_DIR", user.join("state"))
+            .env("AGENT_SMITH_CONFIG_DIR", user)
+            .env("SMITH_TEST_CHATGPT_URL", openai)
+            .env("OPENAI_API_KEY", "sk-must-not-be-used")
+            .env_remove("AGENT_SMITH_MODEL")
+            .env_remove("AGENT_SMITH_APPROVAL")
+            .env_remove("CI");
+        if let Some(ci) = ci {
+            command.env("CI", ci);
+        }
+        command.output().expect("run smith")
+    })
+    .await
+    .expect("join")
+}
+
+/// What `smith login chatgpt` leaves behind.
+fn sign_in(fx: &Fx) -> PathBuf {
+    let auth = fx.user.join("state/auth");
+    fs::create_dir_all(&auth).expect("mkdir");
+    let file = auth.join("chatgpt.json");
+    let record = serde_json::json!({
+        "ext_agent_host_id": "urn:uuid:1", "client_id": "oaiapp_1",
+        "tokens": {
+            "issuer": "i", "subject": "s", "id_token": "id", "access_token": "access-0",
+            "refresh_token": "refresh-0", "scope": "x", "saved_at": 0, "expires_at": 32503680000u64,
+        },
+    });
+    fs::write(&file, record.to_string()).expect("write");
+    file
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_runs_on_a_chatgpt_plan_but_not_in_ci() {
+    let limit = r#"{"error": {"code": "subscription_sharing_usage_limit_exceeded"}}"#;
+    let server = FakeServer::start_model_api(vec![
+        Reply::sse(PLAN_ANSWER),
+        Reply::status(429, limit),
+        Reply::status(200, ""),
+    ])
+    .await
+    .expect("server");
+    let fx = fixture(&server.url, "");
+    let args = ["--model", "chatgpt/gpt-6.1-sol", "exec", "the answer?"];
+    let ask = |ci| smith_on_plan(&fx, &server.url, ci, &args);
+    let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let out = ask(None).await;
+    assert!(
+        stderr(&out).contains("aren't signed in"),
+        "{}",
+        stderr(&out)
+    );
+    let file = sign_in(&fx);
+    let out = ask(Some("true")).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("not for CI"), "{}", stderr(&out));
+    assert!(server.requests().is_empty(), "nothing was sent");
+
+    let out = ask(None).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("The answer is 42."));
+    assert!(stderr(&out).contains("using your ChatGPT plan"));
+    assert!(!stderr(&out).contains('$'), "no cost: {}", stderr(&out));
+
+    // At the limit it stops, rather than going on with the API key it could find.
+    let out = ask(None).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("usage limit"), "{}", stderr(&out));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.path, "/v1/responses");
+        assert_eq!(request.header("authorization"), Some("Bearer access-0"));
+    }
+
+    let out = smith_on_plan(&fx, &server.url, None, &["logout"]).await;
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Signed out of ChatGPT."));
+    assert!(server.requests()[2].body.contains("token=refresh-0"));
+    assert!(
+        !fs::read_to_string(file)
+            .expect("file")
+            .contains("refresh-0")
+    );
+
+    let out = smith_on_plan(&fx, &server.url, None, &["login"]).await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("needs a terminal"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_says_whether_the_plan_can_be_used() {
+    let models = r#"{"models": [{"slug": "gpt-6.1-sol", "visibility": "list"}]}"#;
+    let server = FakeServer::start_with(move |_| Reply::status(200, models))
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    let doctor = async |args: &[&str]| {
+        let out = smith_on_plan(&fx, &server.url, None, args).await;
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = doctor(&["doctor", "--offline"]).await;
+    assert!(out.contains("chatgpt: not signed in"), "{out}");
+    sign_in(&fx);
+    let out = doctor(&["doctor"]).await;
+    assert!(
+        out.contains("signed in with ChatGPT, 1 model(s) on your plan"),
+        "{out}"
+    );
+}

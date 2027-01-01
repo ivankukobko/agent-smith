@@ -123,7 +123,8 @@ On **Linux** (Landlock + seccomp; kernel 5.13+, also inside Docker) and **macOS*
 runs in a sandbox. A command:
 
 - can write only in the workspace, temp directories and build caches;
-- can't read `~/.ssh`, `~/.aws` and the other `read_deny` paths;
+- can't read `~/.ssh`, `~/.aws` and the other `read_deny` paths, nor the sign-ins smith keeps (ChatGPT, MCP
+  servers), whatever `read_deny` says;
 - has no network;
 - can't see the agent's environment;
 - can't write to your terminal (`/dev/tty`);

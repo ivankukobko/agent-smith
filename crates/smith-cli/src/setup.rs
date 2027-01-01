@@ -30,7 +30,7 @@ pub(crate) struct Built {
 
 /// What to say when there is no model to start with.
 pub(crate) const NO_MODEL: &str = "no model is set up yet: run `smith` in a terminal to pick one (a local model, or \
-     a hosted one with an API key), or pass --model <provider>/<model>";
+     a hosted one with an API key or your ChatGPT plan), or pass --model <provider>/<model>";
 
 /// The config for `opts.cwd`. One of smith's worktrees has the level of its main checkout: it is the same project,
 /// in a folder smith made.
@@ -41,7 +41,13 @@ pub(crate) fn load_config(
     if opts.entry_from.is_none() {
         opts.entry_from = crate::trust::main_checkout(&opts.cwd);
     }
-    smith_config::load(&opts)
+    let mut loaded = smith_config::load(&opts)?;
+    // Commands may read most of the disk. Whatever the config says, not the tokens smith keeps.
+    if let Some(state) = state_dir() {
+        let deny = &mut loaded.config.policy.paths.read_deny;
+        deny.extend(crate::signin::secret_paths(&state));
+    }
+    Ok(loaded)
 }
 
 /// Loads config for `opts.cwd` and builds a session in its workspace root.
@@ -590,12 +596,17 @@ pub(crate) fn model_setup(
         idle_timeout: Duration::from_secs(config.limits.max_duration_secs.min(600)),
         ..HttpOptions::default()
     };
-    let provider = build_provider(
-        provider_name,
-        provider_cfg,
-        http,
-        smith_config::SecretRef::resolve,
-    )?;
+    let provider = if provider_cfg.uses_chatgpt() {
+        let sign_in = crate::signin::client_for_requests()?;
+        smith_providers::chatgpt_provider(provider_name, sign_in, http)?
+    } else {
+        build_provider(
+            provider_name,
+            provider_cfg,
+            http,
+            smith_config::SecretRef::resolve,
+        )?
+    };
     let model_info = provider_cfg.models.get(model);
     // The fallback tool protocol: always for `supports_tools = false`; for local and other OpenAI-compatible
     // servers, once the server rejects tools for this model.
@@ -618,7 +629,8 @@ pub(crate) fn model_setup(
         .as_deref()
         .and_then(|id| config.providers.get(id.split_once('/')?.0))
         .unwrap_or(provider_cfg);
-    let price = price(model_info, known);
+    // A plan isn't billed by the token, so there is no cost to count or limit.
+    let price = price(model_info, known).filter(|_| !provider_cfg.uses_chatgpt());
     let context_window = model_info
         .and_then(|m| m.context_window)
         .or(discovered_context)

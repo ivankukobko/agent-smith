@@ -15,19 +15,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use smith_oauth::{Callback, CallbackError, Pkce, random_token};
 
 use crate::client::McpError;
 use crate::http::{
@@ -162,7 +159,12 @@ impl AuthStore {
             }
         }
         let bytes = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
-        smith_util::private::write_atomic(&self.path, &bytes)
+        // Written in the folder commands can't read, so that none of them gets to see the unfinished file.
+        let dir = self.path.with_file_name(smith_oauth::chatgpt::AUTH_DIR);
+        fs::create_dir_all(&dir)?;
+        let new = dir.join("mcp-auth.json");
+        smith_util::private::write_atomic(&new, &bytes)?;
+        fs::rename(&new, &self.path)
     }
 }
 
@@ -200,13 +202,10 @@ pub fn login(
         })
         .map_err(|_| McpError::Timeout(OAUTH_HTTP_TIMEOUT))??;
 
-    let listener = TcpListener::bind("127.0.0.1:0")
+    let callback = runtime()
+        .block_on(Callback::bind("/callback"))
         .map_err(|e| McpError::Http(format!("cannot listen for the sign-in redirect: {e}")))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| McpError::Http(e.to_string()))?
-        .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let redirect_uri = callback.redirect_uri().to_owned();
 
     let (client_id, client_secret) = match &target.client_id {
         Some(id) => (id.clone(), None),
@@ -230,9 +229,12 @@ pub fn login(
         }
     };
 
-    let verifier = random_token(32)?;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let state = random_token(16)?;
+    let random = |e: io::Error| McpError::Http(e.to_string());
+    let Pkce {
+        verifier,
+        challenge,
+    } = Pkce::new().map_err(random)?;
+    let state = random_token(16).map_err(random)?;
     let scopes = if target.scopes.is_empty() {
         server.scopes.join(" ")
     } else {
@@ -264,7 +266,14 @@ pub fn login(
         }
     }
     open(authorize.as_str());
-    let code = wait_for_code(&listener, &state, Instant::now() + wait)?;
+    let code = runtime()
+        .block_on(callback.wait(&state, wait))
+        .map_err(|e| match e {
+            CallbackError::Refused { .. } => McpError::Unauthorized(e.to_string()),
+            e => McpError::Http(e.to_string()),
+        })?
+        .remove("code")
+        .unwrap_or_default();
 
     let mut form = vec![
         ("grant_type", "authorization_code".to_owned()),
@@ -674,121 +683,6 @@ async fn token_request(
     })
 }
 
-/// Waits for the browser to come back with `?code=…&state=…`.
-fn wait_for_code(
-    listener: &TcpListener,
-    state: &str,
-    deadline: Instant,
-) -> Result<String, McpError> {
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| McpError::Http(e.to_string()))?;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(McpError::Http(
-                "no sign-in arrived in time; run the login again".into(),
-            ));
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if let Some(result) = handle_callback(stream, state) {
-                    return result;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(McpError::Http(format!("sign-in redirect: {e}"))),
-        }
-    }
-}
-
-/// One request to the callback listener: `None` if it wasn't the sign-in (a favicon, a wrong state).
-fn handle_callback(mut stream: TcpStream, state: &str) -> Option<Result<String, McpError>> {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let read_deadline = Instant::now() + Duration::from_secs(5);
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n")
-        && buf.len() < 16 * 1024
-        && Instant::now() < read_deadline
-    {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let head = String::from_utf8_lossy(&buf);
-    let mut req_line = head.split_whitespace();
-    let method = req_line.next().unwrap_or("");
-    let target = req_line.next().unwrap_or("/");
-    let reply = |stream: &mut TcpStream, status: &str, text: &str| {
-        let body = format!(
-            "<!doctype html><meta charset=utf-8><title>agent-smith</title><p style=\"font:16px sans-serif\">{text}</p>"
-        );
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-    };
-    if method != "GET" || !target.starts_with('/') {
-        reply(&mut stream, "400 Bad Request", "Bad request.");
-        return None;
-    }
-    let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-        reply(&mut stream, "400 Bad Request", "Bad request.");
-        return None;
-    };
-    if url.path() != "/callback" {
-        reply(&mut stream, "404 Not Found", "Not found.");
-        return None;
-    }
-    let params: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
-    if params.get("state").map(String::as_str) != Some(state) {
-        reply(
-            &mut stream,
-            "400 Bad Request",
-            "This sign-in is not the one smith is waiting for.",
-        );
-        return None;
-    }
-    if let Some(error) = params.get("error") {
-        let detail = params.get("error_description").unwrap_or(error);
-        reply(
-            &mut stream,
-            "200 OK",
-            "Sign-in failed. You can close this tab.",
-        );
-        return Some(Err(McpError::Unauthorized(format!(
-            "sign-in failed: {detail}"
-        ))));
-    }
-    let Some(code) = params.get("code").filter(|c| !c.is_empty()).cloned() else {
-        reply(
-            &mut stream,
-            "400 Bad Request",
-            "Missing authorization code.",
-        );
-        return None;
-    };
-    reply(
-        &mut stream,
-        "200 OK",
-        "Signed in. You can close this tab and go back to the terminal.",
-    );
-    Some(Ok(code))
-}
-
-/// `bytes` random bytes, base64url.
-fn random_token(bytes: usize) -> Result<String, McpError> {
-    let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf)
-        .map_err(|e| McpError::Http(format!("no random numbers from the OS: {e}")))?;
-    Ok(URL_SAFE_NO_PAD.encode(buf))
-}
-
 /// Tokens from a sign-in, refreshed when needed.
 #[derive(Debug)]
 pub struct OAuthTokens {
@@ -886,6 +780,8 @@ impl TokenSource for OAuthTokens {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use super::*;
 
     fn target() -> OAuthTarget {
@@ -982,13 +878,6 @@ mod tests {
             listener.accept().is_err(),
             "a server on the internet sent smith to this machine"
         );
-    }
-
-    #[test]
-    fn random_tokens_differ() {
-        let a = random_token(32).expect("random");
-        assert_eq!(a.len(), 43);
-        assert_ne!(a, random_token(32).expect("random"));
     }
 
     #[tokio::test]

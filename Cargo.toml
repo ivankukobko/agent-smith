@@ -20,6 +20,8 @@ ratatui = "0.30"
 unicode-width = "0.2"
 crossterm = { version = "0.29", features = ["event-stream"] }
 base64 = "0.23"
+# Checks the signature on OpenAI's ID tokens. Already here through rustls.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "ring-io"] }
 getrandom = "0.4"
 url = "2"
 http = "1"
@@ -30,6 +32,7 @@ smith-config = { path = "crates/smith-config" }
 smith-core = { path = "crates/smith-core" }
 smith-tui = { path = "crates/smith-tui" }
 smith-policy = { path = "crates/smith-policy" }
+smith-oauth = { path = "crates/smith-oauth" }
 smith-providers = { path = "crates/smith-providers" }
 smith-mcp = { path = "crates/smith-mcp" }
 smith-sandbox = { path = "crates/smith-sandbox" }

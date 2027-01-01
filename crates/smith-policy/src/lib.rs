@@ -272,6 +272,11 @@ fn home_glob_prefix(home: &Path) -> String {
     }
 }
 
+/// `path` as a pattern for `read_deny` or `write_deny` that matches it alone; `/**` can follow.
+pub fn literal_pattern(path: &Path) -> String {
+    escape_glob(&home_glob_prefix(path))
+}
+
 fn escape_glob(literal: &str) -> String {
     escape_glob_for(literal, cfg!(windows))
 }

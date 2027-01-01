@@ -288,6 +288,17 @@
             }
           ]
         },
+        "auth": {
+          "description": "How to sign in, in place of `api_key`. `chatgpt`, for `openai` only: use the ChatGPT plan you signed in\nwith through `smith login chatgpt`. The built-in provider `chatgpt` has it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "api": {
           "description": "Which OpenAI API to use, for `openai` and `openai-compatible`: `chat-completions` (the default) or\n`responses`, which keeps the model's reasoning across tool calls (OpenAI's reasoning models; LM Studio,\nvLLM and Ollama serve it too).",
           "anyOf": [
@@ -333,6 +344,16 @@
       "description": "A reference to a secret, never the secret itself: \"${env:NAME}\" or \"keyring:NAME\".",
       "type": "string",
       "pattern": "^(\\$\\{env:[A-Za-z_][A-Za-z0-9_]*\\}|keyring:.+)$"
+    },
+    "ProviderAuth": {
+      "description": "A way to sign in to a provider other than an API key.",
+      "oneOf": [
+        {
+          "description": "\"Sign in with ChatGPT\".",
+          "type": "string",
+          "const": "chatgpt"
+        }
+      ]
     },
     "WireApi": {
       "description": "An OpenAI wire format.",

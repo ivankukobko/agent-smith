@@ -51,6 +51,8 @@ smith secret check anthropic
 smith secret delete anthropic
 ```
 
+OpenAI's models also work without a key, on [your ChatGPT plan](models.md#your-chatgpt-plan).
+
 On Linux, `secret-tool store --label=x service agent-smith username anthropic` works too.
 
 Sandboxed commands can't reach the keyring: the sandbox blocks the Keychain's services on macOS and D-Bus

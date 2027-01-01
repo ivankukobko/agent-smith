@@ -1,7 +1,8 @@
 # agent-smith
 
 A terminal-first coding agent written in Rust, built around safety. It runs local models (Ollama, LM Studio,
-llama.cpp server, vLLM) and remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoint).
+llama.cpp server, vLLM) and remote ones (Anthropic, OpenAI, Gemini, OpenRouter, any OpenAI-compatible endpoint),
+with an API key or, for OpenAI, your ChatGPT plan.
 
 > **An educational project.** agent-smith was made for learning: to explore how a coding agent works and how
 > one can be made safe to run. It is not a commercial product, has no support guarantees, and has not been

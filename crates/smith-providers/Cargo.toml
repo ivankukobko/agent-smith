@@ -16,11 +16,13 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smith-config.workspace = true
+smith-oauth.workspace = true
 smith-util.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 smith-testkit.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

@@ -632,3 +632,24 @@ fn the_footer_shows_a_level_but_not_the_usual_one() {
         );
     }
 }
+
+#[test]
+fn a_model_on_the_chatgpt_plan_says_so() {
+    for (model, on_plan) in [("chatgpt/gpt-6.1-sol", true), ("openai/gpt-6.1-sol", false)] {
+        let mut app = App::new(crate::app::Status {
+            model: model.into(),
+            plan_providers: vec!["chatgpt".into()],
+            ..crate::app::Status::default()
+        });
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 10)).expect("terminal");
+        terminal
+            .draw(|f| draw(f, &mut app, &mut Panel::default()))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let status: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, buffer.area.height - 1)].symbol().to_owned())
+            .collect();
+        assert_eq!(status.contains("Using ChatGPT plan"), on_plan, "{status}");
+    }
+}

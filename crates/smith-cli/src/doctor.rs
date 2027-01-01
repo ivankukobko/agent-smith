@@ -266,6 +266,10 @@ async fn check_provider(
 ) {
     // A problem with a provider the default model doesn't use is only a warning.
     let bad = if is_default { Level::Fail } else { Level::Warn };
+    if provider.uses_chatgpt() {
+        findings.push(check_chatgpt(name, is_default, offline).await);
+        return;
+    }
     let Some(base) = provider
         .base_url
         .as_deref()
@@ -358,6 +362,42 @@ async fn check_provider(
         if level == Level::Fail { bad } else { level },
         format!("{name}: {base}{key_note}: {text}"),
     ));
+}
+
+async fn check_chatgpt(name: &str, is_default: bool, offline: bool) -> (Level, String) {
+    let bad = if is_default { Level::Fail } else { Level::Warn };
+    let client = match crate::signin::client_for_requests() {
+        Ok(client) => client,
+        Err(e) if is_default => return (bad, format!("{name}: {e:#}")),
+        Err(e) => return (Level::Info, format!("{name}: {e:#}")),
+    };
+    match client.account() {
+        Err(e) => return (bad, format!("{name}: {e}")),
+        Ok(None) => {
+            let level = if is_default { Level::Fail } else { Level::Info };
+            return (
+                level,
+                format!("{name}: not signed in; `smith login chatgpt` uses your ChatGPT plan"),
+            );
+        }
+        Ok(Some(_)) if offline => {
+            return (
+                Level::Ok,
+                format!("{name}: signed in with ChatGPT (not contacted: --offline)"),
+            );
+        }
+        Ok(Some(_)) => {}
+    }
+    match client.models().await {
+        Ok(models) => (
+            Level::Ok,
+            format!(
+                "{name}: signed in with ChatGPT, {} model(s) on your plan",
+                models.len()
+            ),
+        ),
+        Err(e) => (bad, format!("{name}: {e}")),
+    }
 }
 
 /// What a provider's answer to `GET …/models` says about it.
