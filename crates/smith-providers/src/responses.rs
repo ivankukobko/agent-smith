@@ -5,13 +5,12 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use reqwest::header::{ACCEPT, HeaderValue};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
-use smith_config::Secret;
 use smith_oauth::chatgpt::explain;
 
 use crate::http::{Decoder, Http};
-use crate::openai::{OpenAiFlavor, bearer_headers};
+use crate::openai::OpenAiFlavor;
 use crate::sse::SseEvent;
 use crate::{
     ChatRequest, ContentBlock, EventStream, FinishReason, LlmProvider, ProviderError, Role,
@@ -22,23 +21,15 @@ use crate::{
 pub struct ResponsesProvider {
     name: String,
     base_url: String,
-    api_key: Option<Secret>,
     flavor: OpenAiFlavor,
     http: Http,
 }
 
 impl ResponsesProvider {
-    pub(crate) fn new(
-        name: &str,
-        base_url: String,
-        api_key: Option<Secret>,
-        flavor: OpenAiFlavor,
-        http: Http,
-    ) -> Self {
+    pub(crate) fn new(name: &str, base_url: String, flavor: OpenAiFlavor, http: Http) -> Self {
         Self {
             name: name.to_owned(),
             base_url,
-            api_key,
             flavor,
             http,
         }
@@ -51,10 +42,7 @@ impl LlmProvider for ResponsesProvider {
     }
 
     fn stream(&self, request: ChatRequest) -> EventStream {
-        let mut headers = match bearer_headers(&self.name, self.api_key.as_ref()) {
-            Ok(headers) => headers,
-            Err(err) => return Box::pin(futures_util::stream::iter([Err(err)])),
-        };
+        let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         self.http.stream(
             format!("{}/responses", self.base_url),

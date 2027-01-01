@@ -215,6 +215,21 @@ impl smith_core::SessionHost for FakeModels {
 }
 
 impl smith_tui::Host for FakeModels {
+    /// Asks for a name and a yes, and then wants `fake/<name>` used.
+    fn add_provider<'a>(
+        &'a self,
+        ui: &'a mut dyn smith_tui::Dialogs,
+    ) -> futures_util::future::LocalBoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let question = smith_tui::SecretInput::new("Name", "").shown("my ");
+            let name = ui.ask(question).await.map_err(|e| e.to_string())?;
+            let choices = vec![smith_tui::Choice::new("Save", "")];
+            let picker = smith_tui::Picker::new("Save?", "", choices);
+            let saved = ui.pick(picker).await.map_err(|e| e.to_string())?;
+            Ok(saved.and(name).map(|name| format!("fake/{name}")))
+        })
+    }
+
     fn server_check_every(&self) -> Option<std::time::Duration> {
         self.down.then(|| std::time::Duration::from_millis(20))
     }

@@ -40,7 +40,7 @@ pub use breakdown_text::{
 };
 pub use commands::{
     CommandSource, Commands, CustomCommand, ExpandedPrompt, PROJECT_COMMANDS_DIR, load_commands,
-    split_command,
+    split_args, split_command,
 };
 pub use compact::Compacted;
 pub use frontend::{Choice, LoadedModel, Mode, Server, SessionHost, blocking};
@@ -51,7 +51,7 @@ pub use rewind::{PromptMark, RewindPoint, Rewound};
 pub use session::{
     PreparedPrompt, Price, RoleModel, RoleModels, Session, SessionConfig, SessionTemplate,
 };
-pub use skills::{PROJECT_SKILLS_DIR, SKILL_TOOL, Skill, Skills, load_skills};
+pub use skills::{PROJECT_SKILLS_DIR, SKILL_TOOL, Skill, Skills, check_skill, load_skills};
 pub use smith_providers::Usage;
 pub use sources::Sources;
 pub use spawn::{SPAWN_TOOL, SessionSpawner, SpawnRequest, resolve_folder};

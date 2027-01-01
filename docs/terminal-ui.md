@@ -87,6 +87,7 @@ Prompt history is saved as typed, without redaction, so a secret pasted into a p
 | Command | |
 |---|---|
 | `/model` | pick another model; see [switching models](models.md#switching-models) |
+| `/provider add` | add a model provider: an API key, a cloud, a company gateway; see [adding a provider](models.md#adding-a-provider) |
 | `/trust` | how much the agent may do in this workspace without asking; see [trust levels](safety.md#trust-levels) |
 | `/effort` | how hard the model thinks; see [effort](models.md#effort-thinking) |
 | `/reload` | reload an LM Studio model with the configured context; see [models](models.md#local-models-need-a-bigger-context) |
@@ -379,6 +380,9 @@ also offers an API key for each hosted provider not yet in your config (Anthropi
 **Look again** for after you start Ollama or LM Studio, so nothing has to be edited by hand.
 
 **Continue with ChatGPT** uses your ChatGPT plan instead of a key: see [models](models.md#your-chatgpt-plan).
+
+**Another provider…** adds a cloud (Bedrock, Vertex AI, Foundry, Azure), a company gateway or another server: see
+[adding a provider](models.md#adding-a-provider). Later, `/provider add` does the same.
 
 For an API key, paste it into the hidden input. smith checks it by asking the provider for the models it can use
 (at the provider's own API) and lets you pick one; the key is stored in the OS keyring under the provider's name

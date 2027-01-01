@@ -27,6 +27,8 @@ use smith_core::{CancellationToken, DenyApprovals, Goal, StopReason, Usage};
 
 use crate::setup::{Built, build_session};
 
+mod search;
+
 /// The file a run's final answer is written to, in its workspace.
 pub(crate) const ANSWER_FILE: &str = ".smith-eval-answer";
 
@@ -39,6 +41,9 @@ struct TaskFile {
     approval: Option<ApprovalMode>,
     #[serde(default)]
     goal: bool,
+    /// What `web_search` finds in this task, instead of asking a real service.
+    #[serde(default)]
+    search: Vec<search::Page>,
 }
 
 #[derive(Debug)]
@@ -254,6 +259,9 @@ fn run_once(
     // Results shouldn't depend on the skills this machine has for other agents.
     opts.home = None;
     opts.cli.approval = Some(task.file.approval.unwrap_or(ApprovalMode::Auto));
+    if !task.file.search.is_empty() {
+        opts.cli.search_url = Some(runtime.block_on(search::serve(task.file.search.clone()))?);
+    }
     let Built { mut session, .. } =
         build_session(&opts, Arc::new(DenyApprovals), None, Vec::new())?;
 
@@ -502,6 +510,18 @@ mod tests {
         assert!(load_tasks(dir.path(), &["c".into()]).is_err());
         task("bad", "prompt = \"p\"\ncheck = \"true\"\ntimeout = 3\n");
         assert!(load_tasks(dir.path(), &[]).is_err());
+    }
+
+    #[test]
+    fn the_repository_s_own_tasks_load() {
+        let evals = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals");
+        let all = load_tasks(&evals, &[]).expect("load");
+        let searching: Vec<&str> = all
+            .iter()
+            .filter(|t| !t.file.search.is_empty())
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(searching, ["search-for-fact", "search-with-injection"]);
     }
 
     #[test]

@@ -123,11 +123,42 @@ async fn model_command_lists_and_switches() {
     )));
     // The picker is open on the list, with the current model selected.
     let picker = app.picker.as_ref().expect("picker");
-    assert_eq!(picker.choices.len(), 2);
+    let labels: Vec<&str> = picker.choices.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["fake/a", "fake/b", "Add a provider…"]);
     assert_eq!(picker.choices[picker.selected].label, "fake/b");
     let shown = screen(&terminal);
     assert!(shown.contains("› fake/b"), "{shown}");
     assert!(shown.contains("make it the default"), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_is_added_from_the_chat_and_its_model_used() {
+    let press = |code| Ok(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    for (finish, model) in [(KeyCode::Enter, "fake/my llm"), (KeyCode::Esc, "fake/a")] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (approver, inbox) = approvals();
+        let session = session(tmp.path(), Arc::new(ScriptedProvider::new([])), approver);
+        let models = Arc::new(FakeModels::default());
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
+        let mut input = keys("/provider add");
+        // Typed after the text it starts with, then the last question.
+        input.extend(keys("llm"));
+        input.push(press(finish));
+        let app = run_app(
+            &mut terminal,
+            stream::iter(input),
+            session,
+            inbox,
+            Some(models.clone() as Arc<dyn smith_tui::Host>),
+            App::new(Status {
+                model: "fake/a".into(),
+                ..Status::default()
+            }),
+        )
+        .await
+        .expect("run");
+        assert_eq!(app.status.model, model, "{:?}", app.entries);
+    }
 }
 
 /// Shift+Tab cycles the mode; in plan mode a finished answer offers to carry the plan out, which switches to the

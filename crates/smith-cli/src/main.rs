@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use smith_config::{ApprovalMode, CliOverrides, LoadOptions, LoadedConfig};
 
 mod acp;
+mod add_provider;
 mod doctor;
 mod edit_locks;
 mod eval;
@@ -20,6 +21,7 @@ mod hosted;
 mod models;
 mod setup;
 mod signin;
+mod skills;
 mod trust;
 mod tui;
 mod update;
@@ -154,6 +156,11 @@ enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Add skills: instructions the agent loads for a kind of task.
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCommand,
+    },
     /// Show the sandbox commands run in here, or run a command line in it to see what it allows.
     Sandbox {
         #[command(subcommand)]
@@ -220,6 +227,20 @@ enum McpCommand {
     Logout {
         /// The server's name in `mcp_servers`.
         server: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsCommand {
+    /// Copy skills from a public git repository into your skills folder, after showing what is in them.
+    Add {
+        /// owner/repo on GitHub, the address of a folder on GitHub, or a repository's https:// address.
+        source: String,
+        /// Which skills, when there are several.
+        names: Vec<String>,
+        /// Install without asking.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -295,6 +316,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         CliOverrides {
             model: cli.model,
             approval: cli.approval,
+            search_url: None,
         },
     );
     // These two own stdout (the answer, or ACP frames), so they run before it's locked below.
@@ -389,6 +411,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Secret { command }) => return secret(&mut out, command),
         Some(Command::Login { service }) => signin::login(&mut out, service)?,
         Some(Command::Logout { service }) => signin::logout(&mut out, service)?,
+        Some(Command::Skills { command }) => {
+            let SkillsCommand::Add { source, names, yes } = command;
+            skills::add(&mut out, opts.user_dir.as_deref(), &source, &names, yes)?;
+        }
         Some(Command::Sessions { command }) => return sessions(&mut out, command),
         None => unreachable!("handled above"),
     }

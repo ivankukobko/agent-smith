@@ -2,9 +2,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
-use smith_config::Secret;
 
 use crate::http::{Decoder, Http};
 use crate::sse::SseEvent;
@@ -26,23 +25,15 @@ pub enum OpenAiFlavor {
 pub struct OpenAiProvider {
     name: String,
     base_url: String,
-    api_key: Option<Secret>,
     flavor: OpenAiFlavor,
     http: Http,
 }
 
 impl OpenAiProvider {
-    pub(crate) fn new(
-        name: &str,
-        base_url: String,
-        api_key: Option<Secret>,
-        flavor: OpenAiFlavor,
-        http: Http,
-    ) -> Self {
+    pub(crate) fn new(name: &str, base_url: String, flavor: OpenAiFlavor, http: Http) -> Self {
         Self {
             name: name.to_owned(),
             base_url,
-            api_key,
             flavor,
             http,
         }
@@ -55,10 +46,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn stream(&self, request: ChatRequest) -> EventStream {
-        let mut headers = match bearer_headers(&self.name, self.api_key.as_ref()) {
-            Ok(headers) => headers,
-            Err(err) => return Box::pin(futures_util::stream::iter([Err(err)])),
-        };
+        let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         let url = format!("{}/chat/completions", self.base_url);
         self.http.stream(
@@ -68,24 +56,6 @@ impl LlmProvider for OpenAiProvider {
             OpenAiDecoder::default(),
         )
     }
-}
-
-/// `Authorization: Bearer <key>`, when there is a key.
-pub(crate) fn bearer_headers(
-    provider: &str,
-    key: Option<&Secret>,
-) -> Result<HeaderMap, ProviderError> {
-    let mut headers = HeaderMap::new();
-    if let Some(key) = key {
-        let mut v = HeaderValue::from_str(&format!("Bearer {}", key.expose())).map_err(|_| {
-            ProviderError::Config(format!(
-                "providers.{provider}: API key is not a valid header value"
-            ))
-        })?;
-        v.set_sensitive(true);
-        headers.insert(AUTHORIZATION, v);
-    }
-    Ok(headers)
 }
 
 /// Builds the JSON body. Public within the crate for tests.

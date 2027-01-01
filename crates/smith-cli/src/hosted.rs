@@ -51,7 +51,7 @@ impl Hosted {
             ProviderKind::Anthropic => Some(Hosted::Anthropic),
             ProviderKind::Openai => Some(Hosted::Openai),
             ProviderKind::Gemini => Some(Hosted::Gemini),
-            ProviderKind::OpenaiCompatible => None,
+            ProviderKind::OpenaiCompatible | ProviderKind::Vertex => None,
         }
     }
 

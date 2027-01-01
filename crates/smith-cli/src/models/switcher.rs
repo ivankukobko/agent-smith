@@ -390,6 +390,30 @@ impl smith_tui::Host for Switcher {
         })
     }
 
+    fn add_provider<'a>(
+        &'a self,
+        ui: &'a mut dyn smith_tui::Dialogs,
+    ) -> futures_util::future::LocalBoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let Some(path) = &self.user_file else {
+                return Err(
+                    "there is no user config directory (set HOME or AGENT_SMITH_CONFIG_DIR)".into(),
+                );
+            };
+            let config = lock(&self.config).clone();
+            let added = crate::add_provider::add(ui, &config, path, &crate::add_provider::Keyring)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            Ok(added.map(|added| {
+                let id = added.id();
+                lock(&self.config)
+                    .providers
+                    .insert(added.name, added.config);
+                id
+            }))
+        })
+    }
+
     fn max_child_sessions(&self) -> usize {
         lock(&self.config).max_child_sessions
     }

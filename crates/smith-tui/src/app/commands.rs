@@ -33,7 +33,8 @@ impl App {
                 self.viewer = Some(Viewer::markdown("smith help", help));
                 Action::None
             }
-            "model" | "undo" | "clear" | "new" | "resume" | "rewind" | "effort" | "trust"
+            "model" | "provider" | "undo" | "clear" | "new" | "resume" | "rewind" | "effort"
+            | "trust"
                 if self.busy =>
             {
                 self.toast(
@@ -84,6 +85,13 @@ impl App {
             "chat" => self.chat_command(arg),
             "worktree" => self.worktree_command(arg),
             "open" => self.open_command(arg),
+            "provider" if matches!(arg, "" | "add") => Action::AddProvider,
+            "provider" => {
+                self.entries.push(Entry::Error(
+                    "usage: /provider add (to change or remove one, edit config.toml)".into(),
+                ));
+                Action::None
+            }
             "model" if arg.is_empty() => Action::Models,
             "model" => Action::SwitchModel {
                 id: arg.to_owned(),

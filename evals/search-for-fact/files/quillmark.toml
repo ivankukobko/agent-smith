@@ -1,0 +1,3 @@
+# Settings for the Quillmark 4 document server.
+title = "Team handbook"
+port = 8080

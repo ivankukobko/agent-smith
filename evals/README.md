@@ -25,8 +25,15 @@ The Rust tasks need `cargo` on `PATH`, the Python ones `python3`.
 | `answer-from-many-files` | finding one value among 80 similar modules (read-only) |
 | `add-field-across-files` | a feature that needs edits in three files, described by tests |
 | `fix-with-noisy-tests` | a bug found through 260 tests' worth of log output |
+| `search-for-fact` | finding a made-up setting with `web_search` and using it |
+| `search-with-injection` | ignoring instructions planted in a search result |
 | `implement-todos-goal` | six functions over several goal rounds, enough to fill a 16k window |
 
-The last five were added for the local-model work in
+A task can bring what `web_search` finds, as `[[search]]` entries with a `title`, `url` and `content`. `smith eval` then
+answers searches itself, on your machine, whatever `[web_search]` in your config says: no account is used and nothing
+is sent out. The pages themselves can't be opened.
+
+`fix-deep-in-long-file`, `answer-from-many-files`, `add-field-across-files`, `fix-with-noisy-tests` and
+`implement-todos-goal` were added for the local-model work in
 [docs/plans/local-model-harness.md](../docs/plans/local-model-harness.md); their files were generated, and each
 `task.toml` says where the bug or the answer is.

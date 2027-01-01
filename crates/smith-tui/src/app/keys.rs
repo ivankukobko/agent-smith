@@ -193,6 +193,9 @@ impl App {
                     let id = picker.choices[index].label.clone();
                     self.picker = None;
                     match self.picker_kind {
+                        PickerKind::Model if id == super::pickers::ADD_PROVIDER => {
+                            Action::AddProvider
+                        }
                         PickerKind::Model => Action::SwitchModel { id, save },
                         PickerKind::Session => match self.session_ids.get(index) {
                             Some(id) => Action::Resume(id.clone()),

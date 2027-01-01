@@ -95,6 +95,26 @@ description: How to cut a release of this project
 2. Add the changes to CHANGELOG.md (see `template.md` in this skill).
 ```
 
+### Adding skills from a repository
+
+```bash
+smith skills add acme/skills pdf     # the skill called pdf, from a repository on GitHub
+smith skills add https://github.com/acme/skills/tree/main/skills/pdf
+smith skills add https://git.example/team/skills.git pdf release
+```
+
+smith shows the skill's files and its whole `SKILL.md`, and copies it to your own skills folder when you say yes. **Read
+it first:** the agent follows what it says and may run its scripts (in the sandbox). Hidden characters are spelled out, so
+what you read is what the model gets; the other files are only listed.
+
+- Without a name, a repository with one skill gives you that one, and one with several lists them.
+- Only public repositories, over `https://`: git gets no password or SSH key.
+- Links in a skill are left out, and a skill you already have is never replaced: delete its folder first.
+- Nothing is updated later. To update a skill, delete it and add it again.
+- `--yes` installs without asking, for scripts.
+
+### Details
+
 - A project skill replaces one of yours with the same name.
 - Skills are read again at every prompt.
 - The list of skills takes about a twentieth of the context window at most: with many skills on a small model,

@@ -140,6 +140,8 @@ pub enum Action {
     },
     /// Open the model picker.
     Models,
+    /// Set up another model provider.
+    AddProvider,
     /// Switch to `id` (`provider/model`); `save` makes it the default too.
     SwitchModel {
         id: String,
@@ -442,6 +444,7 @@ pub const HELP: &str = "\
 | Command | What it does |
 |---|---|
 | `/mode` | show the modes |
+| `/provider add` | set up another provider: an API key, a cloud, a company gateway |
 | `/model [provider/name]` | pick a model, or switch to one by name |
 | `/effort` | set how hard the model thinks |
 | `/trust [standard\\|relaxed\\|open]` | how much the agent may do in this workspace without asking |

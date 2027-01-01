@@ -37,6 +37,11 @@ const PATTERNS: &[(&str, &str)] = &[
         r"https://hooks\.slack\.com/(?:services|workflows)/[A-Za-z0-9/_-]+",
     ),
     ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("Google access token", r"\bya29\.[0-9A-Za-z_-]{20,}"),
+    (
+        "Amazon Bedrock key",
+        r"\b(?:ABSK[A-Za-z0-9+/]{40,}|bedrock-api-key-[A-Za-z0-9+/]{40,})=*",
+    ),
     (
         "Stripe key",
         r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b",
@@ -288,6 +293,15 @@ mod tests {
                 "GitHub token",
             ),
             ("glpat-abcdefghij0123456789", "GitLab token"),
+            ("ya29.a0AfB_byC-abcdefghijklmnop", "Google access token"),
+            (
+                "ABSKQmVkcm9ja0FQSUtleS1hYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5eg==",
+                "Amazon Bedrock key",
+            ),
+            (
+                "bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29tLz9BY3Rpb249Q2FsbFdpdGg=",
+                "Amazon Bedrock key",
+            ),
             (
                 "ANTHROPIC_API_KEY=sk-ant-api03-abcdefghijklmnopqrstuv",
                 "Anthropic key",

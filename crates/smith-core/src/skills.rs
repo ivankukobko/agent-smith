@@ -439,6 +439,15 @@ fn read_dir(folder: &Folder, workspace: &Path, found: &mut Skills, links: &mut L
     }
 }
 
+/// The name and description of the skill whose `SKILL.md` is `text`, in a folder called `folder`; an error says why
+/// smith can't use it.
+pub fn check_skill(folder: &str, text: &str) -> Result<(String, String), String> {
+    match read_skill(Path::new(folder), text, false)? {
+        Some(skill) => Ok((skill.name, skill.description)),
+        None => Err("the model isn't to load it by itself (disable-model-invocation)".into()),
+    }
+}
+
 /// The skill in `dir`; `None` for one the model isn't to load by itself.
 fn read_skill(dir: &Path, text: &str, project: bool) -> Result<Option<Skill>, String> {
     let (front, _) = crate::commands::front_matter(text);

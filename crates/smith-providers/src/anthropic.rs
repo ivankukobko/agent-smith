@@ -4,7 +4,6 @@ use std::collections::{HashMap, VecDeque};
 
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
-use smith_config::Secret;
 
 use crate::http::{Decoder, Http};
 use crate::sse::SseEvent;
@@ -14,23 +13,63 @@ use crate::{
 };
 
 const API_VERSION: &str = "2023-06-01";
+const VERTEX_VERSION: &str = "vertex-2023-10-16";
 
 #[derive(Debug)]
 pub struct AnthropicProvider {
     name: String,
     base_url: String,
-    api_key: Option<Secret>,
+    /// On Google Cloud, where the model is in the address and the API version in the body.
+    vertex: bool,
     http: Http,
 }
 
 impl AnthropicProvider {
-    pub(crate) fn new(name: &str, base_url: String, api_key: Option<Secret>, http: Http) -> Self {
+    pub(crate) fn new(name: &str, base_url: String, http: Http) -> Self {
         Self {
             name: name.to_owned(),
             base_url,
-            api_key,
+            vertex: false,
             http,
         }
+    }
+
+    /// Claude on Vertex AI. `base_url` ends in `/projects/<project>/locations/<location>`.
+    pub(crate) fn vertex(name: &str, base_url: String, http: Http) -> Self {
+        Self {
+            vertex: true,
+            ..Self::new(name, base_url, http)
+        }
+    }
+
+    /// The address and body of `request`.
+    fn call(&self, request: &ChatRequest) -> Result<(String, Value), ProviderError> {
+        let mut body = request_body(request);
+        if !self.vertex {
+            return Ok((format!("{}/v1/messages", self.base_url), body));
+        }
+        let model = &request.model;
+        // It becomes part of the address, so nothing that could lead elsewhere.
+        if model.is_empty()
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+            || model.starts_with('.')
+        {
+            return Err(ProviderError::Config(format!(
+                "providers.{}: {model:?} isn't a Vertex model id, such as claude-opus-5-5",
+                self.name
+            )));
+        }
+        if let Some(body) = body.as_object_mut() {
+            body.remove("model");
+            body.insert("anthropic_version".into(), VERTEX_VERSION.into());
+        }
+        let url = format!(
+            "{}/publishers/anthropic/models/{model}:streamRawPredict",
+            self.base_url
+        );
+        Ok((url, body))
     }
 }
 
@@ -40,34 +79,20 @@ impl LlmProvider for AnthropicProvider {
     }
 
     fn stream(&self, request: ChatRequest) -> EventStream {
+        let (url, body) = match self.call(&request) {
+            Ok(call) => call,
+            Err(err) => return Box::pin(futures_util::stream::iter([Err(err)])),
+        };
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        headers.insert(
-            HeaderName::from_static("anthropic-version"),
-            HeaderValue::from_static(API_VERSION),
-        );
-        if let Some(key) = &self.api_key {
-            match HeaderValue::from_str(key.expose()) {
-                Ok(mut v) => {
-                    v.set_sensitive(true);
-                    headers.insert(HeaderName::from_static("x-api-key"), v);
-                }
-                Err(_) => {
-                    let err = ProviderError::Config(format!(
-                        "providers.{}: API key is not a valid header value",
-                        self.name
-                    ));
-                    return Box::pin(futures_util::stream::iter([Err(err)]));
-                }
-            }
+        if !self.vertex {
+            headers.insert(
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static(API_VERSION),
+            );
         }
-        let url = format!("{}/v1/messages", self.base_url);
-        self.http.stream(
-            url,
-            headers,
-            request_body(&request),
-            AnthropicDecoder::default(),
-        )
+        self.http
+            .stream(url, headers, body, AnthropicDecoder::default())
     }
 }
 

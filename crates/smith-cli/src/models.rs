@@ -16,7 +16,9 @@ use std::time::Duration;
 use smith_config::{Config, ProviderConfig, ProviderKind, SecretRef};
 
 use crate::hosted::{self, Hosted};
-pub(crate) use config::{save_default, with_default_model, write_config};
+pub(crate) use config::{
+    provider_text, save_default, with_default_model, with_provider, write_config,
+};
 pub(crate) use probe::{
     context_probe, is_loopback, read_bounded_text, reload_model, same_model, server_status,
 };
@@ -25,7 +27,7 @@ pub(crate) use roles::{notices as role_notices, set_up as set_up_roles};
 pub(crate) use switcher::{Switcher, new_conversation};
 
 const LMSTUDIO_URL: &str = "http://localhost:1234/v1";
-const ANTHROPIC_MODELS: [(&str, &str); 3] = [
+pub(crate) const ANTHROPIC_MODELS: [(&str, &str); 3] = [
     ("claude-opus-5-5", "most capable"),
     ("claude-sonnet-5-5", "fast and capable"),
     ("claude-haiku-5-5", "fastest and cheapest"),
@@ -71,23 +73,15 @@ impl NewProvider {
     pub(crate) fn config(self) -> ProviderConfig {
         match self {
             NewProvider::LmStudio => ProviderConfig {
-                kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(LMSTUDIO_URL.to_owned()),
-                api_key: None,
-                auth: None,
-                api: None,
-                models: BTreeMap::new(),
+                ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
             },
             NewProvider::Hosted(hosted, key) => ProviderConfig {
-                kind: hosted.kind(),
-                base_url: None,
                 api_key: Some(match key {
                     KeyFrom::Env(var) => SecretRef::Env(var.to_owned()),
                     KeyFrom::Keyring => SecretRef::Keyring(hosted.name().to_owned()),
                 }),
-                auth: None,
-                api: None,
-                models: BTreeMap::new(),
+                ..ProviderConfig::new(hosted.kind())
             },
         }
     }
@@ -124,6 +118,16 @@ pub(crate) fn first_choice<'a>(config: &Config, found: &'a [Found]) -> Option<&'
         .find(|f| f.loaded)
         .or_else(|| found.iter().find(|f| local(f)))
         .or_else(|| found.first())
+}
+
+/// What Claude's model ids start with at `provider`: Amazon Bedrock puts the maker's name first.
+pub(crate) fn bedrock_prefix(provider: &ProviderConfig) -> &'static str {
+    let bedrock = |url: &str| url.starts_with("https://bedrock-mantle.");
+    if provider.base_url.as_deref().is_some_and(bedrock) {
+        "anthropic."
+    } else {
+        ""
+    }
 }
 
 /// The keys of hosted providers in this process's environment, by variable name.
@@ -228,10 +232,11 @@ async fn find_at(
                     });
                 }
             }
-            ProviderKind::Anthropic => {
+            ProviderKind::Anthropic | ProviderKind::Vertex => {
+                let prefix = bedrock_prefix(provider);
                 for (model, detail) in ANTHROPIC_MODELS {
                     add(Found {
-                        id: format!("{name}/{model}"),
+                        id: format!("{name}/{prefix}{model}"),
                         detail: detail.into(),
                         context_window: None,
                         new_provider: None,
@@ -241,16 +246,19 @@ async fn find_at(
             }
             // Asked below, all at once. Only at the provider's own API: the key isn't sent to a `base_url`.
             ProviderKind::Openai | ProviderKind::Gemini if provider.base_url.is_none() => {
-                if let (Some(hosted), Some(key)) =
-                    (Hosted::from_kind(provider.kind), provider.api_key.clone())
-                {
-                    let key = tokio::task::spawn_blocking(move || key.resolve())
+                let key = match provider.api_key.clone() {
+                    Some(key) => tokio::task::spawn_blocking(move || key.resolve())
                         .await
                         .ok()
-                        .and_then(Result::ok);
-                    if let Some(key) = key {
-                        hosted_asks.push((name.clone(), hosted, key.expose().to_owned(), None));
-                    }
+                        .and_then(Result::ok)
+                        .map(|key| key.expose().to_owned()),
+                    None if provider.api_key_command.is_empty() => None,
+                    None => smith_providers::printed_key(&provider.api_key_command)
+                        .await
+                        .ok(),
+                };
+                if let (Some(hosted), Some(key)) = (Hosted::from_kind(provider.kind), key) {
+                    hosted_asks.push((name.clone(), hosted, key, None));
                 }
             }
             ProviderKind::Openai | ProviderKind::Gemini => {}
@@ -487,12 +495,9 @@ mod tests {
         config.providers.insert(
             "lm".into(),
             ProviderConfig {
-                kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(format!("{}/v1", lm.url)),
-                api_key: None,
-                auth: None,
-                api: None,
                 models: BTreeMap::from([("gemma".to_owned(), smith_config::ModelInfo::default())]),
+                ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
             },
         );
         let env = BTreeMap::from([("ANTHROPIC_API_KEY".to_owned(), "x".to_owned())]);
@@ -540,12 +545,9 @@ mod tests {
         config.providers.insert(
             "lm".into(),
             ProviderConfig {
-                kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(format!("http://127.0.0.1:{port}/v1")),
-                api_key: None,
-                auth: None,
-                api: None,
                 models: BTreeMap::from([("gemma".to_owned(), smith_config::ModelInfo::default())]),
+                ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
             },
         );
         let found = find_at(&config, &BTreeMap::new(), None, None, None).await;
@@ -629,12 +631,8 @@ mod tests {
         config.providers.insert(
             "lm".into(),
             ProviderConfig {
-                kind: ProviderKind::OpenaiCompatible,
                 base_url: Some(format!("{url}/v1")),
-                api_key: None,
-                auth: None,
-                api: None,
-                models: BTreeMap::new(),
+                ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
             },
         );
         config

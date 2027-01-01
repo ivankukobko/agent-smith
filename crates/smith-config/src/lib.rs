@@ -22,15 +22,15 @@ pub use load::{
     read_project_file, too_broad, validate_user_layer, workspace_key_path,
 };
 pub use model::{
-    ApprovalMode, AutoCompact, CHATGPT_PROVIDER, CONFIG_VERSION, CommandRules, CompactionConfig,
-    Config, Effort, HarnessConfig, HookConfig, HookEvent, Limits, McpConfig, McpOAuthConfig,
-    McpServerConfig, ModelHarness, ModelInfo, NotificationsConfig, NotifyMethod, NotifyWhen,
-    PathRules, PolicyConfig, ProviderAuth, ProviderConfig, ProviderKind, SandboxConfig,
+    ApprovalMode, AuthHeader, AutoCompact, CHATGPT_PROVIDER, CONFIG_VERSION, CommandRules,
+    CompactionConfig, Config, Effort, HarnessConfig, HookConfig, HookEvent, Limits, McpConfig,
+    McpOAuthConfig, McpServerConfig, ModelHarness, ModelInfo, NotificationsConfig, NotifyMethod,
+    NotifyWhen, PathRules, PolicyConfig, ProviderAuth, ProviderConfig, ProviderKind, SandboxConfig,
     SandboxLimits, SandboxMode, SearchProvider, SessionsConfig, SkillSource, SkillsConfig,
     StepMode, ToolLoading, TrustLevel, WebRules, WebSearchConfig, WireApi, WorkspaceConfig,
     WorkspacePolicy, WorkspaceSandbox, mcp_url_allowed,
 };
-pub use secret::{Secret, SecretError, SecretRef, expand_secrets};
+pub use secret::{Secret, SecretError, SecretRef, expand_secrets, expand_secrets_with};
 pub use smith_util::sha256_hex;
 pub use trust::{TRUST_FILE, TrustStore, TrustedWorkspace};
 

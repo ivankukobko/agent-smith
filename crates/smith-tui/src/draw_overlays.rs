@@ -390,7 +390,15 @@ pub(crate) fn draw_secret(
         .collect();
     lines.push(Line::default());
     let typed = input.chars();
-    let field = if typed == 0 {
+    let field = if let Some(text) = input.visible() {
+        // The end of a long line, where the typing is.
+        let text = printable(text);
+        let skip = text
+            .chars()
+            .count()
+            .saturating_sub(width.saturating_sub(3).max(1));
+        Span::raw(format!("{}▏", text.chars().skip(skip).collect::<String>()))
+    } else if typed == 0 {
         Span::styled("paste it here (it isn't shown)", palette.dim())
     } else {
         let dots = "•".repeat(typed.min(width.saturating_sub(20).max(1)));
