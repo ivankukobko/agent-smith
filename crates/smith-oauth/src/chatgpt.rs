@@ -90,6 +90,9 @@ pub enum Error {
     SignIn(String),
     #[error("couldn't reach OpenAI: {0}")]
     Network(String),
+    /// OpenAI didn't take the code from the browser; another one may work.
+    #[error("{0}")]
+    CodeRefused(String),
     #[error("{0}")]
     Other(String),
 }
@@ -276,7 +279,17 @@ impl ChatGpt {
 
     /// Signs in through the browser: `open` is given the page's address, and the user has `wait` to finish there.
     /// An earlier sign-in stays in place unless this one succeeds.
+    ///
+    /// When OpenAI refuses the code, `open` is called once more: its documentation says to start over then, with the
+    /// client id it just issued, which can happen at the first sign-in.
     pub async fn login(&self, open: impl Fn(&str), wait: Duration) -> Result<Account, Error> {
+        match self.login_once(&open, wait).await {
+            Err(Error::CodeRefused(_)) => self.login_once(&open, wait).await,
+            done => done,
+        }
+    }
+
+    async fn login_once(&self, open: &impl Fn(&str), wait: Duration) -> Result<Account, Error> {
         // Not locked while the user is in the browser: running sessions may need to renew the tokens meanwhile.
         let before = {
             let _lock = self.lock().await?;
@@ -320,9 +333,22 @@ impl ChatGpt {
         ];
         let (status, body) = self.post_form(&self.endpoints.token, &form).await?;
         if status != 200 {
-            return Err(Error::Other(format!(
-                "OpenAI didn't complete the sign-in (HTTP {status}{})",
-                error_code(&body).map_or_else(String::new, |c| format!(", {c}"))
+            let code = error_code(&body);
+            let mut why = format!("HTTP {status}");
+            for part in [code.clone(), error_description(&body)]
+                .into_iter()
+                .flatten()
+            {
+                why.push_str(", ");
+                why.push_str(&part);
+            }
+            let refused = code.as_deref() == Some("invalid_grant");
+            return Err(if refused {
+                Error::CodeRefused
+            } else {
+                Error::Other
+            }(format!(
+                "OpenAI didn't complete the sign-in ({why})"
             )));
         }
         let scope = body["scope"]
@@ -657,6 +683,15 @@ pub fn error_code(body: &Value) -> Option<String> {
         .or_else(|| error["code"].as_str())
         .map(clean)
         .filter(|c| !c.is_empty())
+}
+
+/// OpenAI's own words about an error, when it gives any.
+fn error_description(body: &Value) -> Option<String> {
+    body["error_description"]
+        .as_str()
+        .or_else(|| body["error"]["message"].as_str())
+        .map(clean)
+        .filter(|d| !d.is_empty())
 }
 
 /// What an error about the plan means and what to do, for the codes OpenAI documents. `param`: what the request had
