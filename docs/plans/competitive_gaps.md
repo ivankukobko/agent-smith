@@ -2,7 +2,8 @@
 
 [← Architecture](../ARCHITECTURE.md)
 
-Status: phases 0 to 7 done, phase 8 proposed. Code checked at `31e01f9`, provider pages read on 2026-12-31.
+Status: phases 0 to 7 done, phase 8 measured and not built. Code checked at `31e01f9`, provider
+pages read on 2026-12-31.
 
 Out of scope for now: a VS Code extension, a Homebrew tap, signed and notarized binaries, Windows sandboxing.
 
@@ -47,7 +48,7 @@ Each phase ships on its own. Sizes are relative.
 | 5. ChatGPT sign-in | M | The largest group of users without an API key; shares the token code of phase 3 |
 | 6. Web search | S | MCP covers it meanwhile |
 | 7. MCP prompts and resources | S–M | Completeness |
-| 8. Language servers | L | Largest, and its value is unproven: measure first |
+| 8. Language servers | L | Largest, and its value was unproven: measured first, and not built |
 
 ## Phase 0: open review findings
 
@@ -291,9 +292,67 @@ models set up to take them (`supports_images`).
 
 ## Phase 8: language servers
 
-**Measure before building all of it.** Step 1 is diagnostics after edits for one server, rust-analyzer, compared on
-`smith eval` with the `after_edit` hook running `cargo check`, which does much of this today. Go on only if tasks
-pass more often or take fewer turns.
+*(measured on 2027-01-01, not built)* Compile errors after each edit didn't make tasks pass more often or take fewer
+turns, which was the condition for going on. Going to definitions and finding references wasn't tested with an agent.
+
+### What was measured
+
+**Do compile errors after an edit help?** Three tasks on a small Rust crate (11 source files, no dependencies), each
+needing changes in several files, with a hidden test for the result. Qwen 3.5 9B (6-bit, LM Studio, 16k window, effort
+off) did each three times with and three times without an `after_edit` hook running `cargo check`.
+
+| | Without the hook | With the hook |
+|---|---|---|
+| Add an enum variant | 2/3 | 2/3 |
+| Make a field optional | 2/3 | 0/3 |
+| Add a parameter | 2/3 | 3/3 |
+| **Passed** | **6/9** | **5/9** |
+| Turns, average | 33.1 | 33.2 |
+| Time, average | 389 s | 421 s |
+| Failed tool calls | 12 | 104 |
+
+All seven failures compiled and did the wrong thing: a label missing from a list, a price missing from an export, the
+wrong reason on a stock entry, an order on hold that could still be picked. No compiler or language server reports
+those. The extra failed calls are probably the hook failing while a change across several files was half done.
+
+**Is rust-analyzer faster or better than `cargo check`?** Version 1.100.1, one run each, no model loaded, on the small
+crate and on smith itself (81,000 lines, dependencies already built):
+
+| | Small crate | smith |
+|---|---|---|
+| Ready after start | 1.6 s | 1.7 s |
+| First search for references | 1.9 s | 11 s |
+| Later searches for references | 0.02 s or less | 0.14 s or less |
+| Its own errors after an edit, every file using the name | 0.01 s | 0.25–0.29 s |
+| `cargo check` after the same edit | 0.11–0.13 s | 0.6 s |
+| `cargo check` once the code compiles again | 0.1 s | 1.6–1.9 s |
+| Memory | 540 MB | 2.4 GB |
+
+- It is faster, but the wait it saves is a second or two in a turn that takes a local model about twelve.
+- Its own errors aren't complete. On the small crate it found 22 of the 24 lines `cargo check` reports, and 20 with
+  its default settings. For the rest it runs `cargo check` itself.
+- It does see more at once: `cargo check` stops at crates whose dependencies are broken. After a changed signature in
+  `smith-util`, `cargo check --keep-going` reported 5 lines and rust-analyzer 11.
+- References are more exact than `grep` when a name is common: 47 uses of `authorize` against 69 matching lines. For
+  a rare name (`truncate_chars`) both found the same 12. `grep` took 0.04 s.
+
+**Limits.** Nine runs a side show only a large difference, so 6 against 5 is a tie. It was one small model, one language
+and one small crate. Part of the first round without the hook ran next to other timing work, so compare its times
+with care.
+
+### What follows
+
+- No `smith-lsp` crate for now: 2.4 GB next to a local model and a long-running process in the sandbox are a high
+  price for no measured gain.
+- Anyone who wants compile errors after edits can use an `after_edit` hook ([customizing](../customizing.md)).
+- Look again if navigation turns out to be the problem: test a `references` tool against `grep` on a large project with
+  common names before building the rest.
+
+### The design, if it is ever built
+
+Step 1 was diagnostics after edits for one server, rust-analyzer, compared on
+`smith eval` with the `after_edit` hook running `cargo check`, which does much of this today. The condition for
+going on was that tasks pass more often or take fewer turns.
 
 - A `smith-lsp` crate, with servers configured like MCP servers (`[language_servers.rust]`). Nothing is downloaded.
 - They run in the command sandbox without network: rust-analyzer runs build scripts and procedural macros. A
