@@ -3383,7 +3383,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smith-acp"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "smith-cli"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3437,7 +3437,7 @@ dependencies = [
 
 [[package]]
 name = "smith-config"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "apple-native-keyring-store",
  "dunce",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "smith-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "dunce",
  "futures-util",
@@ -3475,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "smith-mcp"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -3498,7 +3498,7 @@ dependencies = [
 
 [[package]]
 name = "smith-oauth"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3517,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "smith-policy"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "dunce",
  "globset",
@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "smith-providers"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "smith-sandbox"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "base64 0.23.1",
  "dunce",
@@ -3564,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "smith-testkit"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "dunce",
  "serde_json",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "smith-tools"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -3605,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "smith-tui"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "base64 0.23.1",
  "crossterm",
@@ -3630,7 +3630,7 @@ dependencies = [
 
 [[package]]
 name = "smith-util"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "cap-std",
  "libc",
