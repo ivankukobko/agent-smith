@@ -47,4 +47,51 @@ mod tests {
             "{error}"
         );
     }
+
+    /// The fake services in other tests answer the way we think the real ones do. This asks the real one in the
+    /// user's config, with one query. It needs the network and may use up paid searches, so it only runs when asked
+    /// for: see docs/RELEASING.md.
+    #[test]
+    #[ignore = "asks the search service in your config"]
+    fn live_the_configured_service_answers_with_results() {
+        let (_tmp, root) = smith_testkit::temp_workspace();
+        // From an empty folder: only the user's own config counts.
+        let opts = smith_config::LoadOptions::from_process(
+            root.clone(),
+            smith_config::CliOverrides::default(),
+        );
+        let config = smith_config::load(&opts).expect("your config").config;
+        // Before the runtime starts: reading the keyring blocks.
+        let tool = tool(&config.web_search)
+            .expect("[web_search] in your config")
+            .expect("choose a service first: [web_search] provider in your config");
+        let policy = smith_policy::Policy::new(&config, None).expect("policy");
+        let workspace = smith_tools::Workspace::open(&root, policy.paths().clone());
+        let workspace = std::sync::Arc::new(workspace.expect("workspace"));
+
+        let input = serde_json::json!({"query": "Rust programming language", "count": 3});
+        let out = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(smith_tools::Tool::call(&tool, workspace, input))
+            .expect("search");
+        // For the eye, with --nocapture.
+        #[allow(clippy::print_stdout)]
+        {
+            println!("{}\n\n{out}", tool.host());
+        }
+
+        // Each result is "N. title", an address, and an extract if the service sent one.
+        let results: Vec<Vec<&str>> = out
+            .split("\n\n")
+            .skip(1)
+            .map(|result| result.lines().collect())
+            .collect();
+        assert!((1..=3).contains(&results.len()), "{out}");
+        for result in &results {
+            assert!(!result[0].ends_with("(no title)"), "no title: {out}");
+            assert!(result[1].trim_start().starts_with("http"), "{out}");
+        }
+        // Some pages have none, but no extract at all means its field has another name.
+        assert!(results.iter().any(|r| r.len() == 3), "no extracts: {out}");
+    }
 }

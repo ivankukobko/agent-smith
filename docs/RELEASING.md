@@ -7,8 +7,9 @@ it when a version tag is pushed.
 ## Cutting a release
 
 1. Set the version in `[workspace.package]` in `Cargo.toml` (all crates share it), run `cargo check`, and commit.
-2. Check the plan: `dist plan` lists the archives and installers the tag will produce.
-3. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`. The tag must be the workspace version with a `v`.
+2. If web search changed, try it for real: [Testing web search](#testing-web-search).
+3. Check the plan: `dist plan` lists the archives and installers the tag will produce.
+4. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`. The tag must be the workspace version with a `v`.
 
 The workflow then:
 
@@ -26,6 +27,19 @@ A tag with a pre-release suffix (`v0.2.0-rc.1`) makes a pre-release, which `rele
 commands in the README) skips.
 
 Pull requests run only `dist plan`: nothing is built or published.
+
+## Testing web search
+
+The normal tests and CI use fake search services. This one sends a single query to the service under `[web_search]` in
+your own config and checks that titles, addresses and extracts come back:
+
+```bash
+cargo test -p smith-cli live_ -- --ignored --nocapture
+```
+
+It tests one service, the configured one. For the other, point `AGENT_SMITH_CONFIG_DIR` at a folder with a
+`config.toml` that has only that `[web_search]` section. With `keyring:` keys, macOS may ask whether the test may read
+the key, since it is a different program from `smith`.
 
 ## Release signing
 
