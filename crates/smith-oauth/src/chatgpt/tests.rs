@@ -57,6 +57,8 @@ struct Behavior {
     header: Value,
     scope: &'static str,
     revoke: u16,
+    /// How many codes are refused before one is taken.
+    refused_codes: usize,
     /// The error refreshes get.
     refresh_error: Option<&'static str>,
     refresh_delay: Duration,
@@ -69,6 +71,7 @@ impl Default for Behavior {
             header: json!({"alg": "RS256", "kid": "k1"}),
             scope: SCOPES,
             revoke: 200,
+            refused_codes: 0,
             refresh_error: None,
             refresh_delay: Duration::ZERO,
         }
@@ -86,6 +89,7 @@ impl Fx {
         let nonce = Arc::new(Mutex::new(String::new()));
         let seen = nonce.clone();
         let refreshes = Mutex::new(0);
+        let codes = Mutex::new(0);
         let server = FakeServer::start_with(move |request| match request.path.as_str() {
             "/.well-known/jwks.json" => Reply::status(200, &jwks().to_string()),
             "/v1/models" => Reply::status(
@@ -115,6 +119,13 @@ impl Fx {
                 .delayed(behavior.refresh_delay)
             }
             TOKEN => {
+                let mut codes = codes.lock().expect("lock");
+                *codes += 1;
+                if *codes <= behavior.refused_codes {
+                    let error =
+                        json!({"error": "invalid_grant", "error_description": "no such code"});
+                    return Reply::status(400, &error.to_string());
+                }
                 let issuer = request
                     .header("host")
                     .map(|h| format!("http://{h}"))
@@ -469,4 +480,26 @@ fn a_damaged_file_is_not_quoted() {
         error.contains("damaged") && !error.contains("sk-secret"),
         "{error}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_code_starts_over_once_with_the_new_client_id() {
+    let refusing = |refused_codes| Behavior {
+        refused_codes,
+        ..Behavior::default()
+    };
+    let fx = Fx::new(refusing(1)).await;
+    let (result, asked) = fx.login("code=c&client_id=oaiapp_1").await;
+    result.expect("signed in the second time");
+    assert_eq!(asked["client_id"], "oaiapp_1");
+    assert!(!asked.contains_key("agent_name_hint"));
+    let tries = fx.requests(TOKEN);
+    assert_eq!(tries.len(), 2);
+    assert_ne!(tries[0]["code_verifier"], tries[1]["code_verifier"]);
+
+    let fx = Fx::new(refusing(9)).await;
+    let (result, _) = fx.login("code=c&client_id=oaiapp_1").await;
+    let error = result.expect_err("refused").to_string();
+    assert!(error.contains("invalid_grant, no such code"), "{error}");
+    assert_eq!(fx.requests(TOKEN).len(), 2, "not forever");
 }

@@ -101,6 +101,13 @@ smith logout chatgpt
 Or choose **Continue with ChatGPT** when smith starts without a model. Then pick a model with `/model`: they are
 listed as `chatgpt/<model>`. Which ones there are depends on your plan.
 
+**Not every plan can be used.** OpenAI decides which, and its documentation has no full list. If yours can't, the
+sign-in page says "A required permission is unavailable" and offers an upgrade. Cancel there if you don't want one:
+local models and API keys work without it.
+
+> This has been tested against a stand-in for OpenAI, and with a real account up to that page, but not yet with a plan
+> that qualifies. If something doesn't work, please report it.
+
 **What is shared.** smith gets your name, your email address, an id for your account and permission to use your plan.
 It keeps them in `<state dir>/auth/chatgpt.json`, which only you can read and commands can't (see
 [safety](safety.md#the-sandbox)); agent-smith's developers get nothing. OpenAI gets your prompts and what the model needs

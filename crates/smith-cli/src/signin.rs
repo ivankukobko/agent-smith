@@ -24,6 +24,9 @@ pub(crate) const BROWSER_WAIT: Duration = Duration::from_secs(300);
 pub(crate) const PRIVACY: &str = "\
 Use OpenAI's models on your ChatGPT plan, without an API key. Signing in opens OpenAI's page in your browser.
 
+Not every plan can be used this way. If yours can't, OpenAI's page says so and offers an upgrade; smith doesn't need \
+one, and works with local models and API keys.
+
 What smith gets: your name and email address, an id for your account, and permission to use your plan. It keeps them \
 in a file on this machine that only you can read; agent-smith's developers get nothing.
 
@@ -117,7 +120,11 @@ pub(crate) fn login(out: &mut impl Write, service: Service) -> Result<()> {
     if read == 0 || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes") {
         bail!("not signed in");
     }
+    let again = std::cell::Cell::new(false);
     let open = |url: &str| {
+        if again.replace(true) {
+            eprintln!("OpenAI didn't accept that sign-in, so smith is trying once more.");
+        }
         eprintln!("\nOpening your browser. If it doesn't open, visit:\n\n  {url}\n");
         crate::open_browser(url);
     };
@@ -164,6 +171,11 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notice_warns_that_a_plan_may_not_do() {
+        assert!(PRIVACY.contains("Not every plan can be used"));
+    }
 
     #[test]
     fn ci_is_recognised() {

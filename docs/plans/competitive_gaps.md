@@ -215,7 +215,7 @@ only remove tools.
 
 ## Phase 5: ChatGPT sign-in
 
-*(done)* As described, in `smith-oauth`, except:
+*(done)* As described, in `smith-oauth`, but not yet tried with a plan that OpenAI lets other apps use. Except:
 
 - The tokens are in a private file that commands can't read, not in the OS keyring: they are renewed every hour, and
   macOS asks for the Keychain again after each update.
