@@ -234,7 +234,8 @@ the page doesn't mention. Claude stays on API keys and phase 3 unless Anthropic 
 
 ## Phase 6: web search
 
-*(done)* As described, with Brave and SearXNG. Not tried against either service yet.
+*(done)* As described, with Brave and SearXNG. Tried against a real SearXNG, not yet against
+Brave. `docs/tools.md` offers a hosted MCP server (Exa) first, which needs no key or download.
 
 A `web_search` tool with one backend you choose: Brave, Tavily, Exa, or your own SearXNG.
 

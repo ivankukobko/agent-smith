@@ -121,8 +121,22 @@ settings.
 
 ## Web search
 
-`web_search` lists pages for a query: title, address and a short extract. The agent has it once you choose a service
-in your user config:
+Web search is off until you choose who gets your queries. There are two ways, both in your user config.
+
+**A search company's MCP server** needs no download, account or key to start with. Exa's, for example:
+
+```toml
+[mcp_servers.exa]
+url = "https://mcp.exa.ai/mcp"
+```
+
+Without an account it has a daily limit, and Exa can change that. Each search asks first, in every mode, unless you set
+`auto_approve = true` on the server, which then covers all its tools in `auto` mode. Exa's can also open pages, so the
+agent could then read any public page through Exa without the question `web_fetch` asks. See
+[remote MCP servers](mcp.md#remote-servers).
+
+**The built-in `web_search`** uses your own Brave key or your own SearXNG. It lists pages for a query, each with its
+title, address and a short extract, which suits models with a small context window:
 
 ```toml
 [web_search]
@@ -136,9 +150,10 @@ provider = "searxng"            # your own SearXNG
 url = "http://localhost:8888"   # may be on your network
 ```
 
-SearXNG has to answer in JSON, which is off by default: add `json` to `search.formats` in its `settings.yml`.
+For `web_search`, SearXNG has to answer in JSON, which is off by default: add `json` to `search.formats` in its
+`settings.yml`.
 
-- Each search asks first and shows the query, like a fetch. To search without asking, add the service's host to
+- Each `web_search` asks first and shows the query, like a fetch. To search without asking, add the service's host to
   `[policy.web] allow` (`api.search.brave.com`, or your instance's), or use the `open` level. Allowing the host of a
   service on your network, `localhost` included, lets `web_fetch` open that host too, on any port: answering
   "always" to a search instead covers searches only, for the session.

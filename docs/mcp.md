@@ -101,6 +101,8 @@ when they expire.
 **ask before each call in every mode**. To let one server's tools run without asking in `auto` mode, set
 `auto_approve = true` on it. Their tool descriptions are pinned like local ones.
 
+For web search without an account or key, see [Web search](tools.md#web-search).
+
 **Addresses.**
 
 - URLs must be `https://` (`http://` only on this machine), and redirects aren't followed.
