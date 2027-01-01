@@ -5,6 +5,7 @@
 //! up here. It doesn't start in the workspace either, where a repository could leave files for it to pick up.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -76,7 +77,14 @@ impl KeyCommand {
     /// Runs the program. Errors say what went wrong but never what it printed, which may be the key.
     async fn run(&self) -> Result<String, String> {
         let (program, args) = self.argv.split_first().ok_or("it is empty")?;
-        let mut command = tokio::process::Command::new(program);
+        let found = if cfg!(windows) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            on_path(program, std::env::split_paths(&path))
+        } else {
+            None
+        };
+        let mut command =
+            tokio::process::Command::new(found.unwrap_or_else(|| PathBuf::from(program)));
         command
             .args(args)
             .stdin(Stdio::null())
@@ -112,6 +120,68 @@ impl KeyCommand {
             ));
         }
         Ok(key.to_owned())
+    }
+}
+
+/// The file that `program` names on Windows, which starts only `.exe` files by their bare name: gcloud and az are
+/// `.cmd` files. A folder that depends on where smith was started, which could be a repository, is left out.
+fn on_path(program: &str, folders: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    if program.contains(['/', '\\']) {
+        return None;
+    }
+    let names: Vec<String> = match Path::new(program).extension() {
+        Some(_) => vec![program.to_owned()],
+        None => ["exe", "cmd", "bat"]
+            .map(|ext| format!("{program}.{ext}"))
+            .into(),
+    };
+    folders
+        .filter(|folder| folder.is_absolute())
+        .flat_map(|folder| {
+            names
+                .iter()
+                .map(move |name| folder.join(name))
+                .collect::<Vec<_>>()
+        })
+        .find(|file| file.is_file())
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn windows_scripts_are_found_by_their_bare_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        for folder in [&a, &b] {
+            std::fs::create_dir(folder).expect("mkdir");
+        }
+        // gcloud's folder has a shell script of the same name next to it, which Windows can't start.
+        std::fs::write(a.join("gcloud"), "").expect("write");
+        std::fs::write(a.join("gcloud.cmd"), "").expect("write");
+        std::fs::write(b.join("gcloud.exe"), "").expect("write");
+        let find = |program| on_path(program, [a.clone(), b.clone()].into_iter());
+        assert_eq!(find("gcloud"), Some(a.join("gcloud.cmd")), "PATH's order");
+        assert_eq!(find("gcloud.exe"), Some(b.join("gcloud.exe")));
+        assert_eq!(find("az"), None);
+        assert_eq!(find("a/gcloud"), None, "a path is used as it is");
+        assert_eq!(on_path("Cargo", [PathBuf::from(".")].into_iter()), None);
+        assert_eq!(
+            on_path("Cargo.toml", [PathBuf::from(".")].into_iter()),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_script_prints_the_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("key.cmd");
+        std::fs::write(&script, "@echo key-%1\r\n").expect("write");
+        let argv = [script.display().to_string(), "1".to_owned()];
+        let key = KeyCommand::new(&argv, TIMEOUT).key(None).await;
+        assert_eq!(key.as_deref(), Ok("key-1"));
     }
 }
 

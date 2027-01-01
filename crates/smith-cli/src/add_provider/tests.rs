@@ -162,6 +162,14 @@ async fn claude_on_vertex_is_set_up_from_a_project_and_location() {
         );
     }
     // Any program stands in for gcloud: Vertex isn't contacted.
+    let (line, argv): (_, &[&str]) = if cfg!(windows) {
+        (
+            r"C:\Windows\System32\cmd.exe /c echo 'a-token'",
+            &[r"C:\Windows\System32\cmd.exe", "/c", "echo", "a-token"],
+        )
+    } else {
+        ("/bin/echo 'a-token'", &["/bin/echo", "a-token"])
+    };
     let run = run(&[
         Pick("Vertex"),
         Type("../evil"),
@@ -169,17 +177,14 @@ async fn claude_on_vertex_is_set_up_from_a_project_and_location() {
         Type("global"),
         Pick("From a program"),
         Type("./local.sh"),
-        Type("/bin/echo 'a-token'"),
+        Type(line),
         Pick("claude-opus-5-5"),
         Pick("Save"),
     ])
     .await;
-    if cfg!(windows) {
-        return;
-    }
     let added = run.added.expect("added").expect("not back");
     assert_eq!(added.id(), "vertex/claude-opus-5-5");
-    assert_eq!(added.config.api_key_command, ["/bin/echo", "a-token"]);
+    assert_eq!(added.config.api_key_command, argv);
     assert!(run.seen.contains("outside the sandbox"), "{}", run.seen);
     assert!(run.keys.is_empty());
     smith_config::validate_user_layer(&run.file.expect("file")).expect("valid");
