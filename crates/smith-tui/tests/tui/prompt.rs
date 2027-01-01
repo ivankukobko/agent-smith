@@ -344,6 +344,9 @@ async fn resources_attach_from_what_is_typed_only() {
         let session =
             session(tmp.path(), provider.clone(), approver).with_servers(vec![Arc::new(server)]);
         assert_eq!(session.server_resources(), ["notes:note://a"]);
+        // The list normally arrives just after the start, and these keys don't wait for it.
+        let mut app = App::new(Status::default());
+        app.set_commands(session.custom_commands());
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
         let app = run_app(
             &mut terminal,
@@ -351,7 +354,7 @@ async fn resources_attach_from_what_is_typed_only() {
             session,
             inbox,
             None,
-            App::new(Status::default()),
+            app,
         )
         .await
         .expect("run");
