@@ -102,6 +102,33 @@ fn secrets_outside_the_workspace_cannot_be_read() {
     );
 }
 
+/// The tokens smith keeps for itself are in its state directory, which commands can otherwise read.
+#[test]
+fn smiths_own_sign_ins_cannot_be_read() {
+    let fx = fixture("");
+    let state = fx.home.join("state");
+    fs::create_dir_all(state.join("auth")).expect("mkdir");
+    for file in [
+        "auth/chatgpt.json",
+        "auth/chatgpt.json.1.0.tmp",
+        "mcp-auth.json",
+    ] {
+        fs::write(state.join(file), SECRET).expect("write");
+    }
+    fs::write(state.join("other"), "readable").expect("write");
+    let Some(out) = run(
+        &fx,
+        &format!(
+            "cd {} && cat auth/* auth/chatgpt.json mcp-auth.json; cat other",
+            state.display()
+        ),
+    ) else {
+        return;
+    };
+    assert!(!out.contains(SECRET), "{out}");
+    assert!(out.contains("readable"), "{out}");
+}
+
 #[test]
 fn writes_outside_the_workspace_and_temp_are_refused() {
     let fx = fixture("");

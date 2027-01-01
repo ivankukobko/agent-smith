@@ -1,0 +1,30 @@
+[package]
+name = "smith-oauth"
+description = "Browser sign-in for agent-smith: the redirect listener, PKCE, and Sign in with ChatGPT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smith-util.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "rt"] }
+url.workspace = true
+
+[dev-dependencies]
+smith-testkit.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

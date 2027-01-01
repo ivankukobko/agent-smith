@@ -15,6 +15,8 @@ echo "list the public API of crates/smith-config" | smith exec --json   # JSON l
 - The answer goes to stdout, progress to stderr.
 - Tools that would need approval are refused: there is nobody to ask. Use `--approval auto-edit` or `auto` to
   let it change files or run commands (see [approval modes](safety.md#approval-modes)).
+- A model on [your ChatGPT plan](models.md#your-chatgpt-plan) works on your own machine, but not in CI (where `CI` is
+  set): use an API key there.
 - Custom commands work too: `smith exec "/checklist src/main.rs"` (see [customizing](customizing.md)).
 
 ## Exit codes

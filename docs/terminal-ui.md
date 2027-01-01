@@ -378,6 +378,8 @@ With no model set up, `smith` finds what you have (the same list as `/model`) an
 also offers an API key for each hosted provider not yet in your config (Anthropic, OpenAI, Google Gemini), and
 **Look again** for after you start Ollama or LM Studio, so nothing has to be edited by hand.
 
+**Continue with ChatGPT** uses your ChatGPT plan instead of a key: see [models](models.md#your-chatgpt-plan).
+
 For an API key, paste it into the hidden input. smith checks it by asking the provider for the models it can use
 (at the provider's own API) and lets you pick one; the key is stored in the OS keyring under the provider's name
 (`keyring:openai`), and the config only names it. If the keyring isn't available (Linux without a Secret

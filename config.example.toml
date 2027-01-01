@@ -53,6 +53,11 @@ api_key = "${env:ANTHROPIC_API_KEY}"
 kind = "openai"
 api_key = "${env:OPENAI_API_KEY}"
 
+# OpenAI's models on your ChatGPT plan need no entry here: run `smith login chatgpt`, then use
+# "chatgpt/<model>" (docs/models.md). Settings for one of them go under it:
+# [providers.chatgpt.models."gpt-6.1-sol"]
+# effort = "high"
+
 [providers.openrouter]
 kind = "openai-compatible"
 base_url = "https://openrouter.ai/api/v1"

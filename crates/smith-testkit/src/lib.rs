@@ -98,6 +98,39 @@ impl FakeServer {
         Self::serve(replies, true).await
     }
 
+    /// Answers every request with what `handler` makes of it, for servers whose answers depend on the request.
+    pub async fn start_with(
+        handler: impl Fn(&RecordedRequest) -> Reply + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (recorded, handler) = (requests.clone(), Arc::new(handler));
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (recorded, handler) = (recorded.clone(), handler.clone());
+                tokio::spawn(async move {
+                    let Some(req) = read_request(&mut socket).await else {
+                        return;
+                    };
+                    let reply = handler(&req);
+                    if let Ok(mut r) = recorded.lock() {
+                        r.push(req);
+                    }
+                    if let Some(delay) = reply.delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                    write_reply(socket, reply).await;
+                });
+            }
+        });
+        Ok(Self {
+            url,
+            requests,
+            task,
+        })
+    }
+
     async fn serve(replies: Vec<Reply>, posts_only: bool) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);

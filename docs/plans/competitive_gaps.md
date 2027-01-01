@@ -26,7 +26,7 @@ Out of scope for now: a VS Code extension, a Homebrew tap, signed and notarized 
 |---|---|
 | Looser trusted workspaces | `smith trust` only accepts the repository's own `.agent-smith/config.toml`. A folder without one can't be trusted, and loosening one folder means putting your preferences in its repository. Even in `auto`, `$(…)`, here-documents and `python -c` ask, although they run in the sandbox. |
 | Cloud providers | No named support. From the code, Claude on Bedrock and Foundry should already work with `kind = "anthropic"` and a `base_url`, because smith posts to `{base_url}/v1/messages` with `x-api-key`, which both accept. Untested. Vertex can't work: other URL, other body, tokens that expire. |
-| Subscription sign-in | None. The OAuth code (PKCE, loopback callback, refresh) is in `smith-mcp`. |
+| Subscription sign-in | None (before phase 5). The OAuth code (PKCE, loopback callback, refresh) is in `smith-mcp`. |
 | Several models | One per chat. Subagents, summaries and plan mode use the chat's model. |
 | Web search | None built in. A search MCP server works today. |
 | Code navigation | `grep` and `glob` only. |
@@ -214,6 +214,16 @@ tool list. The main model picks one by name. A project's file can choose only am
 only remove tools.
 
 ## Phase 5: ChatGPT sign-in
+
+*(done)* As described, in `smith-oauth`, except:
+
+- The tokens are in a private file that commands can't read, not in the OS keyring: they are renewed every hour, and
+  macOS asks for the Keychain again after each update.
+- The command is `smith login chatgpt` (`openai` works too), and the provider is `chatgpt`, next to `openai` with a key.
+- `max_output_tokens` is indeed refused, and so are several other settings. OpenAI's devkit has a noncommercial
+  license, so none of it is used.
+- OpenAI's terms were read and accepted: an open-source app that runs on the user's machine is allowed; smith refuses
+  a plan in CI.
 
 OpenAI opened "Sign in with ChatGPT" to other apps in September 2026. Its documentation says using a plan's
 allowance is available to open-source projects, with no client secret. The flow is OAuth with PKCE and a callback on

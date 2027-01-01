@@ -9,6 +9,7 @@ your config, or `/model` in the terminal UI.
 - [Local models need a bigger context](#local-models-need-a-bigger-context)
 - [Models without tool calling](#models-without-tool-calling)
 - [The Responses API](#the-responses-api)
+- [Your ChatGPT plan](#your-chatgpt-plan)
 - [Switching models](#switching-models)
 - [A model for each kind of work](#a-model-for-each-kind-of-work)
 - [Effort (thinking)](#effort-thinking)
@@ -88,6 +89,42 @@ api_key = "${env:OPENAI_API_KEY}"
 api = "responses"
 ```
 
+## Your ChatGPT plan
+
+With a ChatGPT plan you can use OpenAI's models in smith without an API key:
+
+```sh
+smith login chatgpt      # opens your browser
+smith logout chatgpt
+```
+
+Or choose **Continue with ChatGPT** when smith starts without a model. Then pick a model with `/model`: they are
+listed as `chatgpt/<model>`. Which ones there are depends on your plan.
+
+**What is shared.** smith gets your name, your email address, an id for your account and permission to use your plan.
+It keeps them in `<state dir>/auth/chatgpt.json`, which only you can read and commands can't (see
+[safety](safety.md#the-sandbox)); agent-smith's developers get nothing. OpenAI gets your prompts and what the model needs
+for the work, such as the files and command output it reads, as with an API key; here ChatGPT's terms and your data
+settings there apply.
+
+- **Limits.** Use counts towards your plan's limits, which
+  [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage) shows. When you reach one, smith says so and
+  stops. It never goes on with an API key by itself.
+- **Cost.** There is no price per request, so smith shows no cost and `max_cost_usd` doesn't count these models. The
+  other [limits](configuration.md#limits) apply.
+- **Output length.** OpenAI doesn't let a request on a plan set `max_output_tokens`, so smith's setting isn't sent.
+- **Context window.** smith assumes 128000 tokens. Set `context_window` under
+  `[providers.chatgpt.models."<model>"]` if yours has another.
+- **Only on your own machine.** `smith exec` works there, also from your scripts, but not in CI (when the `CI`
+  variable is set): use an API key for that. Don't copy the sign-in to a shared machine.
+- **Signing out** ends the sign-in at OpenAI too. If OpenAI can't be reached, the tokens are still removed here, and
+  smith tells you to disconnect agent-smith in ChatGPT's settings.
+
+OpenAI calls using a plan in other apps a preview, so it may change. For any other use, an API key works as before;
+both can be set up at once (`openai/<model>` and `chatgpt/<model>`).
+
+Claude plans can't be used this way: Anthropic doesn't allow other apps to sign in with them.
+
 ## Switching models
 
 `/model` in the terminal UI picks another model (Enter: for this session; `s`: also make it the default), or
@@ -95,6 +132,7 @@ api = "responses"
 
 - the models in your config;
 - what local Ollama and LM Studio servers have (and whether each is loaded, with how much context);
+- the models of your ChatGPT plan, when you are signed in;
 - the models of Anthropic, OpenAI and Google Gemini when their key is in your config or in the environment
   (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`). OpenAI and Gemini are asked which
   models the key can use, at their own API (never at a `base_url` from a config); Anthropic's are known.

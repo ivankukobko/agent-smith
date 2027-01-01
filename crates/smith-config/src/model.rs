@@ -447,6 +447,7 @@ impl Default for Config {
                 kind: ProviderKind::OpenaiCompatible,
                 base_url: Some("http://localhost:11434/v1".to_owned()),
                 api_key: None,
+                auth: None,
                 api: None,
                 models: BTreeMap::new(),
             },
@@ -569,6 +570,10 @@ pub struct ProviderConfig {
     /// API key reference. Literal keys are rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<SecretRef>,
+    /// How to sign in, in place of `api_key`. `chatgpt`, for `openai` only: use the ChatGPT plan you signed in
+    /// with through `smith login chatgpt`. The built-in provider `chatgpt` has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ProviderAuth>,
     /// Which OpenAI API to use, for `openai` and `openai-compatible`: `chat-completions` (the default) or
     /// `responses`, which keeps the model's reasoning across tool calls (OpenAI's reasoning models; LM Studio,
     /// vLLM and Ollama serve it too).
@@ -578,6 +583,35 @@ pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelInfo>,
 }
+
+impl ProviderConfig {
+    /// OpenAI on the user's ChatGPT plan.
+    pub fn chatgpt() -> Self {
+        Self {
+            kind: ProviderKind::Openai,
+            base_url: None,
+            api_key: None,
+            auth: Some(ProviderAuth::Chatgpt),
+            api: None,
+            models: BTreeMap::new(),
+        }
+    }
+
+    pub fn uses_chatgpt(&self) -> bool {
+        self.auth == Some(ProviderAuth::Chatgpt)
+    }
+}
+
+/// A way to sign in to a provider other than an API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderAuth {
+    /// "Sign in with ChatGPT".
+    Chatgpt,
+}
+
+/// The name of the built-in provider that uses the user's ChatGPT plan.
+pub const CHATGPT_PROVIDER: &str = "chatgpt";
 
 /// An OpenAI wire format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1023,6 +1057,14 @@ fn default_true() -> bool {
 }
 
 impl Config {
+    /// Adds the built-in `chatgpt` provider, unless the config has one of that name. Not part of the defaults that
+    /// config files are merged over: one that already names a provider `chatgpt` would get `auth` mixed into it.
+    pub(crate) fn add_chatgpt(&mut self) {
+        self.providers
+            .entry(CHATGPT_PROVIDER.to_owned())
+            .or_insert_with(ProviderConfig::chatgpt);
+    }
+
     /// Cross-field checks that serde can't express. Returns every problem found.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut problems = Vec::new();
@@ -1059,6 +1101,25 @@ impl Config {
                 problems.push(format!(
                     "providers.{name}.api is for openai and openai-compatible providers"
                 ));
+            }
+            if p.uses_chatgpt() {
+                if p.kind != ProviderKind::Openai {
+                    problems.push(format!(
+                        "providers.{name}: auth = \"chatgpt\" is for kind = \"openai\""
+                    ));
+                }
+                // The sign-in is good for OpenAI's own API only, and never goes anywhere else.
+                for (key, set) in [
+                    ("api_key", p.api_key.is_some()),
+                    ("base_url", p.base_url.is_some()),
+                    ("api", p.api.is_some()),
+                ] {
+                    if set {
+                        problems.push(format!(
+                            "providers.{name}: {key} can't be set with auth = \"chatgpt\""
+                        ));
+                    }
+                }
             }
             if p.kind == ProviderKind::OpenaiCompatible && p.base_url.is_none() {
                 problems.push(format!(

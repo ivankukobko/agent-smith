@@ -406,6 +406,13 @@ pub fn lines(
     let fit = |s: &str| truncate(&printable(s), width);
     let mut out = vec![heading("Model")];
     out.push(Line::from(fit(&status.model)));
+    if status.on_plan() {
+        out.push(row(
+            "usage",
+            fit("chatgpt.com/settings/usage"),
+            Style::default(),
+        ));
+    }
     out.push(row(
         "effort",
         status

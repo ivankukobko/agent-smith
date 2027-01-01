@@ -24,6 +24,7 @@ smith-config.workspace = true
 smith-core.workspace = true
 smith-policy.workspace = true
 smith-mcp.workspace = true
+smith-oauth.workspace = true
 smith-tui.workspace = true
 smith-sandbox.workspace = true
 smith-providers.workspace = true

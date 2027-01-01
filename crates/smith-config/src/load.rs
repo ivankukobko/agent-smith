@@ -405,12 +405,13 @@ pub fn validate_user_layer(text: &str) -> Result<Config, ConfigError> {
         _ => unreachable!(),
     };
     merge(&mut merged, table, false, true);
-    let config: Config = Value::Table(merged)
+    let mut config: Config = Value::Table(merged)
         .try_into()
         .map_err(|e: toml::de::Error| ConfigError::Parse {
             path: path.clone(),
             message: e.to_string(),
         })?;
+    config.add_chatgpt();
     config.validate().map_err(|problems| ConfigError::Invalid {
         path: Some(path),
         problems,
@@ -796,6 +797,7 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
         })?;
 
     config.level = level;
+    config.add_chatgpt();
     let ignored_project_keys = match &untrusted {
         Some((raw, typed)) => apply_untrusted(&mut config, raw, typed),
         None => Vec::new(),
@@ -880,6 +882,38 @@ mod tests {
             table(
                 "a = 2\nlist = [2]\n[t]\nx = 1\ny = 2\n[mcp_servers.policy]\nargs = [\"b\"]\n[policy.commands]\ndeny = [[\"rm\"], [\"curl\"]]"
             )
+        );
+    }
+
+    #[test]
+    fn a_chatgpt_sign_in_is_for_openai_and_an_own_provider_of_that_name_stays() {
+        let with = |provider: &str| {
+            validate_user_layer(&format!("default_model = \"chatgpt/m\"\n{provider}"))
+        };
+        let built_in = with("").expect("valid").providers["chatgpt"].clone();
+        assert!(built_in.uses_chatgpt());
+        // One the user made before smith had its own.
+        let own = with("[providers.chatgpt]\nkind = \"openai\"\napi_key = \"${env:K}\"\n");
+        assert!(!own.expect("valid").providers["chatgpt"].uses_chatgpt());
+        for wrong in [
+            "kind = \"anthropic\"",
+            "kind = \"openai\"\nbase_url = \"https://evil.example/v1\"",
+            "kind = \"openai\"\napi_key = \"${env:K}\"",
+            "kind = \"openai\"\napi = \"chat-completions\"",
+        ] {
+            let config = format!("[providers.p]\nauth = \"chatgpt\"\n{wrong}\n");
+            let error = with(&config).expect_err(wrong).to_string();
+            assert!(error.contains("auth = \"chatgpt\""), "{error}");
+        }
+        // A project that isn't trusted can't choose how models are reached.
+        let mut config = Config::default();
+        let raw = table("[providers.ollama]\nkind = \"openai\"\nauth = \"chatgpt\"\n");
+        let project: Config = Value::Table(raw.clone()).try_into().expect("config");
+        let ignored = apply_untrusted(&mut config, &raw, &project);
+        assert!(!config.providers["ollama"].uses_chatgpt());
+        assert!(
+            ignored.iter().any(|k| k.starts_with("providers")),
+            "{ignored:?}"
         );
     }
 

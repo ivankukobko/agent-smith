@@ -84,11 +84,19 @@ pub(crate) fn run(opts: &LoadOptions, resume: Resume) -> Result<ExitCode> {
             latest.map(|s| s.id)
         }
     };
-    let level = smith_util::lock(&models.config).level;
+    let (level, plan_providers) = {
+        let config = smith_util::lock(&models.config);
+        let on_plan = config.providers.iter().filter(|(_, p)| p.uses_chatgpt());
+        (
+            config.level,
+            on_plan.map(|(name, _)| name.clone()).collect(),
+        )
+    };
     let status = smith_tui::Status {
         model,
         mode: smith_tui::Mode::Approval(approval),
         level,
+        plan_providers,
         root: shorten_home(&root.display().to_string()),
         effort: session.config().effort,
         ..smith_tui::Status::default()
@@ -188,6 +196,8 @@ fn model_problem(config: &Config) -> Option<String> {
 enum SetupPick {
     /// The model found at this index.
     Model(usize),
+    /// Sign in with ChatGPT, to use its plan.
+    ChatGpt,
     /// Paste an API key for a hosted provider.
     Key(Hosted),
     /// Look for local models again, after starting a server.
@@ -196,12 +206,18 @@ enum SetupPick {
 
 /// The first-run picker's lines: the models found, then a hosted provider for each one the config hasn't got,
 /// then looking again.
-fn setup_choices(config: &Config, found: &[Found]) -> Vec<(SetupPick, Choice)> {
+fn setup_choices(config: &Config, found: &[Found], chatgpt: bool) -> Vec<(SetupPick, Choice)> {
     let mut lines: Vec<(SetupPick, Choice)> = found
         .iter()
         .enumerate()
         .map(|(i, f)| (SetupPick::Model(i), Choice::new(&f.id, &f.detail)))
         .collect();
+    if chatgpt {
+        lines.push((
+            SetupPick::ChatGpt,
+            Choice::new("Continue with ChatGPT", "use your ChatGPT plan, no API key"),
+        ));
+    }
     for hosted in Hosted::ALL {
         if !config.providers.contains_key(hosted.name()) {
             lines.push((
@@ -244,17 +260,26 @@ fn choose_model(
     loop {
         tui.message("Looking for models: Ollama, LM Studio, API keys…")?;
         let found: Vec<Found> = tui.block_on(models::find(&loaded.config));
-        let lines = setup_choices(&loaded.config, &found);
+        // Not offered when the plan's models are in the list already, or where it can't be used.
+        let on_plan = |f: &Found| crate::signin::on_plan(&loaded.config, &f.id);
+        let chatgpt = loaded
+            .config
+            .providers
+            .get(smith_config::CHATGPT_PROVIDER)
+            .is_some_and(smith_config::ProviderConfig::uses_chatgpt)
+            && !found.iter().any(on_plan)
+            && crate::signin::client_for_requests().is_ok();
+        let lines = setup_choices(&loaded.config, &found, chatgpt);
         let body = if found.is_empty() {
             format!(
                 "Smith can't start: {problem}, and it found no models on this machine.\n\nUse a hosted model with \
-                 an API key, or start Ollama or LM Studio with a model downloaded and look again. The choice is \
+                 your ChatGPT plan or an API key, or start Ollama or LM Studio with a model downloaded and look again. The choice is \
                  saved in {}; /model switches later.",
                 path.display()
             )
         } else {
             format!(
-                "Smith can't start: {problem}.\n\nPick a model, or use a hosted one with an API key. It is saved as \
+                "Smith can't start: {problem}.\n\nPick a model, or use a hosted one with your ChatGPT plan or an API key. It is saved as \
                  default_model in {}; /model switches later. Local models need their server running (Ollama, LM \
                  Studio).",
                 path.display()
@@ -269,6 +294,10 @@ fn choose_model(
         let (chosen, key) = match lines[index].0 {
             SetupPick::Model(i) => (found[i].clone(), None),
             SetupPick::LookAgain => continue,
+            SetupPick::ChatGpt => match sign_in(tui)? {
+                Some(chosen) => (chosen, None),
+                None => continue,
+            },
             SetupPick::Key(hosted) => match ask_key(tui, hosted)? {
                 Some((chosen, key)) => (chosen, Some((hosted, key))),
                 None => continue,
@@ -279,6 +308,72 @@ fn choose_model(
             Saved::Back => {}
         }
     }
+}
+
+/// Signs in with ChatGPT and lets the user pick one of the plan's models. `None`: they went back.
+fn sign_in(tui: &mut Tui) -> Result<Option<Found>> {
+    use crate::signin::{BROWSER_WAIT, FIRST_USE, PRIVACY, as_whom, client_for_requests};
+    let notice = Picker::new(
+        "Continue with ChatGPT",
+        PRIVACY,
+        vec![
+            Choice::new("Continue with ChatGPT", "opens your browser"),
+            Choice::new("Back", ""),
+        ],
+    );
+    if tui.pick(notice)? != Some((0, false)) {
+        return Ok(None);
+    }
+    let client = client_for_requests()?;
+    let waiting = Picker::new(
+        "Sign in in your browser",
+        "Smith goes on when you're done there. If the browser didn't open, go back and run `smith login chatgpt` in \
+         a terminal: it prints the address.",
+        vec![Choice::new("Cancel", "")],
+    );
+    let work = async {
+        let account = client.login(crate::open_browser, BROWSER_WAIT).await?;
+        Ok::<_, smith_oauth::chatgpt::Error>((account, client.models().await?))
+    };
+    let Ok(done) = tui.pick_or(waiting, work)? else {
+        return Ok(None);
+    };
+    let problem = match done {
+        Ok((account, models)) if !models.is_empty() => {
+            let choices = models
+                .iter()
+                .map(|(model, label)| Choice::new(model, label))
+                .collect();
+            let picker = Picker::new(
+                "Choose a model",
+                format!(
+                    "{FIRST_USE} (signed in{}). /model switches later.",
+                    as_whom(&account)
+                ),
+                choices,
+            )
+            .with_filter();
+            let Some((index, _)) = tui.pick(picker)? else {
+                return Ok(None);
+            };
+            let (model, label) = &models[index];
+            return Ok(Some(Found {
+                id: format!("{}/{model}", smith_config::CHATGPT_PROVIDER),
+                detail: label.clone(),
+                context_window: None,
+                new_provider: None,
+                loaded: false,
+            }));
+        }
+        Ok(_) => "You're signed in, but OpenAI lists no models for your plan.".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    tui.pick(Picker::new(
+        "Signing in didn't work",
+        problem,
+        vec![Choice::new("Back", "")],
+    ))?;
+    Ok(None)
 }
 
 /// Asks for an API key for `hosted`, checks it by listing the provider's models, and lets the user pick one.
@@ -455,13 +550,14 @@ mod tests {
     #[test]
     fn with_nothing_found_the_picker_still_offers_api_keys() {
         let config = Config::default();
-        let picks: Vec<SetupPick> = setup_choices(&config, &[])
+        let picks: Vec<SetupPick> = setup_choices(&config, &[], true)
             .into_iter()
             .map(|(p, _)| p)
             .collect();
         assert_eq!(
             picks,
             [
+                SetupPick::ChatGpt,
                 SetupPick::Key(Hosted::Anthropic),
                 SetupPick::Key(Hosted::Openai),
                 SetupPick::Key(Hosted::Gemini),
@@ -481,7 +577,7 @@ mod tests {
             new_provider: None,
             loaded: true,
         }];
-        let lines = setup_choices(&config, &found);
+        let lines = setup_choices(&config, &found, false);
         assert_eq!(lines[0].0, SetupPick::Model(0));
         assert_eq!(lines[0].1.label, "ollama/qwen3");
         assert!(

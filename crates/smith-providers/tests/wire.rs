@@ -30,6 +30,7 @@ fn provider_with_api(
         kind,
         base_url: Some(url.to_owned()),
         api_key: with_key.then(|| SecretRef::Env("K".into())),
+        auth: None,
         api,
         models: Default::default(),
     };
@@ -369,6 +370,7 @@ async fn connection_refused_is_a_network_error() {
         kind: ProviderKind::OpenaiCompatible,
         base_url: Some(url),
         api_key: None,
+        auth: None,
         api: None,
         models: Default::default(),
     };
@@ -395,6 +397,7 @@ fn build_requires_keys_for_hosted_providers() {
             kind,
             base_url: None,
             api_key: None,
+            auth: None,
             api: None,
             models: Default::default(),
         };
@@ -408,6 +411,7 @@ fn build_requires_keys_for_hosted_providers() {
         kind: ProviderKind::OpenaiCompatible,
         base_url: None,
         api_key: None,
+        auth: None,
         api: None,
         models: Default::default(),
     };
@@ -420,6 +424,7 @@ fn build_requires_keys_for_hosted_providers() {
         kind: ProviderKind::Anthropic,
         base_url: None,
         api_key: Some(SecretRef::Env("K".into())),
+        auth: None,
         api: None,
         models: Default::default(),
     };
@@ -462,6 +467,7 @@ async fn a_server_that_never_answers_times_out_without_retrying() {
         kind: ProviderKind::OpenaiCompatible,
         base_url: Some(server.url.clone()),
         api_key: None,
+        auth: None,
         api: None,
         models: Default::default(),
     };

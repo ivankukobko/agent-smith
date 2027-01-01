@@ -229,6 +229,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -2901,7 +2902,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -3036,7 +3037,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -3419,6 +3420,7 @@ dependencies = [
  "smith-config",
  "smith-core",
  "smith-mcp",
+ "smith-oauth",
  "smith-policy",
  "smith-providers",
  "smith-sandbox",
@@ -3477,16 +3479,35 @@ version = "0.16.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
- "getrandom 0.4.4",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "smith-config",
+ "smith-oauth",
  "smith-policy",
  "smith-sandbox",
  "smith-testkit",
  "smith-tools",
+ "smith-util",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "smith-oauth"
+version = "0.16.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smith-testkit",
  "smith-util",
  "tempfile",
  "thiserror 2.0.21",
@@ -3517,8 +3538,10 @@ dependencies = [
  "serde",
  "serde_json",
  "smith-config",
+ "smith-oauth",
  "smith-testkit",
  "smith-util",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -4239,6 +4262,12 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"

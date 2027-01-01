@@ -19,6 +19,7 @@ mod hardgit;
 mod hosted;
 mod models;
 mod setup;
+mod signin;
 mod trust;
 mod tui;
 mod update;
@@ -170,6 +171,16 @@ enum Command {
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
+    },
+    /// Use OpenAI's models on your ChatGPT plan instead of an API key: signs in through the browser.
+    Login {
+        #[arg(default_value = "chatgpt")]
+        service: signin::Service,
+    },
+    /// Sign out again: ends the sign-in at OpenAI and removes it from this machine.
+    Logout {
+        #[arg(default_value = "chatgpt")]
+        service: signin::Service,
     },
     /// List the saved conversations of every workspace, or delete one.
     Sessions {
@@ -376,6 +387,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Doctor { offline }) => return doctor::doctor(&mut out, &opts, offline),
         Some(Command::Mcp { command }) => mcp(&mut out, &opts, command)?,
         Some(Command::Secret { command }) => return secret(&mut out, command),
+        Some(Command::Login { service }) => signin::login(&mut out, service)?,
+        Some(Command::Logout { service }) => signin::logout(&mut out, service)?,
         Some(Command::Sessions { command }) => return sessions(&mut out, command),
         None => unreachable!("handled above"),
     }
@@ -766,7 +779,7 @@ fn mcp_login(out: &mut impl Write, server: &smith_mcp::ServerConfig, login: bool
 }
 
 /// Opens `url` in the default browser, if there is one.
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     let mut command = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else if cfg!(windows) {

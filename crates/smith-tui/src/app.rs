@@ -259,6 +259,17 @@ pub struct Status {
     pub effort: Option<smith_config::Effort>,
     /// The level the user gave the workspace; shown unless it is the usual one.
     pub level: smith_config::TrustLevel,
+    /// The providers that run on the user's ChatGPT plan, which is shown next to their models.
+    pub plan_providers: Vec<String>,
+}
+
+impl Status {
+    /// Whether the model is used on the user's ChatGPT plan.
+    pub fn on_plan(&self) -> bool {
+        self.model
+            .split_once('/')
+            .is_some_and(|(provider, _)| self.plan_providers.iter().any(|p| p == provider))
+    }
 }
 
 /// A local model server, as the footer shows it.

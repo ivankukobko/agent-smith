@@ -315,6 +315,30 @@ impl Tui {
         runtime.block_on(pick_on_with(terminal, stream, picker, *appearance))
     }
 
+    /// [`Self::pick`] while `work` goes on: `Ok` with its result if that comes first, `Err` with the choice (`None`:
+    /// cancelled) if the user makes one, which drops `work`.
+    #[allow(clippy::type_complexity)]
+    pub fn pick_or<F: std::future::Future>(
+        &mut self,
+        picker: Picker,
+        work: F,
+    ) -> io::Result<Result<F::Output, Option<(usize, bool)>>> {
+        let Self {
+            runtime,
+            terminal,
+            events,
+            appearance,
+            ..
+        } = self;
+        let stream = events.get_or_insert_with(EventStream::new);
+        runtime.block_on(async {
+            tokio::select! {
+                done = work => Ok(Ok(done)),
+                picked = pick_on_with(terminal, stream, picker, *appearance) => Ok(Err(picked?)),
+            }
+        })
+    }
+
     /// A full-screen input for a secret, such as an API key. `None`: the user went back.
     pub fn ask_secret(&mut self, input: SecretInput) -> io::Result<Option<String>> {
         let Self {

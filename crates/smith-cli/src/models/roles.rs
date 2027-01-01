@@ -67,6 +67,12 @@ fn local_server(config: &Config, id: &str) -> Option<u16> {
 /// parts of itself elsewhere, and that one local server has to run several models.
 pub(crate) fn notices(config: &Config, chat: &str) -> Vec<String> {
     let mut notices = Vec::new();
+    if std::iter::once(chat)
+        .chain(config.models.set().map(|(_, id)| id))
+        .any(|id| crate::signin::on_plan(config, id))
+    {
+        notices.push(crate::signin::plan_notice());
+    }
     if local_server(config, chat).is_some() {
         let away: Vec<String> = config
             .models
