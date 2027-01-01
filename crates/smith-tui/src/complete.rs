@@ -27,6 +27,7 @@ pub struct Completion {
 /// The slash commands and what they do. Each works without an argument; the description says what one adds.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("model", "pick a model · /model <provider/model>"),
+    ("provider", "set up another model provider · /provider add"),
     (
         "mode",
         "list modes · /mode plan|read-only|ask|auto-edit|auto",

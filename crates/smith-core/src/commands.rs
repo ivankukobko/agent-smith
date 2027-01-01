@@ -151,7 +151,7 @@ impl CustomCommand {
 }
 
 /// Words of `args`, with `"…"` or `'…'` grouping words.
-pub(crate) fn split_args(args: &str) -> Vec<String> {
+pub fn split_args(args: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;

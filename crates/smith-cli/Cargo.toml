@@ -33,6 +33,7 @@ smith-util.workspace = true
 tokio.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
+url.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true

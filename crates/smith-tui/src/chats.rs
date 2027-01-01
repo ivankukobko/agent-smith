@@ -193,6 +193,8 @@ pub(crate) enum Control {
         label: String,
     },
     OpenEditor,
+    /// `/provider add`.
+    AddProvider,
     /// Continue this saved conversation in this chat (`/resume`).
     Resume(String),
     /// Open this saved conversation in a new chat (the panel).
@@ -378,6 +380,7 @@ pub(crate) fn dispatch(chat: &mut Chat, action: app::Action) -> Control {
         app::Action::TogglePanel => return Control::TogglePanel,
         app::Action::ResizePanel(resize) => return Control::ResizePanel(resize),
         app::Action::Copy { text, label } => return Control::Copy { text, label },
+        app::Action::AddProvider => return Control::AddProvider,
         app::Action::OpenEditor => return Control::OpenEditor,
         app::Action::NextChat(forward) => return Control::Next(forward),
         app::Action::CloseChat => return Control::Close,

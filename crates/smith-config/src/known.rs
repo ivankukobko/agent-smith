@@ -85,10 +85,11 @@ const OPENAI: &[(&str, KnownModel)] = &[(
 )];
 
 /// The built-in entry for `model` on a `kind` provider, if any. Dated ids (`claude-haiku-4-5-20251001`,
-/// `gpt-5.2-2025-12-11`) and `-latest` match their alias.
+/// `gpt-5.2-2025-12-11`), `-latest` and the clouds' spellings (`anthropic.claude-…` on Bedrock, `…@20251001` on
+/// Vertex) match their alias.
 pub fn known_model(kind: ProviderKind, model: &str) -> Option<KnownModel> {
     let table = match kind {
-        ProviderKind::Anthropic => ANTHROPIC,
+        ProviderKind::Anthropic | ProviderKind::Vertex => ANTHROPIC,
         ProviderKind::Openai => OPENAI,
         ProviderKind::OpenaiCompatible | ProviderKind::Gemini => return None,
     };
@@ -97,10 +98,11 @@ pub fn known_model(kind: ProviderKind, model: &str) -> Option<KnownModel> {
 }
 
 fn alias(model: &str) -> &str {
-    let id = model.strip_suffix("-latest").unwrap_or(model);
+    let id = model.strip_prefix("anthropic.").unwrap_or(model);
+    let id = id.strip_suffix("-latest").unwrap_or(id);
     let is_digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
-    // -YYYYMMDD
-    if let Some((head, tail)) = id.rsplit_once('-')
+    // -YYYYMMDD, @YYYYMMDD
+    if let Some((head, tail)) = id.rsplit_once(['-', '@'])
         && is_digits(tail, 8)
     {
         return head;
@@ -151,5 +153,15 @@ mod tests {
         );
         // A proxy or local server sets its own prices.
         assert_eq!(known_model(ProviderKind::OpenaiCompatible, "gpt-5.2"), None);
+        let opus = known_model(ProviderKind::Anthropic, "claude-opus-5-5");
+        assert_eq!(
+            known_model(ProviderKind::Anthropic, "anthropic.claude-opus-5-5"),
+            opus
+        );
+        let haiku = known_model(ProviderKind::Anthropic, "claude-haiku-4-5");
+        assert_eq!(
+            known_model(ProviderKind::Vertex, "claude-haiku-4-5@20251001"),
+            haiku
+        );
     }
 }

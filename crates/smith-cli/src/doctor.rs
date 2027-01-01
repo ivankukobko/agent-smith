@@ -279,31 +279,43 @@ async fn check_provider(
         findings.push((bad, format!("{name}: needs base_url")));
         return;
     };
-    let key = match &provider.api_key {
-        None if provider.kind != ProviderKind::OpenaiCompatible => {
-            findings.push((
-                bad,
-                format!("{name}: needs api_key, e.g. \"${{env:...}}\" or \"keyring:{name}\""),
-            ));
-            return;
-        }
-        None => None,
-        Some(reference) => match reference.resolve() {
-            Ok(secret) => Some((reference, secret)),
-            Err(e) => {
-                findings.push((bad, format!("{name}: api_key: {e}")));
-                return;
-            }
-        },
+    if provider.needs_key() && provider.api_key.is_none() && provider.api_key_command.is_empty() {
+        findings.push((
+            bad,
+            format!("{name}: needs api_key, e.g. \"${{env:...}}\" or \"keyring:{name}\""),
+        ));
+        return;
+    }
+    if let Some(Err(e)) = provider.api_key.as_ref().map(SecretRef::resolve) {
+        findings.push((bad, format!("{name}: api_key: {e}")));
+        return;
+    }
+    let key_note = match (&provider.api_key, provider.api_key_command.first()) {
+        (Some(reference), _) => format!(", key from {}", describe_ref(reference)),
+        (None, Some(program)) => format!(", key from {program}"),
+        (None, None) => String::new(),
     };
-    let key_note = key
-        .as_ref()
-        .map(|(r, _)| format!(", key from {}", describe_ref(r)))
-        .unwrap_or_default();
+    let has_key = !key_note.is_empty();
     if offline {
         findings.push((
             Level::Ok,
             format!("{name}: {base}{key_note} (not contacted: --offline)"),
+        ));
+        return;
+    }
+    let headers = match smith_providers::credentials(name, provider, SecretRef::resolve).await {
+        Ok(headers) => headers,
+        Err(e) => {
+            findings.push((bad, format!("{name}: {e}")));
+            return;
+        }
+    };
+    if provider.kind == ProviderKind::Vertex {
+        findings.push((
+            Level::Ok,
+            format!(
+                "{name}: {base}{key_note} (not contacted: Vertex has no list of models to ask for)"
+            ),
         ));
         return;
     }
@@ -318,24 +330,15 @@ async fn check_provider(
         findings.push((Level::Warn, format!("{name}: couldn't make an HTTP client")));
         return;
     };
-    let (url, request) = match provider.kind {
-        ProviderKind::Anthropic => {
-            let url = format!("{base}/v1/models");
-            let mut request = client.get(&url).header("anthropic-version", "2023-06-01");
-            if let Some((_, secret)) = &key {
-                request = request.header("x-api-key", secret.expose());
-            }
-            (url, request)
-        }
-        _ => {
-            let url = format!("{base}/models");
-            let mut request = client.get(&url);
-            if let Some((_, secret)) = &key {
-                request = request.bearer_auth(secret.expose());
-            }
-            (url, request)
-        }
+    let url = match provider.kind {
+        ProviderKind::Anthropic => format!("{base}/v1/models"),
+        _ => format!("{base}/models"),
     };
+    let mut request = client.get(&url);
+    if provider.kind == ProviderKind::Anthropic {
+        request = request.header("anthropic-version", "2023-06-01");
+    }
+    let request = request.headers(headers);
     let response = match request.send().await {
         Ok(response) => response,
         Err(e) if e.is_connect() && local && !is_default => {
@@ -357,7 +360,7 @@ async fn check_provider(
             return;
         }
     };
-    let (level, text) = http_finding(response.status().as_u16(), key.is_some());
+    let (level, text) = http_finding(response.status().as_u16(), has_key);
     findings.push((
         if level == Level::Fail { bad } else { level },
         format!("{name}: {base}{key_note}: {text}"),

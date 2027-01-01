@@ -7,22 +7,77 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::Value;
+use smith_config::AuthHeader;
 use smith_oauth::chatgpt::{self, ChatGpt};
 
+use crate::key_command::KeyCommand;
 use crate::sse::{SseEvent, SseParser};
 use crate::{EventStream, HttpOptions, ProviderError, StreamEvent};
 
 const MAX_ERROR_BODY: usize = 2000;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
+/// A key that is fetched for each request, in place of a fixed one in the headers.
+#[derive(Debug, Clone)]
+enum Fetched {
+    SignIn(Arc<ChatGpt>),
+    Command {
+        command: Arc<KeyCommand>,
+        header: AuthHeader,
+        /// The provider's name, for errors.
+        provider: String,
+    },
+}
+
+impl Fetched {
+    /// The header to send and the key in it. `refused`: a key the server didn't take, so another one.
+    async fn get(
+        &self,
+        refused: Option<&str>,
+    ) -> Result<(HeaderName, HeaderValue, String), ProviderError> {
+        match self {
+            Fetched::SignIn(sign_in) => {
+                let token = sign_in.access_token(refused).await.map_err(sign_in_error)?;
+                let (name, value) = key_header(AuthHeader::Authorization, &token)
+                    .ok_or_else(|| ProviderError::Plan("the saved sign-in is damaged".into()))?;
+                Ok((name, value, token))
+            }
+            Fetched::Command {
+                command,
+                header,
+                provider,
+            } => {
+                let wrong =
+                    |e| ProviderError::Config(format!("providers.{provider}.api_key_command: {e}"));
+                let key = command.key(refused).await.map_err(wrong)?;
+                let (name, value) = key_header(*header, &key)
+                    .ok_or_else(|| wrong("the key can't be sent in a header".to_owned()))?;
+                Ok((name, value, key))
+            }
+        }
+    }
+}
+
+/// `key` as the header `header`, unless it has characters a header can't carry.
+pub(crate) fn key_header(header: AuthHeader, key: &str) -> Option<(HeaderName, HeaderValue)> {
+    let mut value = match header {
+        AuthHeader::Authorization => HeaderValue::from_str(&format!("Bearer {key}")),
+        AuthHeader::XApiKey | AuthHeader::ApiKey => HeaderValue::from_str(key),
+    }
+    .ok()?;
+    value.set_sensitive(true);
+    Some((HeaderName::from_static(header.as_str()), value))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Http {
     client: reqwest::Client,
     options: HttpOptions,
-    /// The sign-in whose token goes with each request, in place of a fixed key in the headers.
-    sign_in: Option<Arc<ChatGpt>>,
+    /// Sent with every request: the configured headers, and the key when it is a fixed one.
+    fixed: HeaderMap,
+    fetched: Option<Fetched>,
 }
 
 impl Http {
@@ -36,14 +91,50 @@ impl Http {
         Ok(Self {
             client,
             options,
-            sign_in: None,
+            fixed: HeaderMap::new(),
+            fetched: None,
         })
     }
 
     /// The same, sending `sign_in`'s token with each request.
     pub(crate) fn signed_in(mut self, sign_in: Arc<ChatGpt>) -> Self {
-        self.sign_in = Some(sign_in);
+        self.fetched = Some(Fetched::SignIn(sign_in));
         self
+    }
+
+    /// The same, sending these headers with each request.
+    pub(crate) fn with_headers(mut self, headers: HeaderMap) -> Self {
+        self.fixed = headers;
+        self
+    }
+
+    /// The same, sending the key that `command` prints with each request.
+    pub(crate) fn with_key_command(
+        mut self,
+        provider: &str,
+        command: Arc<KeyCommand>,
+        header: AuthHeader,
+    ) -> Self {
+        self.fetched = Some(Fetched::Command {
+            command,
+            header,
+            provider: provider.to_owned(),
+        });
+        self
+    }
+
+    fn on_plan(&self) -> bool {
+        matches!(self.fetched, Some(Fetched::SignIn(_)))
+    }
+
+    /// The configured headers and the key, as a request sends them.
+    pub(crate) async fn credentials(&self) -> Result<HeaderMap, ProviderError> {
+        let mut headers = self.fixed.clone();
+        if let Some(fetched) = &self.fetched {
+            let (name, value, _) = fetched.get(None).await?;
+            headers.insert(name, value);
+        }
+        Ok(headers)
     }
 
     /// POSTs `body` and returns the provider's event stream, retrying transient failures before it starts.
@@ -75,22 +166,18 @@ impl Http {
                 .map_err(|e| ProviderError::Protocol(format!("encoding request: {e}")))?,
         );
         let mut headers = headers;
+        // In place of smith's own of the same name, not next to them.
+        headers.extend(self.fixed.clone());
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let mut attempt = 0;
-        // The token OpenAI refused, once: the next request goes with a renewed one.
+        // The key the server refused, once: the next request goes with a renewed one.
         let mut refused: Option<String> = None;
         loop {
             let mut token = None;
-            if let Some(sign_in) = &self.sign_in {
-                let current = sign_in
-                    .access_token(refused.as_deref())
-                    .await
-                    .map_err(sign_in_error)?;
-                let mut value = HeaderValue::from_str(&format!("Bearer {current}"))
-                    .map_err(|_| ProviderError::Plan("the saved sign-in is damaged".into()))?;
-                value.set_sensitive(true);
-                headers.insert(AUTHORIZATION, value);
-                token = Some(current);
+            if let Some(fetched) = &self.fetched {
+                let (name, value, key) = fetched.get(refused.as_deref()).await?;
+                headers.insert(name, value);
+                token = Some(key);
             }
             let send = self
                 .client
@@ -113,7 +200,7 @@ impl Http {
                     continue;
                 }
                 // On a plan, what the error says decides whether to ask again, not its status alone.
-                Ok(resp) if self.sign_in.is_some() => {
+                Ok(resp) if self.on_plan() => {
                     let status = resp.status().as_u16();
                     let wait = retry_after(resp.headers()).unwrap_or_else(|| backoff(attempt));
                     let body = error_body(resp, self.options.idle_timeout).await;

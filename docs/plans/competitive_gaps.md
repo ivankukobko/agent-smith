@@ -2,7 +2,7 @@
 
 [← Architecture](../ARCHITECTURE.md)
 
-Status: phases 0 to 2 done, the rest proposed. Code checked at `31e01f9`, provider pages read on 2026-12-31.
+Status: phases 0 to 7 done, phase 8 proposed. Code checked at `31e01f9`, provider pages read on 2026-12-31.
 
 Out of scope for now: a VS Code extension, a Homebrew tap, signed and notarized binaries, Windows sandboxing.
 
@@ -149,7 +149,7 @@ network on; `read_deny` holds in `open`.
 
 *(done)* As described below, except: the file tools ask before changing other programs' settings instead of refusing
 (a `write_deny` default can't be removed by the user), and the list of skills is cut to fit a small context window.
-`smith skills add` is not started.
+`smith skills add` is done too: nothing is checked out, and the files are read from git's own store.
 
 - **Skills** from `.agents/skills` and `.claude/skills`, in the project and in the home directory. The Agent Skills
   guide recommends `.agents/skills` for sharing between clients. For one name, the project beats the user, and then
@@ -167,6 +167,21 @@ Installing skills from a git URL (`smith skills add`) can follow, going through 
 first. A marketplace isn't planned.
 
 ## Phase 3: cloud providers
+
+*(done)* As described below, together with most of an older plan from December
+([PR 9](https://github.com/ivankukobko/agent-smith/pull/9)). **No service has been tried with a real account yet.** Where
+the two plans differed, this one won:
+
+| | December plan | Built |
+|---|---|---|
+| A program that prints the key | `token_command`, in the sandbox | `api_key_command`, outside it: `gcloud`, `az` and password managers need the network and the user's sign-ins |
+| Who can set it | the user's config | the same, and not even a trusted project |
+| Headers for a gateway | `headers` | the same, plus `auth_header` for the key's own |
+| Adding a provider in the terminal UI | `/provider add`, and a line in `/model` | the same, plus the clouds, and in the first-run list |
+| Browser sign-in for a company's gateway | its phase 4 | not built: it depends on what a gateway accepts. A sign-in helper that prints a token works with `api_key_command` |
+
+There is no `kind = "bedrock"`: `/provider add` writes the plain form. Vertex has a kind of its own because its requests
+differ.
 
 | Service | Endpoint | Work |
 |---|---|---|

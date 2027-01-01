@@ -8,11 +8,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::BoxStream;
-use smith_config::{ProviderConfig, ProviderKind, Secret, SecretError, SecretRef, WireApi};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use smith_config::{
+    ProviderConfig, ProviderKind, Secret, SecretError, SecretRef, WireApi, expand_secrets_with,
+};
 use smith_oauth::chatgpt::ChatGpt;
 
 mod anthropic;
 mod http;
+mod key_command;
 pub mod mock;
 mod openai;
 mod responses;
@@ -91,7 +95,7 @@ pub fn default_base_url(kind: ProviderKind) -> Option<&'static str> {
         ProviderKind::Anthropic => Some(ANTHROPIC_URL),
         ProviderKind::Openai => Some(OPENAI_URL),
         ProviderKind::Gemini => Some(GEMINI_OPENAI_URL),
-        ProviderKind::OpenaiCompatible => None,
+        ProviderKind::OpenaiCompatible | ProviderKind::Vertex => None,
     }
 }
 
@@ -106,10 +110,80 @@ pub fn chatgpt_provider(
     Ok(Arc::new(ResponsesProvider::new(
         name,
         base,
-        None,
         OpenAiFlavor::ChatGpt,
         http,
     )))
+}
+
+/// An HTTP client that sends what `config` says: its key, fixed or printed by a program, and its headers.
+fn http_for(
+    name: &str,
+    config: &ProviderConfig,
+    options: HttpOptions,
+    resolve: impl Fn(&SecretRef) -> Result<Secret, SecretError>,
+) -> Result<http::Http, ProviderError> {
+    if config.uses_chatgpt() {
+        return Err(ProviderError::Config(format!(
+            "providers.{name} uses a ChatGPT sign-in, which isn't available here"
+        )));
+    }
+    let mut headers = HeaderMap::new();
+    for (header, value) in &config.headers {
+        let wrong = |why: String| {
+            ProviderError::Config(format!("providers.{name}.headers.{header}: {why}"))
+        };
+        let value = expand_secrets_with(value, &resolve).map_err(|e| wrong(e.to_string()))?;
+        let mut sent = HeaderValue::from_str(value.expose())
+            .map_err(|_| wrong("the value can't be sent in a header".into()))?;
+        sent.set_sensitive(true);
+        let header = HeaderName::from_bytes(header.as_bytes())
+            .map_err(|_| wrong("that isn't a header name".into()))?;
+        headers.insert(header, sent);
+    }
+    let http = http::Http::new(options)?;
+    if !config.api_key_command.is_empty() {
+        let command = key_command::KeyCommand::shared(&config.api_key_command);
+        return Ok(http
+            .with_headers(headers)
+            .with_key_command(name, command, config.key_header()));
+    }
+    match &config.api_key {
+        Some(reference) => {
+            let key = resolve(reference)
+                .map_err(|e| ProviderError::Config(format!("providers.{name}.api_key: {e}")))?;
+            let (header, value) =
+                http::key_header(config.key_header(), key.expose()).ok_or_else(|| {
+                    ProviderError::Config(format!(
+                        "providers.{name}: API key is not a valid header value"
+                    ))
+                })?;
+            headers.insert(header, value);
+        }
+        None if config.needs_key() => {
+            return Err(ProviderError::Config(format!(
+                "providers.{name} needs api_key (e.g. \"${{env:...}}\") or api_key_command"
+            )));
+        }
+        None => {}
+    }
+    Ok(http.with_headers(headers))
+}
+
+/// The headers a request to the provider carries, its key included: for checking a setup without a model. Runs
+/// `api_key_command` when there is one.
+pub async fn credentials(
+    name: &str,
+    config: &ProviderConfig,
+    resolve: impl Fn(&SecretRef) -> Result<Secret, SecretError>,
+) -> Result<HeaderMap, ProviderError> {
+    http_for(name, config, HttpOptions::default(), resolve)?
+        .credentials()
+        .await
+}
+
+/// The key that `api_key_command` prints, run at most every few minutes.
+pub async fn printed_key(command: &[String]) -> Result<String, String> {
+    key_command::KeyCommand::shared(command).key(None).await
 }
 
 /// Builds a provider from config. `resolve` turns secret references into values (injected for tests).
@@ -119,76 +193,27 @@ pub fn build_provider(
     options: HttpOptions,
     resolve: impl Fn(&SecretRef) -> Result<Secret, SecretError>,
 ) -> Result<Arc<dyn LlmProvider>, ProviderError> {
-    let key = |required: bool| -> Result<Option<Secret>, ProviderError> {
-        match &config.api_key {
-            Some(r) => resolve(r)
-                .map(Some)
-                .map_err(|e| ProviderError::Config(format!("providers.{name}.api_key: {e}"))),
-            None if required => Err(ProviderError::Config(format!(
-                "providers.{name} needs api_key (e.g. \"${{env:...}}\")"
-            ))),
-            None => Ok(None),
-        }
+    let http = http_for(name, config, options, resolve)?;
+    let base = config
+        .base_url
+        .as_deref()
+        .or(default_base_url(config.kind))
+        .map(|u| u.trim_end_matches('/').to_owned())
+        .ok_or_else(|| ProviderError::Config(format!("providers.{name} needs base_url")))?;
+    let flavor = match config.kind {
+        ProviderKind::Openai => OpenAiFlavor::OpenAi,
+        _ => OpenAiFlavor::Compatible,
     };
-    let base = |default: Option<&str>| -> Result<String, ProviderError> {
-        config
-            .base_url
-            .as_deref()
-            .or(default)
-            .map(|u| u.trim_end_matches('/').to_owned())
-            .ok_or_else(|| ProviderError::Config(format!("providers.{name} needs base_url")))
-    };
-    if config.uses_chatgpt() {
-        return Err(ProviderError::Config(format!(
-            "providers.{name} uses a ChatGPT sign-in, which isn't available here"
-        )));
-    }
-    let http = http::Http::new(options)?;
     Ok(match config.kind {
-        ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(
-            name,
-            base(Some(ANTHROPIC_URL))?,
-            key(true)?,
-            http,
-        )),
-        ProviderKind::Openai if config.api == Some(WireApi::Responses) => {
-            Arc::new(ResponsesProvider::new(
-                name,
-                base(Some(OPENAI_URL))?,
-                key(true)?,
-                OpenAiFlavor::OpenAi,
-                http,
-            ))
+        ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(name, base, http)),
+        ProviderKind::Vertex => Arc::new(AnthropicProvider::vertex(name, base, http)),
+        ProviderKind::Openai | ProviderKind::OpenaiCompatible
+            if config.api == Some(WireApi::Responses) =>
+        {
+            Arc::new(ResponsesProvider::new(name, base, flavor, http))
         }
-        ProviderKind::Openai => Arc::new(OpenAiProvider::new(
-            name,
-            base(Some(OPENAI_URL))?,
-            key(true)?,
-            OpenAiFlavor::OpenAi,
-            http,
-        )),
-        ProviderKind::Gemini => Arc::new(OpenAiProvider::new(
-            name,
-            base(Some(GEMINI_OPENAI_URL))?,
-            key(true)?,
-            OpenAiFlavor::Compatible,
-            http,
-        )),
-        ProviderKind::OpenaiCompatible if config.api == Some(WireApi::Responses) => {
-            Arc::new(ResponsesProvider::new(
-                name,
-                base(None)?,
-                key(false)?,
-                OpenAiFlavor::Compatible,
-                http,
-            ))
+        ProviderKind::Openai | ProviderKind::OpenaiCompatible | ProviderKind::Gemini => {
+            Arc::new(OpenAiProvider::new(name, base, flavor, http))
         }
-        ProviderKind::OpenaiCompatible => Arc::new(OpenAiProvider::new(
-            name,
-            base(None)?,
-            key(false)?,
-            OpenAiFlavor::Compatible,
-            http,
-        )),
     })
 }

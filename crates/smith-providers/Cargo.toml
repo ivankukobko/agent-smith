@@ -19,9 +19,10 @@ smith-config.workspace = true
 smith-oauth.workspace = true
 smith-util.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "time"] }
 
 [dev-dependencies]
+dunce.workspace = true
 tempfile.workspace = true
 smith-testkit.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

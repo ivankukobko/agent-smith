@@ -8,6 +8,7 @@ mod chats;
 pub mod clipboard;
 mod complete;
 mod context_view;
+mod dialogs;
 mod diffview;
 mod draw_overlays;
 mod editor;
@@ -32,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{Event, EventStream, MouseButton, MouseEventKind};
-use futures_util::future::{self, BoxFuture};
+use futures_util::future::{self, BoxFuture, LocalBoxFuture};
 use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
@@ -57,6 +58,7 @@ pub use app::{App, Entry, PanelResize, Status, ToolState, TranscriptSearch, Work
 pub use appearance::Appearance;
 pub use approvals::{Approvals, approvals};
 pub use clipboard::Clipboard;
+pub use dialogs::Dialogs;
 pub use picker::{Picked, Picker, SecretInput, Typed};
 pub use toast::{Toast, ToastKind};
 pub use viewer::{LineKind, Viewer, ViewerAction};
@@ -104,6 +106,15 @@ pub trait Host: SessionHost {
     ) -> BoxFuture<'static, Result<(String, bool), String>> {
         let _ = command;
         Box::pin(async { Err("worktrees aren't available here".into()) })
+    }
+    /// `/provider add`: sets up a model provider through `ui` and saves it. Returns the model to use now, or `None`
+    /// when the user went back.
+    fn add_provider<'a>(
+        &'a self,
+        ui: &'a mut dyn Dialogs,
+    ) -> LocalBoxFuture<'a, Result<Option<String>, String>> {
+        let _ = ui;
+        Box::pin(async { Err("adding a provider isn't available here".into()) })
     }
     /// How long to wait between checks of the model's server while idle; `None` for no background checks.
     fn server_check_every(&self) -> Option<Duration> {
@@ -350,6 +361,23 @@ impl Tui {
         } = self;
         let stream = events.get_or_insert_with(EventStream::new);
         runtime.block_on(ask_secret_on_with(terminal, stream, input, *appearance))
+    }
+
+    /// Runs `steps`, which asks its questions full-screen.
+    pub fn with_dialogs<T>(&mut self, steps: impl AsyncFnOnce(&mut dyn Dialogs) -> T) -> T {
+        let Self {
+            runtime,
+            terminal,
+            events,
+            appearance,
+            ..
+        } = self;
+        let mut screen = dialogs::Screen {
+            terminal,
+            input: events.get_or_insert_with(EventStream::new),
+            appearance: *appearance,
+        };
+        runtime.block_on(steps(&mut screen))
     }
 
     /// The chat, until the user quits.
@@ -1169,6 +1197,28 @@ where
                 .app
                 .toast(ToastKind::Warn, "clipboard isn't available here"),
         },
+        Control::AddProvider => {
+            // Full-screen until it is done: the other chats' work goes on, and what they ask waits.
+            let chat = &mut chats[*active];
+            let Some(host) = chat.host.clone() else {
+                chat.app
+                    .toast(ToastKind::Warn, "adding a provider isn't available here");
+                return Ok(false);
+            };
+            let mut screen = dialogs::Screen {
+                terminal,
+                input,
+                appearance: chat.app.appearance,
+            };
+            match host.add_provider(&mut screen).await {
+                Ok(Some(id)) => chat.send(Job::SwitchModel { id, save: false }),
+                Ok(None) => {}
+                Err(e) => chat
+                    .app
+                    .entries
+                    .push(Entry::Error(format!("can't add the provider: {e}"))),
+            }
+        }
         Control::OpenEditor => {
             open_in_editor(terminal, input, &mut chats[*active].app, live_terminal).await;
         }

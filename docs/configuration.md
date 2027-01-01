@@ -51,6 +51,10 @@ smith secret check anthropic
 smith secret delete anthropic
 ```
 
+For keys that expire or live in a password manager, `api_key_command` names a program that prints one: see
+[keys that expire](models.md#keys-that-expire). It runs outside the sandbox, so only your own config can set it, never a
+project's, trusted or not.
+
 OpenAI's models also work without a key, on [your ChatGPT plan](models.md#your-chatgpt-plan).
 
 On Linux, `secret-tool store --label=x service agent-smith username anthropic` works too.

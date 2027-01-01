@@ -19,7 +19,9 @@ things are the way they are.
 ## Rules that keep it safe
 
 - **One choke point.** Every tool call goes through `Session::execute` → `Policy::authorize` → the sandbox. Don't
-  add a path that runs a tool, a command or a hook around it.
+  add a path that runs a tool, a command or a hook around it. The one exception is a provider's `api_key_command`
+  (`crates/smith-providers/src/key_command.rs`): it runs outside the sandbox because it needs the user's sign-ins, so
+  only the user's config may set it, never a project's, and nothing from the model may reach it.
 - **Untrusted input everywhere.** Model output, tool results, files in the workspace, `.agent-smith/` in a cloned
   repo, MCP servers and their descriptions are all attacker-controlled. A project's config may only narrow
   permissions until it is trusted (ADR 0005); a new config key needs a rule in `apply_untrusted` in

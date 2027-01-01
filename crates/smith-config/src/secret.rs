@@ -93,8 +93,16 @@ pub fn expand_secrets(
     value: &str,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Secret, SecretError> {
+    expand_secrets_with(value, |reference| reference.resolve_with(&env))
+}
+
+/// [`expand_secrets`], with `resolve` turning each reference into its value.
+pub fn expand_secrets_with(
+    value: &str,
+    resolve: impl Fn(&SecretRef) -> Result<Secret, SecretError>,
+) -> Result<Secret, SecretError> {
     if value.starts_with("keyring:") {
-        return value.parse::<SecretRef>()?.resolve_with(env);
+        return resolve(&value.parse()?);
     }
     let mut out = String::new();
     let mut rest = value;
@@ -103,7 +111,7 @@ pub fn expand_secrets(
         let after = &rest[start..];
         let end = after.find('}').ok_or(SecretError::NotAReference)?;
         let reference: SecretRef = after[..=end].parse()?;
-        out.push_str(reference.resolve_with(&env)?.expose());
+        out.push_str(resolve(&reference)?.expose());
         rest = &after[end + 1..];
     }
     out.push_str(rest);

@@ -200,6 +200,8 @@ enum SetupPick {
     ChatGpt,
     /// Paste an API key for a hosted provider.
     Key(Hosted),
+    /// A cloud or a gateway: [`crate::add_provider`].
+    Other,
     /// Look for local models again, after starting a server.
     LookAgain,
 }
@@ -229,6 +231,13 @@ fn setup_choices(config: &Config, found: &[Found], chatgpt: bool) -> Vec<(SetupP
             ));
         }
     }
+    lines.push((
+        SetupPick::Other,
+        Choice::new(
+            "Another provider…",
+            "Bedrock, Vertex AI, Azure, a company gateway",
+        ),
+    ));
     lines.push((
         SetupPick::LookAgain,
         Choice::new("Look again", "after starting Ollama or LM Studio"),
@@ -294,6 +303,34 @@ fn choose_model(
         let (chosen, key) = match lines[index].0 {
             SetupPick::Model(i) => (found[i].clone(), None),
             SetupPick::LookAgain => continue,
+            SetupPick::Other => {
+                let keys = crate::add_provider::Keyring;
+                let config = &loaded.config;
+                let added = tui.with_dialogs(async |ui| {
+                    crate::add_provider::add(ui, config, &path, &keys).await
+                });
+                let problem = match added {
+                    Ok(None) => continue,
+                    Ok(Some(added)) => {
+                        let chosen = Found {
+                            id: added.id(),
+                            detail: String::new(),
+                            context_window: None,
+                            new_provider: None,
+                            loaded: false,
+                        };
+                        models::save_default(&path, &chosen)?;
+                        return Ok(true);
+                    }
+                    Err(e) => format!("{e:#}"),
+                };
+                tui.pick(Picker::new(
+                    "Couldn't add the provider",
+                    problem,
+                    vec![Choice::new("Back", "")],
+                ))?;
+                continue;
+            }
             SetupPick::ChatGpt => match sign_in(tui)? {
                 Some(chosen) => (chosen, None),
                 None => continue,
@@ -561,6 +598,7 @@ mod tests {
                 SetupPick::Key(Hosted::Anthropic),
                 SetupPick::Key(Hosted::Openai),
                 SetupPick::Key(Hosted::Gemini),
+                SetupPick::Other,
                 SetupPick::LookAgain
             ]
         );

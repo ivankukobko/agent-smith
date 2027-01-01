@@ -208,13 +208,14 @@ impl Picker {
     }
 }
 
-/// A line of hidden text to type or paste, such as an API key. Only its length is ever shown.
+/// A line of text to type or paste. Hidden, as for an API key, unless [`Self::shown`]: only its length is shown then.
 #[derive(Clone)]
 pub struct SecretInput {
     pub title: String,
     /// Shown above the input.
     pub body: String,
     value: String,
+    shown: bool,
 }
 
 impl std::fmt::Debug for SecretInput {
@@ -250,7 +251,21 @@ impl SecretInput {
             title: title.into(),
             body: body.into(),
             value: String::new(),
+            shown: false,
         }
+    }
+
+    /// Text that isn't a secret: it is shown, may have spaces, and starts as `value`.
+    #[must_use]
+    pub fn shown(mut self, value: impl Into<String>) -> Self {
+        self.shown = true;
+        self.value = value.into();
+        self
+    }
+
+    /// The text so far, when it isn't a secret.
+    pub fn visible(&self) -> Option<&str> {
+        self.shown.then_some(self.value.as_str())
     }
 
     /// How many characters have been typed.
@@ -260,6 +275,11 @@ impl SecretInput {
 
     /// Pasted text. Keys have no spaces or line breaks, so those (a copied trailing newline) are dropped.
     pub fn paste(&mut self, text: &str) {
+        if self.shown {
+            let text = text.trim().chars().filter(|c| !c.is_control());
+            self.value.extend(text);
+            return;
+        }
         self.value.extend(
             text.chars()
                 .filter(|c| !c.is_whitespace() && !c.is_control()),
@@ -272,14 +292,18 @@ impl SecretInput {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Enter if !self.value.is_empty() => return Typed::Done(self.value.clone()),
+            KeyCode::Enter if !self.value.trim().is_empty() => {
+                return Typed::Done(self.value.trim().to_owned());
+            }
             KeyCode::Esc => return Typed::Cancelled,
             KeyCode::Char('c') if control => return Typed::Cancelled,
             KeyCode::Char('u') if control => self.value.clear(),
             KeyCode::Backspace => {
                 self.value.pop();
             }
-            KeyCode::Char(c) if !control && !c.is_whitespace() => self.value.push(c),
+            KeyCode::Char(c) if !control && (self.shown || !c.is_whitespace()) => {
+                self.value.push(c);
+            }
             _ => {}
         }
         Typed::Open

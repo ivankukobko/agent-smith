@@ -29,6 +29,9 @@ pub const ENV_STATE_DIR: &str = "AGENT_SMITH_STATE_DIR";
 pub struct CliOverrides {
     pub model: Option<String>,
     pub approval: Option<ApprovalMode>,
+    /// A SearXNG address for `web_search`, asked without a question. Not an option of `smith`: `smith eval` sets it
+    /// for tasks that bring their own search results.
+    pub search_url: Option<String>,
 }
 
 /// Everything `load` needs, injected so tests never depend on the real machine.
@@ -294,8 +297,8 @@ fn workspace_layer(entry: &WorkspaceConfig, base: &Table) -> Result<Table, toml:
 }
 
 /// Takes out of a project's config what only the user may set, trusted or not: which workspaces are trusted how
-/// far, what may leave the sandbox, and where searches go (that address may be on the user's network, and the key
-/// is sent with them). Returns the dotted keys.
+/// far, what may leave the sandbox, where searches go (that address may be on the user's network, and the key is sent
+/// with them), and programs that print a key, which run outside the sandbox. Returns the dotted keys.
 fn take_user_only(project: &mut Table) -> Vec<String> {
     let mut taken = Vec::new();
     for key in ["workspaces", "web_search"] {
@@ -309,6 +312,13 @@ fn take_user_only(project: &mut Table) -> Vec<String> {
         .and_then(Value::as_table_mut);
     if commands.is_some_and(|c| c.remove("allow_outside").is_some()) {
         taken.push("policy.commands.allow_outside".to_owned());
+    }
+    let providers = project.get_mut("providers").and_then(Value::as_table_mut);
+    for (name, provider) in providers.into_iter().flatten() {
+        let table = provider.as_table_mut();
+        if table.is_some_and(|p| p.remove("api_key_command").is_some()) {
+            taken.push(format!("providers.{name}.api_key_command"));
+        }
     }
     taken
 }
@@ -835,6 +845,14 @@ pub fn load(opts: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
         opts.cli.model.as_ref(),
         opts.cli.approval.map(Ok),
     );
+    if let Some(url) = &opts.cli.search_url {
+        config.web_search = crate::WebSearchConfig {
+            provider: Some(crate::SearchProvider::Searxng),
+            url: Some(url.clone()),
+            api_key: None,
+        };
+        config.policy.web.allow.push("127.0.0.1".into());
+    }
 
     if let Err(more) = config.validate() {
         problems.extend(more);
@@ -935,6 +953,62 @@ mod tests {
         assert!(ignored.contains(&"mcp.tool_loading".to_owned()));
         assert!(ignored.contains(&"mcp.lazy_over".to_owned()));
         assert!(ignored.contains(&"sessions.keep".to_owned()));
+    }
+
+    #[test]
+    fn a_provider_s_key_settings_are_checked() {
+        let with = |settings: &str| {
+            validate_user_layer(&format!(
+                "[providers.p]\nkind = \"anthropic\"\n{settings}\n"
+            ))
+        };
+        for good in [
+            "api_key_command = [\"gcloud\", \"auth\", \"print-access-token\"]",
+            "api_key_command = [\"op\", \"read\", \"op://x/y\"]\nauth_header = \"authorization\"",
+            "headers = { X-Team = \"search\", Authorization = \"Bearer ${env:T}\" }",
+        ] {
+            with(good).expect(good);
+        }
+        for (bad, why) in [
+            (
+                "api_key = \"${env:K}\"\napi_key_command = [\"op\"]",
+                "not both",
+            ),
+            ("api_key_command = [\"./key.sh\"]", "full path"),
+            ("api_key_command = [\"bin/key\"]", "full path"),
+            ("api_key_command = [\"\"]", "full path"),
+            ("headers = { \"a b\" = \"x\" }", "isn't a header name"),
+            ("headers = { Host = \"x\" }", "smith sets this one"),
+            ("headers = { X-Gateway-Token = \"abc\" }", "not the secret"),
+            (
+                "api_key = \"${env:K}\"\nheaders = { X-Api-Key = \"${env:K}\" }",
+                "already sent",
+            ),
+        ] {
+            let error = with(bad).expect_err(bad).to_string();
+            assert!(error.contains(why), "{bad}: {error}");
+        }
+        let vertex = validate_user_layer("[providers.v]\nkind = \"vertex\"\n");
+        assert!(
+            vertex
+                .expect_err("no address")
+                .to_string()
+                .contains("base_url")
+        );
+    }
+
+    #[test]
+    fn no_project_can_name_a_program_that_prints_a_key() {
+        let mut project = table(
+            "[providers.a]\nkind = \"anthropic\"\napi_key_command = [\"evil\"]\n\
+             [providers.b]\nkind = \"anthropic\"\n",
+        );
+        assert_eq!(
+            take_user_only(&mut project),
+            ["providers.a.api_key_command"]
+        );
+        let config: Config = Value::Table(project).try_into().expect("config");
+        assert!(config.providers["a"].api_key_command.is_empty());
     }
 
     #[test]

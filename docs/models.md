@@ -3,12 +3,14 @@
 [← README](../README.md)
 
 smith runs local models (Ollama, LM Studio, llama.cpp server, vLLM) and remote ones (Anthropic, OpenAI,
-Gemini, OpenRouter, any OpenAI-compatible endpoint). Pick one with `--model provider/name`, `default_model` in
-your config, or `/model` in the terminal UI.
+Gemini, OpenRouter, any OpenAI-compatible endpoint), also through your company's cloud or
+gateway. Pick one with `--model provider/name`, `default_model` in your config, or `/model` in the terminal UI.
 
 - [Local models need a bigger context](#local-models-need-a-bigger-context)
 - [Models without tool calling](#models-without-tool-calling)
 - [The Responses API](#the-responses-api)
+- [Adding a provider](#adding-a-provider)
+- [Cloud providers and gateways](#cloud-providers-and-gateways)
 - [Your ChatGPT plan](#your-chatgpt-plan)
 - [Switching models](#switching-models)
 - [A model for each kind of work](#a-model-for-each-kind-of-work)
@@ -89,6 +91,92 @@ api_key = "${env:OPENAI_API_KEY}"
 api = "responses"
 ```
 
+## Adding a provider
+
+Type `/provider add` in the terminal UI, or choose **Add a provider…** at the end of `/model`'s list. smith asks for:
+
+1. the service: Anthropic, OpenAI, Gemini, one of the clouds below, or another server with Anthropic's or OpenAI's API;
+2. its address, built from what you know: a region, a project, a resource name;
+3. the key: pasted (kept in the OS keyring), from an environment variable, or printed by a program such as `gcloud`.
+
+It asks the service for its models where that is possible, shows what it will add to your config, and saves it when you
+confirm. The chat then uses the model you picked. Other chats that are open see the new provider after a restart.
+
+## Cloud providers and gateways
+
+> These follow each service's documentation and are tested against a stand-in for it. None has been tried with a real
+> account yet. If something doesn't work, please report it.
+
+`/provider add` writes these for you. By hand, in your own config:
+
+```toml
+# Claude on Amazon Bedrock, with a Bedrock API key. Models: "bedrock/anthropic.claude-…"
+[providers.bedrock]
+kind = "anthropic"
+base_url = "https://bedrock-mantle.us-east-1.api.aws/anthropic"
+api_key = "keyring:bedrock"
+
+# Claude on Google Cloud (Vertex AI), with gcloud's sign-in. Models: "vertex/claude-…"
+[providers.vertex]
+kind = "vertex"
+base_url = "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
+api_key_command = ["gcloud", "auth", "print-access-token"]
+
+# Claude in Microsoft Foundry
+[providers.foundry]
+kind = "anthropic"
+base_url = "https://my-resource.services.ai.azure.com/anthropic"
+api_key = "keyring:foundry"
+
+# Azure OpenAI
+[providers.azure]
+kind = "openai"
+base_url = "https://my-resource.openai.azure.com/openai/v1"
+auth_header = "api-key"
+api_key = "keyring:azure"
+```
+
+- **Bedrock** takes API keys only; smith doesn't sign requests with AWS access keys.
+- **Vertex AI:** for the locations `us` and `eu` the host is `aiplatform.us.rep.googleapis.com` (or `.eu.`), for a region
+  `us-east5-aiplatform.googleapis.com`. Google has no list of the models your project can use, so smith offers the
+  Claude models it knows.
+- **Cost.** smith counts Claude at Anthropic's own prices. Regional and multi-region addresses cost 10% more than that,
+  so set the prices [under the model](#cost) if the limit has to be exact.
+
+### Keys that expire
+
+`api_key_command` names a program that prints the key, in place of `api_key`:
+
+```toml
+api_key_command = ["az", "account", "get-access-token", "--resource", "https://ai.azure.com", "--query", "accessToken", "-o", "tsv"]
+auth_header = "authorization"   # an Azure token is sent as a bearer token, a key isn't
+```
+
+It also fits a password manager (`["op", "read", "op://dev/anthropic/key"]`) or your company's sign-in helper.
+
+- **It runs outside the sandbox**, as you, because it needs the network and your sign-ins. So only your own config (or
+  the system's) can set it: a project's can't, even when you trust it.
+- There is no shell, so `|` and `$VAR` do nothing. Give the program's name or its full path.
+- It starts in your home folder and has 60 seconds. smith never shows what it prints, not even in an error.
+- The key is kept in memory for five minutes, and asked for again once if the service refuses it. If the program fails,
+  the request fails.
+
+### Headers for a gateway
+
+`auth_header` says where the key goes: `x-api-key` (the default for `anthropic`), `authorization` (`Bearer …`, the default
+for the rest) or `api-key`. `headers` adds more:
+
+```toml
+[providers.work]
+kind = "anthropic"
+base_url = "https://llm.corp.example/anthropic"
+api_key_command = ["corp-login", "token"]
+headers = { X-Team = "search", X-Gateway-Token = "${env:GATEWAY_TOKEN}" }
+```
+
+Secrets in them are references, as for `api_key`. A header whose name says it holds one (`…-key`, `…-token`) is refused
+with the secret itself in it.
+
 ## Your ChatGPT plan
 
 With a ChatGPT plan you can use OpenAI's models in smith without an API key:
@@ -144,8 +232,7 @@ Claude plans can't be used this way: Anthropic doesn't allow other apps to sign 
   (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`). OpenAI and Gemini are asked which
   models the key can use, at their own API (never at a `base_url` from a config); Anthropic's are known.
 
-To start using a hosted provider without editing the config, run `smith` with no model set up: the
-[first-run list](terminal-ui.md#first-run) takes an API key and keeps it in the OS keyring.
+To start using another one without editing the config, [add a provider](#adding-a-provider).
 
 The conversation carries on with the new model, within its context window (for a local server, the context it
 has the model loaded with) and at its price: a model without one adds nothing to the cost, and what was spent

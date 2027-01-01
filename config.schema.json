@@ -271,7 +271,7 @@
           "$ref": "#/$defs/ProviderKind"
         },
         "base_url": {
-          "description": "API base URL. Required for `openai-compatible`.",
+          "description": "API base URL. Required for `openai-compatible` and `vertex`.",
           "type": [
             "string",
             "null"
@@ -287,6 +287,31 @@
               "type": "null"
             }
           ]
+        },
+        "api_key_command": {
+          "description": "A program that prints the key, in place of `api_key`, for keys that expire or live in a password manager:\n`[\"gcloud\", \"auth\", \"print-access-token\"]`. It runs on your machine outside the sandbox, without a shell, in\nyour home folder, and again every few minutes or when the key is refused. Only your own config can set it,\nnever a project's.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "auth_header": {
+          "description": "The header the key is sent in. Default: `x-api-key` for `anthropic`, `authorization` for the rest.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthHeader"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headers": {
+          "description": "More headers for each request, for a company's gateway: `X-Team = \"search\"`. Secrets are written as\nreferences: `\"${env:TOKEN}\"` (also inside text) or `\"keyring:NAME\"`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "auth": {
           "description": "How to sign in, in place of `api_key`. `chatgpt`, for `openai` only: use the ChatGPT plan you signed in\nwith through `smith login chatgpt`. The built-in provider `chatgpt` has it.",
@@ -337,6 +362,11 @@
           "description": "Any server with an OpenAI-compatible API: Ollama, LM Studio, llama.cpp, vLLM, OpenRouter…",
           "type": "string",
           "const": "openai-compatible"
+        },
+        {
+          "description": "Claude on Google Cloud (Vertex AI). `base_url` names the project and location:\n`https://aiplatform.googleapis.com/v1/projects/<project>/locations/global`.",
+          "type": "string",
+          "const": "vertex"
         }
       ]
     },
@@ -344,6 +374,26 @@
       "description": "A reference to a secret, never the secret itself: \"${env:NAME}\" or \"keyring:NAME\".",
       "type": "string",
       "pattern": "^(\\$\\{env:[A-Za-z_][A-Za-z0-9_]*\\}|keyring:.+)$"
+    },
+    "AuthHeader": {
+      "description": "Where a request carries its key.",
+      "oneOf": [
+        {
+          "description": "`Authorization: Bearer <key>`.",
+          "type": "string",
+          "const": "authorization"
+        },
+        {
+          "description": "`x-api-key: <key>`: Anthropic.",
+          "type": "string",
+          "const": "x-api-key"
+        },
+        {
+          "description": "`api-key: <key>`: Azure.",
+          "type": "string",
+          "const": "api-key"
+        }
+      ]
     },
     "ProviderAuth": {
       "description": "A way to sign in to a provider other than an API key.",

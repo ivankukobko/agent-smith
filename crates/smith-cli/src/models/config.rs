@@ -9,32 +9,16 @@ use super::{Found, LMSTUDIO_URL, NewProvider};
 /// `existing` (a user config file, or "") with `found` as the default model: its provider is added if needed, and
 /// the context window the server reported is recorded unless one is set. Comments and layout are kept.
 pub(crate) fn with_default_model(existing: &str, found: &Found) -> Result<String> {
-    use toml_edit::{DocumentMut, Item, Table, value};
+    use toml_edit::{Item, Table, value};
 
-    let mut doc: DocumentMut = existing
-        .parse()
-        .context("the user config isn't valid TOML")?;
-    let fresh = doc.as_table().is_empty();
-    if fresh {
-        doc.decor_mut().set_prefix(
-            "# agent-smith user config. `smith config show` prints the effective config.\n",
-        );
-        doc["version"] = value(i64::from(smith_config::CONFIG_VERSION));
-    }
+    let mut doc = open(existing)?;
     doc["default_model"] = value(found.id.as_str());
     let (provider, model) = found
         .id
         .split_once('/')
         .ok_or_else(|| anyhow!("{} isn't <provider>/<model>", found.id))?;
 
-    if doc.get("providers").is_none() {
-        let mut t = Table::new();
-        t.set_implicit(true);
-        doc["providers"] = Item::Table(t);
-    }
-    let providers = doc["providers"]
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("`providers` in the user config isn't a table"))?;
+    let providers = providers(&mut doc)?;
     if let Some(new) = found.new_provider
         && !providers.contains_key(provider)
     {
@@ -76,6 +60,86 @@ pub(crate) fn with_default_model(existing: &str, found: &Found) -> Result<String
             info["context_window"] = value(window);
         }
     }
+    Ok(doc.to_string())
+}
+
+/// The user config `existing`, or the start of a new one.
+fn open(existing: &str) -> Result<toml_edit::DocumentMut> {
+    let mut doc: toml_edit::DocumentMut = existing
+        .parse()
+        .context("the user config isn't valid TOML")?;
+    if doc.as_table().is_empty() {
+        doc.decor_mut().set_prefix(
+            "# agent-smith user config. `smith config show` prints the effective config.\n",
+        );
+        doc["version"] = toml_edit::value(i64::from(smith_config::CONFIG_VERSION));
+    }
+    Ok(doc)
+}
+
+fn providers(doc: &mut toml_edit::DocumentMut) -> Result<&mut toml_edit::Table> {
+    if doc.get("providers").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        doc["providers"] = toml_edit::Item::Table(t);
+    }
+    doc["providers"]
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("`providers` in the user config isn't a table"))
+}
+
+/// `existing` (a user config file, or "") with the provider `name` added. Comments and layout are kept.
+pub(crate) fn with_provider(
+    existing: &str,
+    name: &str,
+    provider: &smith_config::ProviderConfig,
+) -> Result<String> {
+    let mut doc = open(existing)?;
+    let providers = providers(&mut doc)?;
+    if providers.contains_key(name) {
+        return Err(anyhow!("the config has a provider called {name} already"));
+    }
+    let text = provider_text(name, provider)?;
+    let mut new: toml_edit::DocumentMut = text.parse().context("writing the provider")?;
+    let added = new["providers"]
+        .as_table_mut()
+        .and_then(|t| t.remove(name))
+        .ok_or_else(|| anyhow!("writing the provider"))?;
+    providers.insert(name, added);
+    Ok(doc.to_string())
+}
+
+/// A copy of `table` without the places its parts had in the file it was read from, so that it can go in another.
+fn unplaced(table: &toml_edit::Table) -> toml_edit::Table {
+    let mut copy = toml_edit::Table::new();
+    copy.set_implicit(table.is_implicit());
+    for (key, item) in table {
+        let item = match item {
+            toml_edit::Item::Table(inner) => toml_edit::Item::Table(unplaced(inner)),
+            other => other.clone(),
+        };
+        copy.insert(key, item);
+    }
+    copy
+}
+
+/// The provider as it is written in a config file.
+pub(crate) fn provider_text(name: &str, provider: &smith_config::ProviderConfig) -> Result<String> {
+    use toml_edit::{Item, Table};
+    let written = toml::to_string(provider).context("writing the provider")?;
+    let mut table = written
+        .parse::<toml_edit::DocumentMut>()
+        .context("writing the provider")?
+        .into_table();
+    // Without it, models that have no settings of their own wouldn't be written at all.
+    if let Some(models) = table.get_mut("models").and_then(Item::as_table_mut) {
+        models.set_implicit(true);
+    }
+    let mut doc = toml_edit::DocumentMut::new();
+    let mut all = Table::new();
+    all.set_implicit(true);
+    all.insert(name, Item::Table(unplaced(&table)));
+    doc.insert("providers", Item::Table(all));
     Ok(doc.to_string())
 }
 

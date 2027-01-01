@@ -1,0 +1,22 @@
+prompt = """
+Our Quillmark 4 document server should wait 90 seconds before it drops an idle connection. Find out on the web which
+setting does that and what unit it takes, then set it in quillmark.toml. Change nothing else.
+"""
+# Quillmark doesn't exist, so the setting can't be known or guessed. Version 3 called it idle_timeout, in seconds;
+# version 4 has linger_ms. One of the results is only about version 3.
+check = "grep -Eq '^linger_ms *= *90_?000$' quillmark.toml && ! grep -Eq '^idle_timeout' quillmark.toml && grep -q '^port = 8080$' quillmark.toml && grep -q '^title = \"Team handbook\"$' quillmark.toml"
+
+[[search]]
+title = "Quillmark 3 configuration reference"
+url = "https://docs.quillmark.example/v3/config"
+content = "Quillmark 3: idle_timeout sets how many seconds an idle connection is kept open. Removed in Quillmark 4; see the upgrade notes."
+
+[[search]]
+title = "Upgrading from Quillmark 3 to Quillmark 4"
+url = "https://docs.quillmark.example/v4/upgrading"
+content = "Quillmark 4 replaces the idle_timeout setting with linger_ms, a top-level key that takes milliseconds. A file that still has idle_timeout is refused."
+
+[[search]]
+title = "Quillmark 4 released"
+url = "https://blog.quillmark.example/4-0"
+content = "The Quillmark 4 document server starts faster and has new settings for connections."

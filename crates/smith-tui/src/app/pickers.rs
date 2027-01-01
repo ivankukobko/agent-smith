@@ -6,6 +6,9 @@ use crate::text::ago;
 use crate::toast::ToastKind;
 use smith_core::Choice;
 
+/// The last line of `/model`'s list. Models are `provider/name`, so none is called this.
+pub(super) const ADD_PROVIDER: &str = "Add a provider…";
+
 impl App {
     /// Opens reverse search over prompt history (`Ctrl+R`), starting in immediate filter mode.
     pub(super) fn open_history_search(&mut self) {
@@ -164,10 +167,10 @@ impl App {
         self.picker_kind = PickerKind::Session;
     }
 
-    pub fn open_models(&mut self, models: Vec<Choice>) {
+    pub fn open_models(&mut self, mut models: Vec<Choice>) {
         if models.is_empty() {
             self.entries.push(Entry::Error(
-                "no models found: configure one in config.toml, or start Ollama or LM Studio"
+                "no models found: add a provider with /provider add, or start Ollama or LM Studio"
                     .into(),
             ));
             return;
@@ -176,6 +179,10 @@ impl App {
             .iter()
             .position(|m| m.label == self.status.model)
             .unwrap_or(0);
+        models.push(Choice::new(
+            ADD_PROVIDER,
+            "an API key, a cloud or a company gateway",
+        ));
         self.picker_kind = PickerKind::Model;
         self.picker = Some(
             Picker::new(

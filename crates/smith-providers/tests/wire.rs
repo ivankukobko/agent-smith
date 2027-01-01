@@ -27,12 +27,10 @@ fn provider_with_api(
     api: Option<smith_config::WireApi>,
 ) -> std::sync::Arc<dyn LlmProvider> {
     let cfg = ProviderConfig {
-        kind,
         base_url: Some(url.to_owned()),
         api_key: with_key.then(|| SecretRef::Env("K".into())),
-        auth: None,
         api,
-        models: Default::default(),
+        ..ProviderConfig::new(kind)
     };
     let opts = HttpOptions {
         max_retries: 2,
@@ -367,12 +365,8 @@ async fn connection_refused_is_a_network_error() {
         format!("http://{}", l.local_addr().expect("addr"))
     };
     let cfg = ProviderConfig {
-        kind: ProviderKind::OpenaiCompatible,
         base_url: Some(url),
-        api_key: None,
-        auth: None,
-        api: None,
-        models: Default::default(),
+        ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
     };
     let opts = HttpOptions {
         max_retries: 0,
@@ -394,12 +388,7 @@ fn build_requires_keys_for_hosted_providers() {
         ProviderKind::Gemini,
     ] {
         let cfg = ProviderConfig {
-            kind,
-            base_url: None,
-            api_key: None,
-            auth: None,
-            api: None,
-            models: Default::default(),
+            ..ProviderConfig::new(kind)
         };
         let err = build_provider("x", &cfg, HttpOptions::default(), key).expect_err("needs key");
         assert!(
@@ -408,12 +397,7 @@ fn build_requires_keys_for_hosted_providers() {
         );
     }
     let cfg = ProviderConfig {
-        kind: ProviderKind::OpenaiCompatible,
-        base_url: None,
-        api_key: None,
-        auth: None,
-        api: None,
-        models: Default::default(),
+        ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
     };
     assert!(
         build_provider("x", &cfg, HttpOptions::default(), key).is_err(),
@@ -421,12 +405,8 @@ fn build_requires_keys_for_hosted_providers() {
     );
     let missing = |_: &SecretRef| Err(SecretError::EnvMissing("K".into()));
     let cfg = ProviderConfig {
-        kind: ProviderKind::Anthropic,
-        base_url: None,
         api_key: Some(SecretRef::Env("K".into())),
-        auth: None,
-        api: None,
-        models: Default::default(),
+        ..ProviderConfig::new(ProviderKind::Anthropic)
     };
     let err = build_provider("x", &cfg, HttpOptions::default(), missing).expect_err("unresolved");
     assert!(err.to_string().contains("K is not set"), "{err}");
@@ -464,12 +444,8 @@ async fn a_server_that_never_answers_times_out_without_retrying() {
     .await
     .expect("server");
     let cfg = ProviderConfig {
-        kind: ProviderKind::OpenaiCompatible,
         base_url: Some(server.url.clone()),
-        api_key: None,
-        auth: None,
-        api: None,
-        models: Default::default(),
+        ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
     };
     let opts = HttpOptions {
         idle_timeout: std::time::Duration::from_millis(300),

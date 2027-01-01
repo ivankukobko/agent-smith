@@ -444,12 +444,8 @@ impl Default for Config {
         providers.insert(
             "ollama".to_owned(),
             ProviderConfig {
-                kind: ProviderKind::OpenaiCompatible,
                 base_url: Some("http://localhost:11434/v1".to_owned()),
-                api_key: None,
-                auth: None,
-                api: None,
-                models: BTreeMap::new(),
+                ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
             },
         );
         Self {
@@ -542,7 +538,7 @@ impl ProviderKind {
     /// for local servers a common setting, since the real one depends on how the server was started.
     pub fn default_context_window(self) -> u64 {
         match self {
-            ProviderKind::Anthropic => 200_000,
+            ProviderKind::Anthropic | ProviderKind::Vertex => 200_000,
             ProviderKind::Openai => 128_000,
             ProviderKind::Gemini => 1_000_000,
             ProviderKind::OpenaiCompatible => 32_768,
@@ -558,18 +554,34 @@ pub enum ProviderKind {
     /// Any server with an OpenAI-compatible API: Ollama, LM Studio, llama.cpp, vLLM, OpenRouter…
     OpenaiCompatible,
     Gemini,
+    /// Claude on Google Cloud (Vertex AI). `base_url` names the project and location:
+    /// `https://aiplatform.googleapis.com/v1/projects/<project>/locations/global`.
+    Vertex,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
-    /// API base URL. Required for `openai-compatible`.
+    /// API base URL. Required for `openai-compatible` and `vertex`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// API key reference. Literal keys are rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<SecretRef>,
+    /// A program that prints the key, in place of `api_key`, for keys that expire or live in a password manager:
+    /// `["gcloud", "auth", "print-access-token"]`. It runs on your machine outside the sandbox, without a shell, in
+    /// your home folder, and again every few minutes or when the key is refused. Only your own config can set it,
+    /// never a project's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_key_command: Vec<String>,
+    /// The header the key is sent in. Default: `x-api-key` for `anthropic`, `authorization` for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<AuthHeader>,
+    /// More headers for each request, for a company's gateway: `X-Team = "search"`. Secrets are written as
+    /// references: `"${env:TOKEN}"` (also inside text) or `"keyring:NAME"`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     /// How to sign in, in place of `api_key`. `chatgpt`, for `openai` only: use the ChatGPT plan you signed in
     /// with through `smith login chatgpt`. The built-in provider `chatgpt` has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -585,20 +597,137 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
-    /// OpenAI on the user's ChatGPT plan.
-    pub fn chatgpt() -> Self {
+    /// A provider of this kind with nothing else set.
+    pub fn new(kind: ProviderKind) -> Self {
         Self {
-            kind: ProviderKind::Openai,
+            kind,
             base_url: None,
             api_key: None,
-            auth: Some(ProviderAuth::Chatgpt),
+            api_key_command: Vec::new(),
+            auth_header: None,
+            headers: BTreeMap::new(),
+            auth: None,
             api: None,
             models: BTreeMap::new(),
         }
     }
 
+    /// OpenAI on the user's ChatGPT plan.
+    pub fn chatgpt() -> Self {
+        Self {
+            auth: Some(ProviderAuth::Chatgpt),
+            ..Self::new(ProviderKind::Openai)
+        }
+    }
+
+    /// The header the key goes in.
+    pub fn key_header(&self) -> AuthHeader {
+        self.auth_header.unwrap_or(match self.kind {
+            ProviderKind::Anthropic => AuthHeader::XApiKey,
+            _ => AuthHeader::Authorization,
+        })
+    }
+
+    /// Whether it can't work without a key: hosted APIs need one, unless a gateway's own headers stand in for it.
+    pub fn needs_key(&self) -> bool {
+        self.kind != ProviderKind::OpenaiCompatible && self.headers.is_empty()
+    }
+
+    fn key_problems(&self, name: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Some(program) = self.api_key_command.first() {
+            if self.api_key.is_some() {
+                problems.push(format!(
+                    "providers.{name}: set api_key or api_key_command, not both"
+                ));
+            }
+            // A path relative to the current folder would run a program out of the workspace.
+            let bare = !program.is_empty() && !program.contains(['/', '\\']);
+            if !bare && !std::path::Path::new(program).is_absolute() {
+                problems.push(format!(
+                    "providers.{name}.api_key_command: {program:?} must be a program's name or its full path"
+                ));
+            }
+        }
+        for (header, value) in &self.headers {
+            let lower = header.to_ascii_lowercase();
+            let valid = !header.is_empty()
+                && header
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+            if !valid {
+                problems.push(format!(
+                    "providers.{name}.headers: {header:?} isn't a header name"
+                ));
+            } else if [
+                "host",
+                "content-type",
+                "content-length",
+                "transfer-encoding",
+            ]
+            .contains(&lower.as_str())
+            {
+                problems.push(format!(
+                    "providers.{name}.headers.{header}: smith sets this one"
+                ));
+            } else if (self.api_key.is_some() || !self.api_key_command.is_empty())
+                && lower == self.key_header().as_str()
+            {
+                problems.push(format!(
+                    "providers.{name}.headers.{header}: the key is already sent in this header"
+                ));
+            } else if looks_secret(&lower) && !is_reference(value) {
+                problems.push(format!(
+                    "providers.{name}.headers.{header}: write a reference such as \"${{env:TOKEN}}\", not the secret"
+                ));
+            }
+        }
+        problems
+    }
+
     pub fn uses_chatgpt(&self) -> bool {
         self.auth == Some(ProviderAuth::Chatgpt)
+    }
+}
+
+/// Whether a header of this (lower-case) name carries a secret.
+fn looks_secret(header: &str) -> bool {
+    [
+        "authorization",
+        "cookie",
+        "key",
+        "token",
+        "secret",
+        "password",
+    ]
+    .iter()
+    .any(|end| header.ends_with(end))
+}
+
+fn is_reference(value: &str) -> bool {
+    value.contains("${env:") || value.starts_with("keyring:")
+}
+
+/// Where a request carries its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthHeader {
+    /// `Authorization: Bearer <key>`.
+    Authorization,
+    /// `x-api-key: <key>`: Anthropic.
+    XApiKey,
+    /// `api-key: <key>`: Azure.
+    ApiKey,
+}
+
+impl AuthHeader {
+    /// The header's name, in lower case.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthHeader::Authorization => "authorization",
+            AuthHeader::XApiKey => "x-api-key",
+            AuthHeader::ApiKey => "api-key",
+        }
     }
 }
 
@@ -1111,6 +1240,9 @@ impl Config {
                 // The sign-in is good for OpenAI's own API only, and never goes anywhere else.
                 for (key, set) in [
                     ("api_key", p.api_key.is_some()),
+                    ("api_key_command", !p.api_key_command.is_empty()),
+                    ("auth_header", p.auth_header.is_some()),
+                    ("headers", !p.headers.is_empty()),
                     ("base_url", p.base_url.is_some()),
                     ("api", p.api.is_some()),
                 ] {
@@ -1120,6 +1252,13 @@ impl Config {
                         ));
                     }
                 }
+            }
+            problems.extend(p.key_problems(name));
+            if p.kind == ProviderKind::Vertex && p.base_url.is_none() {
+                problems.push(format!(
+                    "providers.{name}: vertex needs base_url, \
+                     https://aiplatform.googleapis.com/v1/projects/<project>/locations/global"
+                ));
             }
             if p.kind == ProviderKind::OpenaiCompatible && p.base_url.is_none() {
                 problems.push(format!(

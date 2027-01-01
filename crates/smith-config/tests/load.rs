@@ -142,6 +142,7 @@ fn layers_apply_in_precedence_order() {
     opts.cli = CliOverrides {
         model: Some("sys/flag".into()),
         approval: Some(ApprovalMode::Ask),
+        search_url: None,
     };
     let loaded = load(&opts).expect("loads");
     assert_eq!(loaded.config.default_model.as_deref(), Some("sys/flag"));

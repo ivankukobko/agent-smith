@@ -58,6 +58,19 @@ api_key = "${env:OPENAI_API_KEY}"
 # [providers.chatgpt.models."gpt-6.1-sol"]
 # effort = "high"
 
+# Claude in a cloud, or models behind a company gateway: `/provider add` writes these, and docs/models.md has more.
+# [providers.vertex]
+# kind = "vertex"
+# base_url = "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
+# api_key_command = ["gcloud", "auth", "print-access-token"]  # prints the key; runs outside the sandbox
+#
+# [providers.work]
+# kind = "anthropic"
+# base_url = "https://llm.corp.example/anthropic"
+# api_key = "keyring:work"
+# auth_header = "authorization"       # or "x-api-key", "api-key"
+# headers = { X-Team = "search" }     # secrets as "${env:NAME}" or "keyring:NAME"
+
 [providers.openrouter]
 kind = "openai-compatible"
 base_url = "https://openrouter.ai/api/v1"

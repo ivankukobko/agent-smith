@@ -59,6 +59,7 @@ smith --model lmstudio/google/gemma-4-e4b eval --repeat 3
   look.
 - A task is a directory with `task.toml` (the `prompt`, and a `check` command that passes by exiting 0) and its
   starting files in `files/`; see [evals/README.md](../evals/README.md).
+- A task can bring its own search results, so `web_search` is tested without a service or the network.
 - Tasks run in auto mode unless they set `approval`.
 - They spend tokens like any prompt, so mind the cost on a paid API.
 - Besides pass or fail, each run reports what shows how a model copes with a small window: tool calls that

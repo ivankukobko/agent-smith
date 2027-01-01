@@ -53,8 +53,8 @@ Rules that hold the shape together:
 | Crate             | Responsibility                                                                     | Phase |
 |-------------------|------------------------------------------------------------------------------------|-------|
 | `smith-config`    | TOML loading, layering, validation, JSON Schema, secret refs, workspace trust      | 0 ✅  |
-| `smith-cli`       | the `smith` binary: the TUI, `config`, `trust`, `exec`, `eval`, `update`, `acp`, `audit`, `undo`, `sandbox`, `doctor`, `secret`, `login`, `logout`, `sessions`, `mcp` | 0–6 ✅ |
-| `smith-providers` | `LlmProvider` trait (streaming); Anthropic Messages, OpenAI Chat Completions (OpenAI, Gemini, Ollama, LM Studio, llama.cpp, vLLM); scripted mock | 1 ✅ |
+| `smith-cli`       | the `smith` binary: the TUI, `config`, `trust`, `exec`, `eval`, `update`, `acp`, `audit`, `undo`, `sandbox`, `doctor`, `secret`, `login`, `logout`, `sessions`, `skills`, `mcp` | 0–6 ✅ |
+| `smith-providers` | `LlmProvider` trait (streaming); Anthropic Messages, OpenAI Chat Completions and Responses (OpenAI, Gemini, Ollama, LM Studio, llama.cpp, vLLM); Claude on Vertex AI; keys from a program (`api_key_command`); scripted mock | 1 ✅ |
 | `smith-oauth`     | browser sign-in: redirect listener and PKCE (shared with `smith-mcp`), Sign in with ChatGPT (token store, renewal under a lock file, sign-out) | ✅ |
 | `smith-core`      | agent loop, sessions, limits, stuck detection, system prompt + `AGENTS.md`          | 1 ✅ |
 | `smith-tools`     | `read_file` / `glob` / `grep` via `cap-std` (Phase 1); edit / write / shell (Phase 3) | 1 ✅, 3 ✅ |
