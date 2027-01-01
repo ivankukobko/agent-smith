@@ -133,7 +133,8 @@ pub(crate) fn request_body(req: &ChatRequest) -> Value {
                     }
                     ContentBlock::Thinking { .. }
                     | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::Reasoning { .. } => None,
+                    | ContentBlock::Reasoning { .. }
+                    | ContentBlock::ChatFields(_) => None,
                 })
                 .collect();
             // Anthropic rejects a message whose `content` array is empty.

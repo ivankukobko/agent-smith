@@ -1,7 +1,9 @@
 //! Provider-neutral conversation types.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +49,65 @@ pub enum ContentBlock {
     Reasoning {
         item: serde_json::Value,
     },
+    /// What a Chat Completions provider added to its message and wants back as it came.
+    ChatFields(ChatFields),
+}
+
+/// Fields outside the Chat Completions format that a provider put in its answer and needs in the next requests:
+/// without them Gemini 3 and DeepSeek refuse the conversation after a tool call, and others reason worse.
+/// Unlike [`ContentBlock::Thinking`] they don't depend on the system prompt, the tools or earlier messages, so
+/// they stay when those change; only the model that wrote them gets them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatFields {
+    /// Who wrote them: see [`ChatFields::source`].
+    pub from: String,
+    /// Fields of the message: `reasoning_content` (DeepSeek, Kimi, MiniMax), `reasoning_details` (OpenRouter),
+    /// or the thinking parts of `content` (Mistral), which go before the text.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub message: Map<String, Value>,
+    /// `extra_content` of the tool calls that have one, by call id: Gemini's thought signatures.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub calls: BTreeMap<String, Value>,
+}
+
+impl ChatFields {
+    /// What [`ChatFields::from`] holds for a model of a provider.
+    pub fn source(provider: &str, model: &str) -> String {
+        format!("{provider}/{model}")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.message.is_empty() && self.calls.is_empty()
+    }
+
+    /// Approximate size in bytes.
+    pub fn bytes(&self) -> usize {
+        let message: usize = self.message.values().map(|v| v.to_string().len()).sum();
+        let calls: usize = self.calls.values().map(|v| v.to_string().len()).sum();
+        message + calls
+    }
+
+    /// The reasoning a person can read, if any.
+    pub fn readable(&self) -> String {
+        if let Some(text) = self
+            .message
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+        {
+            return text.to_owned();
+        }
+        let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+        let details = list(self.message.get("reasoning_details"));
+        let thinking = list(self.message.get("content"))
+            .iter()
+            .flat_map(|chunk| list(chunk.get("thinking")))
+            .collect::<Vec<_>>();
+        details
+            .iter()
+            .chain(&thinking)
+            .filter_map(|d| d["text"].as_str().or(d["summary"].as_str()))
+            .collect()
+    }
 }
 
 impl ContentBlock {
@@ -219,8 +280,8 @@ pub enum StreamEvent {
     /// The model's visible thinking (Ollama `reasoning`, vLLM `reasoning_content`, Anthropic thinking).
     /// Shown to frontends.
     ReasoningDelta(String),
-    /// A whole reasoning block to keep in the conversation and send back ([`ContentBlock::Thinking`] or
-    /// [`ContentBlock::RedactedThinking`]), after its text streamed as `ReasoningDelta`s.
+    /// A whole block to keep in the conversation and send back ([`ContentBlock::Thinking`],
+    /// [`ContentBlock::RedactedThinking`], [`ContentBlock::Reasoning`] or [`ContentBlock::ChatFields`]), after its text streamed as `ReasoningDelta`s.
     Thinking(ContentBlock),
     ToolCall {
         id: String,

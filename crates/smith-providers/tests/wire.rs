@@ -5,8 +5,8 @@ use futures_util::StreamExt;
 use serde_json::json;
 use smith_config::{ProviderConfig, ProviderKind, Secret, SecretError, SecretRef};
 use smith_providers::{
-    ChatRequest, ContentBlock, EventStream, FinishReason, HttpOptions, LlmProvider, Message,
-    ProviderError, Role, StreamEvent, ToolDef, Usage, build_provider,
+    ChatFields, ChatRequest, ContentBlock, EventStream, FinishReason, HttpOptions, LlmProvider,
+    Message, ProviderError, Role, StreamEvent, ToolDef, Usage, build_provider,
 };
 use smith_testkit::{FakeServer, Reply};
 
@@ -425,12 +425,19 @@ async fn openai_reasoning_fields_are_decoded() {
         .expect("server");
     let p = provider(ProviderKind::OpenaiCompatible, &server.url, false);
     let events = ok(collect(p.stream(request())).await);
+    let mut kept = ChatFields {
+        from: "p/m1".into(),
+        ..ChatFields::default()
+    };
+    kept.message
+        .insert("reasoning_content".into(), "ing".into());
     assert_eq!(
         events,
         vec![
             StreamEvent::ReasoningDelta("Think".into()),
             StreamEvent::ReasoningDelta("ing".into()),
             StreamEvent::TextDelta("4".into()),
+            StreamEvent::Thinking(ContentBlock::ChatFields(kept)),
             StreamEvent::Finish(FinishReason::EndTurn),
         ]
     );
@@ -847,5 +854,210 @@ async fn an_openai_stream_cut_short_is_an_error() {
     assert!(
         matches!(events.last(), Some(Err(ProviderError::Protocol(m))) if m.contains("ended before")),
         "{events:?}"
+    );
+}
+
+/// One `data:` line per chunk, then the end.
+fn chunks(chunks: &[serde_json::Value]) -> Reply {
+    let mut sse: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    sse.push_str("data: [DONE]\n\n");
+    Reply::sse(&sse)
+}
+
+/// The turn as the session keeps it, from what the provider streamed.
+fn as_message(events: &[StreamEvent]) -> Message {
+    let mut content: Vec<ContentBlock> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Thinking(block) => Some(block.clone()),
+            _ => None,
+        })
+        .collect();
+    let text = answer(events);
+    if !text.is_empty() {
+        content.push(ContentBlock::Text { text });
+    }
+    content.extend(events.iter().filter_map(|e| match e {
+        StreamEvent::ToolCall { id, name, input } => Some(ContentBlock::ToolUse {
+            id: id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        }),
+        _ => None,
+    }));
+    Message {
+        role: Role::Assistant,
+        content,
+    }
+}
+
+/// Streams `reply` from a provider, sends the turn back to `model` in the next request, and returns the turn's
+/// events and the assistant message that request carried.
+async fn round_trip(
+    kind: ProviderKind,
+    reply: Reply,
+    model: &str,
+    next_model: &str,
+) -> (Vec<StreamEvent>, serde_json::Value) {
+    let server = FakeServer::start(vec![reply, Reply::sse(OPENAI_SSE)])
+        .await
+        .expect("server");
+    let p = provider(kind, &server.url, true);
+    let mut req = request();
+    req.model = model.into();
+    req.messages = vec![Message::user_text("hi")];
+    let events = ok(collect(p.stream(req.clone())).await);
+    req.model = next_model.into();
+    // Through a saved conversation, as a resumed one goes.
+    let saved = serde_json::to_string(&as_message(&events)).expect("save");
+    req.messages
+        .push(serde_json::from_str(&saved).expect("load"));
+    ok(collect(p.stream(req)).await);
+    let body = server.requests()[1].json();
+    (events, body["messages"][2].clone())
+}
+
+fn gemini_calls() -> Reply {
+    chunks(&[
+        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+            {"index": 0, "id": "f1", "type": "function",
+             "function": {"name": "skill", "arguments": "{\"name\":\"a\"}"},
+             "extra_content": {"google": {"thought_signature": "SIG+a/="}}},
+        ]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 1, "id": "f2", "type": "function",
+             "function": {"name": "skill", "arguments": "{\"name\":\"b\"}"}},
+        ]}, "finish_reason": "tool_calls"}]}),
+    ])
+}
+
+/// Gemini 3 answers 400 "Function call is missing a thought_signature in functionCall parts" unless each call
+/// goes back with the signature it came with.
+#[tokio::test]
+async fn gemini_gets_its_thought_signatures_back() {
+    let model = "gemini-3-pro-preview";
+    let (_, sent) = round_trip(ProviderKind::Gemini, gemini_calls(), model, model).await;
+    assert_eq!(
+        sent["tool_calls"][0]["extra_content"],
+        json!({"google": {"thought_signature": "SIG+a/="}}),
+        "{sent}"
+    );
+    // Of calls made together only the first is signed, and the others must go back as they came.
+    assert_eq!(sent["tool_calls"][1]["id"], "f2");
+    assert!(
+        sent["tool_calls"][1].get("extra_content").is_none(),
+        "{sent}"
+    );
+}
+
+/// Calls without a signature (made by another model, or saved by an older smith) go with the value Google
+/// takes instead, and only to the models that insist.
+#[tokio::test]
+async fn unsigned_calls_are_marked_for_gemini_3_only() {
+    for (kind, model, marked) in [
+        (ProviderKind::Gemini, "gemini-3-pro-preview", true),
+        (ProviderKind::Gemini, "gemini-flash-latest", true),
+        (ProviderKind::Gemini, "gemini-2.5-pro", false),
+        (
+            ProviderKind::OpenaiCompatible,
+            "gemini-3-pro-preview",
+            false,
+        ),
+    ] {
+        // Another model's signature is no use either.
+        let (_, sent) = round_trip(kind, gemini_calls(), "other", model).await;
+        let extra = sent["tool_calls"][0].get("extra_content");
+        let expected = json!({"google": {"thought_signature": "skip_thought_signature_validator"}});
+        assert_eq!(extra, marked.then_some(&expected), "{model}: {sent}");
+        assert!(
+            sent["tool_calls"][1].get("extra_content").is_none(),
+            "{sent}"
+        );
+    }
+}
+
+/// DeepSeek refuses a conversation whose `reasoning_content` is missing; Kimi and MiniMax want it too.
+#[tokio::test]
+async fn reasoning_content_goes_back_to_the_model_that_wrote_it() {
+    let reply = || {
+        chunks(&[
+            json!({"choices": [{"delta": {"reasoning_content": "Look "}}]}),
+            json!({"choices": [{"delta": {"reasoning_content": "first."}}]}),
+            json!({"choices": [{"delta": {"content": "Reading."}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1",
+                "function": {"name": "read_file", "arguments": "{}"}}]},
+                "finish_reason": "tool_calls"}]}),
+        ])
+    };
+    let kind = ProviderKind::OpenaiCompatible;
+    let (_, sent) = round_trip(kind, reply(), "deepseek-x", "deepseek-x").await;
+    assert_eq!(sent["reasoning_content"], "Look first.", "{sent}");
+    assert_eq!(sent["content"], "Reading.");
+    assert_eq!(sent["tool_calls"][0]["id"], "c1");
+
+    let (_, sent) = round_trip(kind, reply(), "deepseek-x", "other").await;
+    assert!(sent.get("reasoning_content").is_none(), "{sent}");
+}
+
+/// `reasoning` alone (Ollama, vLLM) is shown but not sent back, as before.
+#[tokio::test]
+async fn plain_reasoning_is_not_sent_back() {
+    let reply = chunks(&[
+        json!({"choices": [{"delta": {"reasoning": "hmm"}}]}),
+        json!({"choices": [{"delta": {"content": "4"}, "finish_reason": "stop"}]}),
+    ]);
+    let (events, sent) = round_trip(ProviderKind::OpenaiCompatible, reply, "m", "m").await;
+    assert!(events.contains(&StreamEvent::ReasoningDelta("hmm".into())));
+    assert_eq!(sent, json!({"role": "assistant", "content": "4"}));
+}
+
+/// OpenRouter's `reasoning_details` go back whole and in order: text pieces joined, encrypted items untouched.
+#[tokio::test]
+async fn openrouter_reasoning_details_go_back_in_order() {
+    let reply = chunks(&[
+        json!({"choices": [{"delta": {"reasoning": "Look ", "reasoning_content": "Look ", "reasoning_details": [
+            {"type": "reasoning.text", "text": "Look ", "signature": null, "index": 0}]}}]}),
+        json!({"choices": [{"delta": {"reasoning": "here", "reasoning_details": [
+            {"type": "reasoning.text", "text": "here", "index": 0}]}}]}),
+        json!({"choices": [{"delta": {"reasoning_details": [
+            {"type": "reasoning.text", "signature": "sig", "index": 0}]}}]}),
+        json!({"choices": [{"delta": {"reasoning_details": [
+            {"type": "reasoning.encrypted", "data": "AA", "id": "c1", "index": 1}]}}]}),
+        json!({"choices": [{"delta": {"reasoning_details": [
+            {"type": "reasoning.encrypted", "data": "BB", "id": "c2", "index": 1}]}}]}),
+        json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+    ]);
+    let (_, sent) = round_trip(ProviderKind::OpenaiCompatible, reply, "m", "m").await;
+    assert_eq!(
+        sent,
+        json!({"role": "assistant", "content": "ok", "reasoning_details": [
+            {"type": "reasoning.text", "text": "Look here", "signature": "sig", "index": 0},
+            {"type": "reasoning.encrypted", "data": "AA", "id": "c1", "index": 1},
+            {"type": "reasoning.encrypted", "data": "BB", "id": "c2", "index": 1},
+        ]})
+    );
+}
+
+/// Mistral sends `content` as a list of parts while it thinks, the first of the answer's text among them, and
+/// wants the thinking back in the same place.
+#[tokio::test]
+async fn mistral_thinking_parts_are_read_and_go_back() {
+    let reply = chunks(&[
+        json!({"choices": [{"delta": {"content": [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "17*23"}]}]}}]}),
+        json!({"choices": [{"delta": {"content": [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "=391"}], "closed": true},
+            {"type": "text", "text": "It is"}]}}]}),
+        json!({"choices": [{"delta": {"content": " 391."}, "finish_reason": "stop"}]}),
+    ]);
+    let (events, sent) = round_trip(ProviderKind::OpenaiCompatible, reply, "m", "m").await;
+    assert_eq!(answer(&events), "It is 391.");
+    assert!(events.contains(&StreamEvent::ReasoningDelta("17*23".into())));
+    assert_eq!(
+        sent["content"],
+        json!([
+            {"type": "thinking", "thinking": [{"type": "text", "text": "17*23=391"}], "closed": true},
+            {"type": "text", "text": "It is 391."},
+        ])
     );
 }

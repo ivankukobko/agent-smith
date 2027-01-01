@@ -46,6 +46,7 @@ pub(crate) struct Trimmed {
     pub inputs: usize,
     pub texts: usize,
     pub images: usize,
+    pub reasoning: usize,
 }
 
 /// What an image is counted as: hosted models take ~1,500 tokens for a screenshot-sized one.
@@ -231,6 +232,22 @@ impl ContextBudget {
                 trimmed.texts += 1;
             }
         }
+
+        // Last, because some providers refuse a conversation without it. The signatures of tool calls stay:
+        // they are short, and the calls they belong to stay too.
+        for block in older.iter_mut().flat_map(|m| m.content.iter_mut()) {
+            if size <= target {
+                break;
+            }
+            if let ContentBlock::ChatFields(fields) = block
+                && !fields.message.is_empty()
+            {
+                let before = fields.bytes();
+                fields.message.clear();
+                size = size.saturating_sub(before - fields.bytes());
+                trimmed.reasoning += 1;
+            }
+        }
         (trimmed, size)
     }
 }
@@ -330,6 +347,7 @@ pub(crate) fn block_bytes(b: &ContentBlock) -> usize {
         } => thinking.len() + signature.len(),
         ContentBlock::RedactedThinking { data } => data.len(),
         ContentBlock::Reasoning { item } => item.to_string().len(),
+        ContentBlock::ChatFields(fields) => fields.bytes(),
     }
 }
 
@@ -416,7 +434,8 @@ mod tests {
                 results: 1,
                 inputs: 0,
                 texts: 0,
-                images: 0
+                images: 0,
+                reasoning: 0
             }
         );
         assert_eq!(size, request_bytes("", &[], &messages));
@@ -522,6 +541,37 @@ mod tests {
         assert_eq!(trimmed.texts, 1);
         assert!(size < 2000, "{size}");
         assert_eq!(messages[2], Message::user_text("new question"));
+    }
+
+    /// Old reasoning goes only when nothing else is left to trim, and tool calls keep their signatures.
+    #[test]
+    fn make_room_drops_old_reasoning_last() {
+        let fields = || {
+            let mut fields = smith_providers::ChatFields::default();
+            fields
+                .message
+                .insert("reasoning_content".into(), json!("r".repeat(20_000)));
+            fields.calls.insert("c1".into(), json!({"sig": "s"}));
+            fields
+        };
+        let b = ContextBudget::new(4000, 500); // target ~8.8 KB
+        let mut messages = vec![
+            Message::user_text("question"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ChatFields(fields())],
+            },
+            Message::user_text("new question"),
+        ];
+        let bytes = request_bytes("", &[], &messages);
+        let (trimmed, size) = b.make_room(&mut messages, bytes);
+        assert_eq!(trimmed.reasoning, 1);
+        assert_eq!(size, request_bytes("", &[], &messages));
+        let ContentBlock::ChatFields(left) = &messages[1].content[0] else {
+            panic!("{messages:?}")
+        };
+        assert!(left.message.is_empty());
+        assert_eq!(left.calls, fields().calls);
     }
 
     #[test]

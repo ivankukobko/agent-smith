@@ -56,6 +56,7 @@ async fn smith(cwd: &Path, user: &Path, args: &[&str]) -> Output {
             .current_dir(cwd)
             .env("AGENT_SMITH_STATE_DIR", user.join("state"))
             .env("AGENT_SMITH_CONFIG_DIR", user)
+            .env("SMITH_TEST_KEY", "test-key")
             .env_remove("AGENT_SMITH_MODEL")
             .env_remove("AGENT_SMITH_APPROVAL")
             .output()
@@ -63,6 +64,48 @@ async fn smith(cwd: &Path, user: &Path, args: &[&str]) -> Output {
     })
     .await
     .expect("join")
+}
+
+/// A Gemini session gets past its first tool call: the call goes back with its thought
+/// signature, without which the API answers 400 "Function call is missing a thought_signature".
+#[tokio::test(flavor = "multi_thread")]
+async fn gemini_tool_calls_keep_their_thought_signature() {
+    let signed = TOOL_CALL.replace(
+        "\"id\":\"call_1\",",
+        "\"id\":\"call_1\",\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}},",
+    );
+    let server = FakeServer::start_model_api(vec![Reply::sse(&signed), Reply::sse(ANSWER)])
+        .await
+        .expect("server");
+    let fx = fixture(&server.url, "");
+    fs::write(
+        fx.user.join("config.toml"),
+        format!(
+            "default_model = \"google/gemini-3-pro-preview\"\n[providers.google]\nkind = \"gemini\"\n\
+             api_key = \"${{env:SMITH_TEST_KEY}}\"\nbase_url = \"{}/v1\"\n",
+            server.url
+        ),
+    )
+    .expect("write");
+    let out = smith(&fx.work, &fx.user, &["exec", "what is the answer?"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let chats: Vec<Value> = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/chat/completions"))
+        .map(smith_testkit::RecordedRequest::json)
+        .collect();
+    assert_eq!(chats.len(), 2);
+    let call = chats[1]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("the call");
+    assert_eq!(
+        call["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "SIG",
+        "{call}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

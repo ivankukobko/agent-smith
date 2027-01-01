@@ -353,7 +353,7 @@ impl Session {
         }
         let (trimmed, mut bytes) = budget.make_room(&mut sent, bytes);
         let mut after = budget.tokens(bytes);
-        if trimmed.results + trimmed.inputs + trimmed.texts + trimmed.images > 0 {
+        if trimmed != crate::context::Trimmed::default() {
             // Earlier messages changed, which invalidates the reasoning that came after them.
             strip_thinking(&mut sent);
             // The size of what is really sent: it calibrates the estimate against the server's token count.
@@ -372,6 +372,12 @@ impl Session {
             }
             if trimmed.texts > 0 {
                 what.push(format!("shortened {} old message(s)", trimmed.texts));
+            }
+            if trimmed.reasoning > 0 {
+                what.push(format!(
+                    "dropped the reasoning of {} old message(s)",
+                    trimmed.reasoning
+                ));
             }
             on_event(AgentEvent::Notice {
                 message: format!(

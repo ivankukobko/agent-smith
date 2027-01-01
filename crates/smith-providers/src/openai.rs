@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use crate::http::{Decoder, Http};
 use crate::sse::SseEvent;
 use crate::{
-    ChatRequest, ContentBlock, EventStream, FinishReason, LlmProvider, ProviderError, Role,
-    StreamEvent, Usage,
+    ChatFields, ChatRequest, ContentBlock, EventStream, FinishReason, LlmProvider, ProviderError,
+    Role, StreamEvent, Usage,
 };
 
 /// OpenAI proper names the output limit `max_completion_tokens`; compatible servers expect `max_tokens`.
@@ -17,6 +17,8 @@ use crate::{
 pub enum OpenAiFlavor {
     OpenAi,
     Compatible,
+    /// Google's compatible endpoints (the Gemini API, Vertex AI).
+    Google,
     /// OpenAI's own API on a ChatGPT plan, which takes fewer settings. Responses only.
     ChatGpt,
 }
@@ -52,14 +54,28 @@ impl LlmProvider for OpenAiProvider {
         self.http.stream(
             url,
             headers,
-            request_body(&request, self.flavor),
-            OpenAiDecoder::default(),
+            request_body(&request, self.flavor, &self.name),
+            OpenAiDecoder::new(ChatFields::source(&self.name, &request.model)),
         )
     }
 }
 
-/// Builds the JSON body. Public within the crate for tests.
-pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
+/// What Google takes in place of a thought signature, for calls that never had one: those another model made, or
+/// in a conversation saved before smith kept signatures.
+const NO_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Whether `model` is a Gemini that refuses tool calls without a thought signature: 3 and later, and names
+/// without a version (`gemini-flash-latest`).
+fn needs_signature(model: &str) -> bool {
+    let id = model.rsplit('/').next().unwrap_or(model);
+    id.strip_prefix("gemini-")
+        .is_some_and(|rest| !rest.starts_with("1.") && !rest.starts_with("2."))
+}
+
+/// Builds the JSON body for the provider called `name`. Public within the crate for tests.
+pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor, name: &str) -> Value {
+    let source = ChatFields::source(name, &req.model);
+    let signed = flavor == OpenAiFlavor::Google && needs_signature(&req.model);
     let mut messages = Vec::new();
     if !req.system.is_empty() {
         messages.push(json!({"role": "system", "content": req.system}));
@@ -108,7 +124,11 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
                 }
             }
             Role::Assistant => {
-                let calls: Vec<Value> = msg
+                let fields = msg.content.iter().find_map(|b| match b {
+                    ContentBlock::ChatFields(f) if f.from == source => Some(f),
+                    _ => None,
+                });
+                let mut calls: Vec<Value> = msg
                     .content
                     .iter()
                     .filter_map(|b| match b {
@@ -118,15 +138,27 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
                             } else {
                                 json!({ "_raw": input }).to_string()
                             };
-                            Some(json!({
+                            let mut call = json!({
                                 "id": id,
                                 "type": "function",
                                 "function": {"name": name, "arguments": arguments},
-                            }))
+                            });
+                            if let Some(extra) = fields.and_then(|f| f.calls.get(id)) {
+                                call["extra_content"] = extra.clone();
+                            }
+                            Some(call)
                         }
                         _ => None,
                     })
                     .collect();
+                // Of calls made together only the first is signed.
+                let signature = "/extra_content/google/thought_signature";
+                if signed
+                    && !calls.iter().any(|c| c.pointer(signature).is_some())
+                    && let Some(first) = calls.first_mut()
+                {
+                    first["extra_content"] = json!({"google": {"thought_signature": NO_SIGNATURE}});
+                }
                 let text = msg.text();
                 let content = if text.is_empty() {
                     if calls.is_empty() {
@@ -141,13 +173,24 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
                 if !calls.is_empty() {
                     m["tool_calls"] = Value::Array(calls);
                 }
+                for (key, value) in fields.into_iter().flat_map(|f| &f.message) {
+                    if key == "content" {
+                        let mut parts = value.as_array().cloned().unwrap_or_default();
+                        if let Some(text) = m["content"].as_str().filter(|t| !t.is_empty()) {
+                            parts.push(json!({"type": "text", "text": text}));
+                        }
+                        m["content"] = Value::Array(parts);
+                    } else {
+                        m[key.as_str()] = value.clone();
+                    }
+                }
                 messages.push(m);
             }
         }
     }
     let limit_key = match flavor {
         OpenAiFlavor::OpenAi | OpenAiFlavor::ChatGpt => "max_completion_tokens",
-        OpenAiFlavor::Compatible => "max_tokens",
+        OpenAiFlavor::Compatible | OpenAiFlavor::Google => "max_tokens",
     };
     let mut body = json!({
         "model": req.model,
@@ -174,15 +217,94 @@ pub(crate) fn request_body(req: &ChatRequest, flavor: OpenAiFlavor) -> Value {
 
 #[derive(Debug, Default)]
 pub(crate) struct OpenAiDecoder {
+    /// Fields to send back with this message.
+    fields: ChatFields,
     /// Tool calls by stream index: (id, name, accumulated argument JSON).
     calls: BTreeMap<u64, (String, String, String)>,
+    /// `extra_content` of the calls that have one, by stream index.
+    extras: BTreeMap<u64, Value>,
     /// Most recent cumulative usage reported by the server, emitted once on flush.
     last_usage: Option<Usage>,
     finish: Option<FinishReason>,
     flushed: bool,
 }
 
+/// Adds a chunk of OpenRouter's `reasoning_details`: a piece of text continues the last item when it is of the
+/// same kind and place, anything else (encrypted data, above all) is an item of its own.
+fn add_detail(details: &mut Vec<Value>, chunk: &Value) {
+    let key = match chunk["type"].as_str() {
+        Some("reasoning.text") => "text",
+        Some("reasoning.summary") => "summary",
+        _ => {
+            details.push(chunk.clone());
+            return;
+        }
+    };
+    let (Some(Value::Object(last)), Some(new)) = (details.last_mut(), chunk.as_object()) else {
+        details.push(chunk.clone());
+        return;
+    };
+    if last.get("type") != new.get("type") || last.get("index") != new.get("index") {
+        details.push(chunk.clone());
+        return;
+    }
+    for (k, v) in new.iter().filter(|(_, v)| !v.is_null()) {
+        match (last.get_mut(k), v) {
+            (Some(Value::String(all)), Value::String(more)) if k == key => all.push_str(more),
+            _ => {
+                last.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+/// Adds a piece of Mistral's thinking to the one thinking part that goes back, and returns its text.
+fn add_thinking(parts: &mut Vec<Value>, chunk: &Value) -> String {
+    let text: String = match &chunk["thinking"] {
+        Value::String(text) => text.clone(),
+        other => other
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["text"].as_str())
+            .collect(),
+    };
+    if parts.is_empty() {
+        parts.push(json!({"type": "thinking", "thinking": [{"type": "text", "text": ""}]}));
+    }
+    let part = &mut parts[0];
+    if let Some(Value::String(all)) = part.pointer_mut("/thinking/0/text") {
+        all.push_str(&text);
+    }
+    // Whatever else it says of the thinking, such as that it is complete.
+    for (k, v) in chunk.as_object().into_iter().flatten() {
+        if k != "type" && k != "thinking" && !v.is_null() {
+            part[k.as_str()] = v.clone();
+        }
+    }
+    text
+}
+
 impl OpenAiDecoder {
+    pub(crate) fn new(from: String) -> Self {
+        Self {
+            fields: ChatFields {
+                from,
+                ..ChatFields::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The list kept under `key` for the next request.
+    fn kept_list(&mut self, key: &str) -> Option<&mut Vec<Value>> {
+        self.fields
+            .message
+            .entry(key)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+    }
+
     /// Slot for a tool-call delta from a server that leaves out `index` (it is required by the spec, but not
     /// every OpenAI-compatible server sends it): a new id starts a new call, no id continues the last one
     /// unless a new function name arrives after a complete JSON object of arguments.
@@ -218,12 +340,23 @@ impl OpenAiDecoder {
             out.push_back(Ok(StreamEvent::Usage(usage)));
         }
         let had_calls = !self.calls.is_empty();
-        for (index, (id, name, args)) in std::mem::take(&mut self.calls) {
-            let id = if id.is_empty() {
-                format!("call_{index}")
-            } else {
-                id
-            };
+        for (index, (id, ..)) in &mut self.calls {
+            if id.is_empty() {
+                *id = format!("call_{index}");
+            }
+            if let Some(extra) = self.extras.remove(index) {
+                self.fields.calls.insert(id.clone(), extra);
+            }
+        }
+        let mut fields = std::mem::take(&mut self.fields);
+        // The same reasoning twice: the details are the complete form.
+        if fields.message.contains_key("reasoning_details") {
+            fields.message.remove("reasoning_content");
+        }
+        if !fields.is_empty() {
+            out.push_back(Ok(StreamEvent::Thinking(ContentBlock::ChatFields(fields))));
+        }
+        for (_, (id, name, args)) in std::mem::take(&mut self.calls) {
             let input = if args.trim().is_empty() {
                 json!({})
             } else {
@@ -275,6 +408,42 @@ impl Decoder for OpenAiDecoder {
             {
                 out.push_back(Ok(StreamEvent::TextDelta(text.to_owned())));
             }
+            // Mistral's answers while it thinks: a list of parts instead of text.
+            for part in delta["content"].as_array().into_iter().flatten() {
+                match part["type"].as_str() {
+                    Some("text") => {
+                        if let Some(text) = part["text"].as_str().filter(|t| !t.is_empty()) {
+                            out.push_back(Ok(StreamEvent::TextDelta(text.to_owned())));
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(parts) = self.kept_list("content") {
+                            let text = add_thinking(parts, part);
+                            if !text.is_empty() {
+                                out.push_back(Ok(StreamEvent::ReasoningDelta(text)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // `reasoning` alone (Ollama, vLLM) is only shown: nobody asks for it back.
+            if let Some(more) = delta["reasoning_content"]
+                .as_str()
+                .filter(|r| !r.is_empty())
+                && let Value::String(all) = self
+                    .fields
+                    .message
+                    .entry("reasoning_content")
+                    .or_insert_with(|| json!(""))
+            {
+                all.push_str(more);
+            }
+            for detail in delta["reasoning_details"].as_array().into_iter().flatten() {
+                if let Some(details) = self.kept_list("reasoning_details") {
+                    add_detail(details, detail);
+                }
+            }
             let reasoning = ["reasoning", "reasoning_content"]
                 .iter()
                 .find_map(|k| delta.get(*k).and_then(Value::as_str))
@@ -298,6 +467,9 @@ impl Decoder for OpenAiDecoder {
                     Some(index) => index,
                     None => self.index_without_field(id, fn_name),
                 };
+                if let Some(extra) = call.get("extra_content").filter(|e| !e.is_null()) {
+                    self.extras.insert(index, extra.clone());
+                }
                 let entry = self.calls.entry(index).or_default();
                 if let Some(id) = id {
                     id.clone_into(&mut entry.0);
@@ -382,7 +554,7 @@ mod image_tests {
             max_output_tokens: 10,
             effort: None,
         };
-        let body = request_body(&req, OpenAiFlavor::Compatible);
+        let body = request_body(&req, OpenAiFlavor::Compatible, "p");
         assert_eq!(
             body["messages"][0]["content"],
             serde_json::json!([
