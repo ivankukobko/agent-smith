@@ -276,6 +276,11 @@ Each provider gets its own option:
 | Claude 4.6 and later | adaptive thinking with `output_config.effort`; these can't switch thinking off, so `off` asks for `low` |
 | Older Claude models | a thinking budget (none for `off` or `default`) |
 
+Over Chat Completions, what a provider adds to its answer and wants back goes back too, to the model that wrote it:
+Gemini's thought signatures (Gemini 3 refuses a tool call without one), `reasoning_content` (DeepSeek, Kimi,
+MiniMax), OpenRouter's `reasoning_details` and Mistral's thinking. It counts toward the context window, and is the
+last thing trimmed when a conversation no longer fits.
+
 Claude's reasoning goes back to it with each turn, so it keeps its train of thought across tool calls. smith
 drops it when that would be refused (another model, a changed system prompt or tool list, or old messages
 trimmed to fit), and if the API refuses it anyway, sends the request again without it.

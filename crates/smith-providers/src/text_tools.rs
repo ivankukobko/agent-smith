@@ -189,7 +189,8 @@ pub fn to_text_request(mut request: ChatRequest) -> ChatRequest {
                     // Another provider's reasoning; this protocol has no place for it.
                     ContentBlock::Thinking { .. }
                     | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::Reasoning { .. } => {}
+                    | ContentBlock::Reasoning { .. }
+                    | ContentBlock::ChatFields(_) => {}
                 }
             }
             let mut content = others;

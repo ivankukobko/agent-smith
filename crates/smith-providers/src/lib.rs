@@ -30,8 +30,8 @@ pub use responses::ResponsesProvider;
 pub use sse::{SseEvent, SseParser};
 pub use text_tools::{TextTools, TextToolsMode, rejects_tools, to_text_request};
 pub use types::{
-    ChatRequest, ContentBlock, FinishReason, MAX_IMAGE_BYTES, Message, Role, StreamEvent, ToolDef,
-    Usage, image_type,
+    ChatFields, ChatRequest, ContentBlock, FinishReason, MAX_IMAGE_BYTES, Message, Role,
+    StreamEvent, ToolDef, Usage, image_type,
 };
 
 pub type EventStream = BoxStream<'static, Result<StreamEvent, ProviderError>>;
@@ -186,6 +186,13 @@ pub async fn printed_key(command: &[String]) -> Result<String, String> {
     key_command::KeyCommand::shared(command).key(None).await
 }
 
+fn is_google(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(|h| h.ends_with(".googleapis.com")))
+        .unwrap_or(false)
+}
+
 /// Builds a provider from config. `resolve` turns secret references into values (injected for tests).
 pub fn build_provider(
     name: &str,
@@ -202,6 +209,9 @@ pub fn build_provider(
         .ok_or_else(|| ProviderError::Config(format!("providers.{name} needs base_url")))?;
     let flavor = match config.kind {
         ProviderKind::Openai => OpenAiFlavor::OpenAi,
+        ProviderKind::Gemini => OpenAiFlavor::Google,
+        // Gemini on Vertex AI, set up as an OpenAI-compatible server.
+        ProviderKind::OpenaiCompatible if is_google(&base) => OpenAiFlavor::Google,
         _ => OpenAiFlavor::Compatible,
     };
     Ok(match config.kind {
@@ -216,4 +226,28 @@ pub fn build_provider(
             Arc::new(OpenAiProvider::new(name, base, flavor, http))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_is_told_by_its_host() {
+        for (url, google) in [
+            (
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+                true,
+            ),
+            ("https://us-east5-aiplatform.googleapis.com/v1", true),
+            (
+                "https://openrouter.ai/api/v1?x=aiplatform.googleapis.com",
+                false,
+            ),
+            ("https://evilgoogleapis.com/v1", false),
+            ("http://127.0.0.1:1234/v1", false),
+        ] {
+            assert_eq!(is_google(url), google, "{url}");
+        }
+    }
 }

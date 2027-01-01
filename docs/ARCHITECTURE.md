@@ -358,7 +358,11 @@ Rules that hold the shape together:
   back unchanged. Responses API reasoning items (`api = "responses"`; encrypted from OpenAI, `store: false`)
   do the same. Since such blocks are valid only for the conversation and model that produced them, the session
   strips them all when the model, system prompt or tools change, or when trimming edits old messages, and
-  resends once without them if a provider still refuses one.
+  resends once without them if a provider still refuses one. What Chat Completions providers want back
+  (`ChatFields`: Gemini's thought signatures, `reasoning_content`, `reasoning_details`, Mistral's thinking) isn't
+  bound to the prompt, and Gemini 3 and DeepSeek refuse a conversation without it, so it is tagged with its
+  provider and model instead: it stays through those changes and goes only to the model that wrote it. Gemini
+  calls with no signature (from another model, or an older save) carry Google's documented stand-in.
   *(done)* Built-in prices and context windows (`smith_config::known_model`), priced request by request so
   cache reads and long-prompt tiers count; config overrides them field by field.
   *(done)* ACP config options: mode, model (what `/model` lists, through `smith_acp::SessionControls`, which

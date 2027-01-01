@@ -8,8 +8,8 @@ use serde_json::Value;
 use smith_config::{ApprovalMode, Limits};
 use smith_policy::{Decision, Policy, ToolKind};
 use smith_providers::{
-    ChatRequest, ContentBlock, FinishReason, LlmProvider, Message, Role, StreamEvent, ToolDef,
-    Usage,
+    ChatFields, ChatRequest, ContentBlock, FinishReason, LlmProvider, Message, Role, StreamEvent,
+    ToolDef, Usage,
 };
 use smith_tools::{AuditEvent, AuditLog, Tool, Workspace};
 
@@ -730,11 +730,20 @@ impl Session {
     }
 
     /// The messages the next request carries: the view, then whatever the conversation gained since.
+    /// Fields another model's provider wanted back stay out, so they aren't counted either.
     pub(super) fn sent_messages(&self) -> Vec<Message> {
-        self.view
+        let mut sent = self
+            .view
             .as_ref()
             .and_then(|v| v.project(&self.messages))
-            .unwrap_or_else(|| self.messages.clone())
+            .unwrap_or_else(|| self.messages.clone());
+        let source = ChatFields::source(self.provider.name(), &self.config.model);
+        for message in &mut sent {
+            message
+                .content
+                .retain(|b| !matches!(b, ContentBlock::ChatFields(f) if f.from != source));
+        }
+        sent
     }
 
     /// Instructions the model doesn't have yet from the folders these paths are in, to put after a tool's result.

@@ -41,6 +41,13 @@ pub(super) fn replay(session: &Session, updates: &Updates<'_>) {
                     }
                     acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(text_block(text)))
                 }
+                (_, ContentBlock::ChatFields(fields)) => {
+                    let text = fields.readable();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(text_block(text)))
+                }
                 (_, ContentBlock::ToolUse { id, name, input }) => {
                     let (title, activity, locations) = session.describe_call(name, input);
                     acp::SessionUpdate::ToolCall(

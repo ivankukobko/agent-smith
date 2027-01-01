@@ -383,6 +383,58 @@ async fn reasoning_goes_back_with_its_turn() {
     assert!(!has_thinking(&reqs[2]), "dropped after the switch");
 }
 
+/// What a Chat Completions provider wants back (Gemini's signatures, DeepSeek's reasoning) isn't tied to the
+/// system prompt, so it stays when that changes, and only the model that wrote it gets it.
+#[tokio::test]
+async fn fields_a_provider_wants_back_outlast_a_changed_prompt() {
+    use smith_providers::{ChatFields, FinishReason, StreamEvent};
+    let fx = fixture(ApprovalMode::Ask);
+    let mut fields = ChatFields {
+        from: "mock/m".into(),
+        ..ChatFields::default()
+    };
+    fields
+        .calls
+        .insert("c1".into(), json!({"google": {"thought_signature": "s"}}));
+    let block = ContentBlock::ChatFields(fields);
+    let p = Arc::new(ScriptedProvider::new([
+        Step::Events(vec![
+            StreamEvent::Thinking(block.clone()),
+            StreamEvent::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                input: json!({"path": "README.md"}),
+            },
+            StreamEvent::Finish(FinishReason::ToolUse),
+        ]),
+        Step::text("It is 42."),
+        Step::text("Still 42."),
+        Step::text("Yes."),
+        Step::text("Back."),
+    ]));
+    let mut s = session(&fx, p.clone(), Limits::default());
+    let mut cfg = s.config().clone();
+    cfg.model = "m".into();
+    s.switch_model(p.clone(), cfg.clone());
+    run(&mut s, "what is the answer?").await;
+    cfg.system_prompt.push_str("\nBe brief.");
+    s.switch_model(p.clone(), cfg.clone());
+    run(&mut s, "sure?").await;
+    let mut other = cfg.clone();
+    other.model = "other".into();
+    s.switch_model(p.clone(), other);
+    run(&mut s, "and you?").await;
+    s.switch_model(p.clone(), cfg);
+    run(&mut s, "and now?").await;
+
+    let has: Vec<bool> = p
+        .requests()
+        .iter()
+        .map(|r| r.messages.iter().any(|m| m.content.contains(&block)))
+        .collect();
+    assert_eq!(has, [false, true, true, false, true]);
+}
+
 /// A provider that refuses earlier reasoning gets the conversation again without any, once.
 #[tokio::test]
 async fn refused_reasoning_is_dropped_and_the_request_sent_again() {
